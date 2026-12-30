@@ -1,0 +1,343 @@
+      -----------------------------------------------------------      
+     |                   =====================                   |     
+     |                           x T B                           |     
+     |                   =====================                   |     
+     |                         S. Grimme                         |     
+     |          Mulliken Center for Theoretical Chemistry        |     
+     |                    University of Bonn                     |     
+      -----------------------------------------------------------      
+
+   * xtb version 6.3.3 (71d3805) compiled by 'conda@b85dec0bf610' on 2021-01-07
+
+   xtb is free software: you can redistribute it and/or modify it under
+   the terms of the GNU Lesser General Public License as published by
+   the Free Software Foundation, either version 3 of the License, or
+   (at your option) any later version.
+   
+   xtb is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU Lesser General Public License for more details.
+   
+   Cite this work as:
+   * C. Bannwarth, E. Caldeweyher, S. Ehlert, A. Hansen, P. Pracht,
+     J. Seibert, S. Spicher, S. Grimme, WIREs Comput. Mol. Sci., 2020,
+     e01493. DOI: 10.1002/wcms.1493
+   
+   for GFN2-xTB:
+   * S. Grimme, C. Bannwarth, P. Shushkov, J. Chem. Theory Comput., 2017,
+     13, 1989-2009. DOI: 10.1021/acs.jctc.7b00118
+   for GFN1-xTB:
+   * C. Bannwarth, S. Ehlert and S. Grimme., J. Chem. Theory Comput., 2019,
+     15, 1652-1671. DOI: 10.1021/acs.jctc.8b01176
+   for GFN0-xTB:
+   * P. Pracht, E. Caldeweyher, S. Ehlert, S. Grimme, ChemRxiv, 2019, preprint.
+     DOI: 10.26434/chemrxiv.8326202.v1
+   for GFN-FF:
+   * S. Spicher and S. Grimme, Angew. Chem. Int. Ed., 2020, 59, 15665-15673.
+     DOI: 10.1002/anie.202004239
+   
+   for DFT-D4:
+   * E. Caldeweyher, C. Bannwarth and S. Grimme, J. Chem. Phys., 2017,
+     147, 034112. DOI: 10.1063/1.4993215
+   * E. Caldeweyher, S. Ehlert, A. Hansen, H. Neugebauer, S. Spicher,
+     C. Bannwarth and S. Grimme, J. Chem. Phys., 2019, 150, 154122.
+     DOI: 10.1063/1.5090222
+   * E. Caldeweyher, J.-M. Mewes, S. Ehlert and S. Grimme, Phys. Chem. Chem. Phys.
+     2020, 22, 8499-8512. DOI: 10.1039/D0CP00502A
+   
+   for sTDA-xTB:
+   * S. Grimme and C. Bannwarth, J. Chem. Phys., 2016, 145, 054103.
+     DOI: 10.1063/1.4959605
+   
+   in the mass-spec context:
+   * V. Asgeirsson, C. Bauer and S. Grimme, Chem. Sci., 2017, 8, 4879.
+     DOI: 10.1039/c7sc00601b
+   * J. Koopman and S. Grimme, ACS Omega 2019, 4, 12, 15120-15133.
+     DOI: 10.1021/acsomega.9b02011
+   
+   for metadynamics refer to:
+   * S. Grimme, J. Chem. Theory Comput., 2019, 155, 2847-2862
+     DOI: 10.1021/acs.jctc.9b00143
+   
+   with help from (in alphabetical order)
+   C. Bannwarth, F. Bohle, G. Brandenburg, E. Caldeweyher, M. Checinski,
+   S. Dohm, S. Ehlert, S. Ehrlich, F. März, H. Neugebauer, J. Pisarek,
+   P. Pracht, P. Shushkov, and S. Spicher.
+   
+ * started run on 2026/12/29 at 11:00:52.072     
+
+           -------------------------------------------------
+          |                Calculation Setup                |
+           -------------------------------------------------
+
+          program call               : xtb mol.sdf --hess --gfn2 --input input.in --parallel --uhf 0 --chrg 0
+          coordinate file            : mol.sdf
+          omp threads                :                     1
+          number of atoms            :                     3
+          number of electrons        :                     8
+          charge                     :                     0
+          spin                       :                   0.0
+          first test random number   :      0.36343924464243
+
+   ID    Z sym.   atoms
+    1    8 O      1
+    2    1 H      2, 3
+
+           -------------------------------------------------
+          |                 G F N 2 - x T B                 |
+           -------------------------------------------------
+
+        Reference                      10.1021/acs.jctc.8b01176
+      * Hamiltonian:
+        H0-scaling (s, p, d)           1.850000    2.230000    2.230000
+        zeta-weighting                 0.500000
+      * Dispersion:
+        s8                             2.700000
+        a1                             0.520000
+        a2                             5.000000
+        s9                             5.000000
+      * Repulsion:
+        kExp                           1.500000    1.000000
+        rExp                           1.000000
+      * Coulomb:
+        alpha                          2.000000
+        third order                    shell-resolved
+        anisotropic                    true
+        a3                             3.000000
+        a5                             4.000000
+        cn-shift                       1.200000
+        cn-exp                         4.000000
+        max-rad                        5.000000
+
+
+          ...................................................
+          :                      SETUP                      :
+          :.................................................:
+          :  # basis functions                   6          :
+          :  # atomic orbitals                   6          :
+          :  # shells                            4          :
+          :  # electrons                         8          :
+          :  max. iterations                   250          :
+          :  Hamiltonian                  GFN2-xTB          :
+          :  restarted?                      false          :
+          :  GBSA solvation                  false          :
+          :  PC potential                    false          :
+          :  electronic temp.          300.0000000     K    :
+          :  accuracy                    1.0000000          :
+          :  -> integral cutoff          0.2500000E+02      :
+          :  -> integral neglect         0.1000000E-07      :
+          :  -> SCF convergence          0.1000000E-05 Eh   :
+          :  -> wf. convergence          0.1000000E-03 e    :
+          :  Broyden damping             0.4000000          :
+          ...................................................
+
+ iter      E             dE          RMSdq      gap      omega  full diag
+   1     -5.0483359 -0.504834E+01  0.580E+00   10.39       0.0  T
+   2     -5.0508369 -0.250104E-02  0.332E+00    9.68       1.0  T
+   3     -5.0516895 -0.852576E-03  0.506E-01    8.77       1.0  T
+   4     -5.0517526 -0.631147E-04  0.235E-01    9.09       1.0  T
+   5     -5.0517802 -0.275708E-04  0.128E-02    8.98       4.5  T
+   6     -5.0517803 -0.532762E-07  0.561E-03    8.98      10.3  T
+   7     -5.0517803 -0.127697E-07  0.687E-06    8.98    8398.2  T
+   8     -5.0517803  0.888178E-15  0.258E-06    8.98   22418.8  T
+
+   *** convergence criteria satisfied after 8 iterations ***
+
+         #    Occupation            Energy/Eh            Energy/eV
+      -------------------------------------------------------------
+         1        2.0000           -0.6363295             -17.3154
+         2        2.0000           -0.5698274             -15.5058
+         3        2.0000           -0.3880997             -10.5607
+         4        2.0000           -0.3880997             -10.5607 (HOMO)
+         5                         -0.0581910              -1.5835 (LUMO)
+         6                          0.4857322              13.2174
+      -------------------------------------------------------------
+                  HL-Gap            0.3299087 Eh            8.9773 eV
+             Fermi-level           -0.2231453 Eh           -6.0721 eV
+
+ SCC (total)                   0 d,  0 h,  0 min,  0.001 sec
+ SCC setup                      ...        0 min,  0.000 sec (  7.080%)
+ Dispersion                     ...        0 min,  0.000 sec (  1.650%)
+ classical contributions        ...        0 min,  0.000 sec (  1.105%)
+ integral evaluation            ...        0 min,  0.000 sec ( 10.586%)
+ iterations                     ...        0 min,  0.000 sec ( 63.180%)
+ molecular gradient             ...        0 min,  0.000 sec ( 12.067%)
+ printout                       ...        0 min,  0.000 sec (  3.786%)
+
+         :::::::::::::::::::::::::::::::::::::::::::::::::::::
+         ::                     SUMMARY                     ::
+         :::::::::::::::::::::::::::::::::::::::::::::::::::::
+         :: total energy              -5.018205869087 Eh    ::
+         :: gradient norm              0.048999489872 Eh/a0 ::
+         :: HOMO-LUMO gap              8.977273170334 eV    ::
+         ::.................................................::
+         :: SCC energy                -5.051780273139 Eh    ::
+         :: -> isotropic ES            0.051446665853 Eh    ::
+         :: -> anisotropic ES          0.001966985828 Eh    ::
+         :: -> anisotropic XC          0.001745840613 Eh    ::
+         :: -> dispersion             -0.000127247625 Eh    ::
+         :: repulsion energy           0.033574404254 Eh    ::
+         :: add. restraining           0.000000000000 Eh    ::
+         :: total charge              -0.000000000000 e     ::
+         :::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+           ------------------------------------------------- 
+          |                Numerical Hessian                |
+           ------------------------------------------------- 
+step length          :   0.00500
+SCC accuracy         :   0.30000
+Hessian scale factor :   1.00000
+frozen atoms in %    :   0.00000    0
+RMS gradient         :   0.04900 !! INCOMPLETELY OPTIMIZED GEOMETRY !!
+estimated CPU  time      0.00 min
+estimated wall time      0.00 min
+
+writing file <hessian>.
+
+ vibrational frequencies (cm-1)
+eigval :        0.00     0.00     0.00     0.00     0.00   707.60
+eigval :      707.60  3419.63  3610.31
+           -------------------------------------------------
+          |                Property Printout                |
+           -------------------------------------------------
+
+    * Orbital Energies and Occupations
+
+         #    Occupation            Energy/Eh            Energy/eV
+      -------------------------------------------------------------
+         1        2.0000           -0.6363295             -17.3154
+         2        2.0000           -0.5698274             -15.5058
+         3        2.0000           -0.3880997             -10.5607
+         4        2.0000           -0.3880997             -10.5607 (HOMO)
+         5                         -0.0581910              -1.5835 (LUMO)
+         6                          0.4857322              13.2174
+      -------------------------------------------------------------
+                  HL-Gap            0.3299087 Eh            8.9773 eV
+             Fermi-level           -0.2231453 Eh           -6.0721 eV
+
+     #   Z          covCN         q      C6AA      α(0)
+     1   8 O        1.611    -0.717    28.156     7.162
+     2   1 H        0.805     0.358     0.569     1.185
+     3   1 H        0.805     0.358     0.569     1.185
+
+ Mol. C6AA /au·bohr⁶  :         46.144007
+ Mol. C8AA /au·bohr⁸  :        841.123331
+ Mol. α(0) /au        :          9.531160
+
+
+Wiberg/Mayer (AO) data.
+largest (>0.10) Wiberg bond orders for each atom
+
+ ---------------------------------------------------------------------------
+     #   Z sym  total        # sym  WBO       # sym  WBO       # sym  WBO
+ ---------------------------------------------------------------------------
+     1   8 O    1.631 --     2 H    0.815     3 H    0.815
+     2   1 H    0.872 --     1 O    0.815
+     3   1 H    0.872 --     1 O    0.815
+ ---------------------------------------------------------------------------
+
+
+molecular dipole:
+                 x           y           z       tot (Debye)
+ q only:       -0.000       0.000       0.000
+   full:       -0.000       0.000      -0.000       0.000
+molecular quadrupole (traceless):
+                xx          xy          yy          xz          yz          zz
+ q only:        2.359      -0.000      -1.179      -0.000       0.000      -1.179
+  q+dip:        3.266      -0.000      -1.633      -0.000       0.000      -1.633
+   full:        3.434      -0.000      -1.717      -0.000       0.000      -1.717
+
+           -------------------------------------------------
+          |               Frequency Printout                |
+           -------------------------------------------------
+ vibrational frequencies (cm-1)
+eigval :        0.00     0.00     0.00     0.00     0.00   707.60
+eigval :      707.60  3419.63  3610.31
+ reduced masses (amu)
+   1:  2.69   2:  2.69   3: 14.32   4: 14.32   5: 14.32   6:  1.01   7:  1.01   8:  1.01
+   9:  2.68
+ IR intensities (amu)
+   1:  1.15   2:  1.15   3:  0.42   4:  0.81   5:  0.81   6:  0.00   7:  0.00   8:  0.00
+   9:  0.60
+ Raman intensities (amu)
+   1:  0.00   2:  0.00   3:  0.00   4:  0.00   5:  0.00   6:  0.00   7:  0.00   8:  0.00
+   9:  0.00
+ output can be read by thermo (or use thermo option).
+ writing <g98.out> molden fake output.
+ recommended (thermochemical) frequency scaling factor: 1.0
+           -------------------------------------------------
+          |             Thermodynamic Functions             |
+           -------------------------------------------------
+ symmetry recognition skipped because # atoms >           1
+
+          ...................................................
+          :                      SETUP                      :
+          :.................................................:
+          :  # frequencies                           4      :
+          :  # imaginary freq.                       0      :
+          :  linear?                              true      :
+          :  only rotor calc.                    false      :
+          :  symmetry                               C1      :
+          :  rotational number                       1      :
+          :  scaling factor                  1.0000000      :
+          :  rotor cutoff                   50.0000000 cm⁻¹ :
+          :  imag. cutoff                  -20.0000000 cm⁻¹ :
+          :.................................................:
+
+    mode    ω/cm⁻¹     T·S(HO)/kcal·mol⁻¹    T·S(FR)/kcal·mol⁻¹   T·S(vib)
+   ------------------------------------------------------------------------
+   ------------------------------------------------------------------------
+
+   temp. (K)  partition function   enthalpy   heat capacity  entropy
+                                   cal/mol     cal/K/mol   cal/K/mol   J/K/mol
+ 298.15  VIB   1.07                  137.604      1.630      0.594
+         ROT   22.8                  592.502      1.987      8.204
+         INT   24.4                  730.105      3.617      8.799
+         TR   0.740E+26             1481.254      4.968     34.593
+         TOT                        2211.3590     8.5850    43.3921   181.5525
+
+       T/K    H(0)-H(T)+PV         H(T)/Eh          T*S/Eh         G(T)/Eh
+   ------------------------------------------------------------------------
+    298.15    0.352402E-02    0.227635E-01    0.206170E-01    0.214649E-02
+   ------------------------------------------------------------------------
+
+         :::::::::::::::::::::::::::::::::::::::::::::::::::::
+         ::                  THERMODYNAMIC                  ::
+         :::::::::::::::::::::::::::::::::::::::::::::::::::::
+         :: total free energy          -5.016059374764 Eh   ::
+         ::.................................................::
+         :: total energy               -5.018205869087 Eh   ::
+         :: zero point energy           0.019239446480 Eh   ::
+         :: G(RRHO) w/o ZPVE           -0.017092952156 Eh   ::
+         :: G(RRHO) contrib.            0.002146494323 Eh   ::
+         :::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+           -------------------------------------------------
+          | TOTAL ENERGY               -5.018205869087 Eh   |
+          | TOTAL ENTHALPY             -4.995442397696 Eh   |
+          | TOTAL FREE ENERGY          -5.016059374764 Eh   |
+          | GRADIENT NORM               0.048999491871 Eh/α |
+          | HOMO-LUMO GAP               8.977272435179 eV   |
+           -------------------------------------------------
+########################################################################
+[WARNING] Runtime exception occurred
+-1- hessian_numhess: Hessian on incompletely optimized geometry!
+########################################################################
+
+------------------------------------------------------------------------
+ * finished run on 2026/12/29 at 11:00:52.080     
+------------------------------------------------------------------------
+ total:
+ * wall-time:     0 d,  0 h,  0 min,  0.009 sec
+ *  cpu-time:     0 d,  0 h,  0 min,  0.009 sec
+ * ratio c/w:     1.000 speedup
+ SCF:
+ * wall-time:     0 d,  0 h,  0 min,  0.001 sec
+ *  cpu-time:     0 d,  0 h,  0 min,  0.001 sec
+ * ratio c/w:     0.998 speedup
+ numerical hessian:
+ * wall-time:     0 d,  0 h,  0 min,  0.003 sec
+ *  cpu-time:     0 d,  0 h,  0 min,  0.003 sec
+ * ratio c/w:     1.000 speedup
+

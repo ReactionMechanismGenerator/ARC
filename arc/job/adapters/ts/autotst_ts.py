@@ -12,7 +12,7 @@ from arc.common import almost_equal_coords, ARC_PATH, get_logger, read_yaml_file
 from arc.exceptions import DependencyError
 from arc.imports import settings
 from arc.job.adapter import JobAdapter
-from arc.job.adapters.common import _initialize_adapter
+from arc.job.adapters.common import _initialize_adapter, missing_engine_file_reason
 from arc.job.env_run import run_in_conda_env
 from arc.job.factory import register_job_adapter
 from arc.plotter import save_geo
@@ -27,6 +27,16 @@ AUTOTST_PYTHON = settings['AUTOTST_PYTHON']
 
 
 logger = get_logger()
+
+
+def engine_unavailable_reason() -> str | None:
+    """
+    Report why AutoTST cannot run on this machine.
+
+    Returns:
+        str | None: ``None`` if the tst_env python is found, otherwise the reason.
+    """
+    return missing_engine_file_reason(AUTOTST_PYTHON, 'AUTOTST_PYTHON', 'the python of the tst_env conda env')
 
 
 class AutoTSTAdapter(JobAdapter):
@@ -215,10 +225,10 @@ class AutoTSTAdapter(JobAdapter):
         The reverse-direction reaction label repeats each species by the number of times it
         participates in its well, so a well with a repeated species stays atom-balanced.
         """
-        if not AUTOTST_PYTHON or not os.path.isfile(AUTOTST_PYTHON):
-            raise DependencyError('AutoTST python executable was not found. '
-                                    'Make sure the tst_env exists and AUTOTST_PYTHON is configured. '
-                                    f'See {self.url} for more information, or use the Makefile provided with ARC.')
+        reason = engine_unavailable_reason()
+        if reason:
+            raise DependencyError(f'AutoTST python executable was not found: {reason}. '
+                                  f'See {self.url} for more information, or use the Makefile provided with ARC.')
         self._log_job_execution()
         self.initial_time = self.initial_time if self.initial_time else datetime.datetime.now()
 
@@ -248,12 +258,18 @@ class AutoTSTAdapter(JobAdapter):
                     # run_in_conda_env keeps arc_env's activation vars
                     # (BABEL_LIBDIR, LD_LIBRARY_PATH, ...) from leaking into the
                     # child and corrupting openbabel plugin loading
-                    # (see arc/job/env_run.py).
+                    # (see arc/job/env_run.py). PYTHONPATH is stripped so an
+                    # RMG-Py source checkout on the caller's PYTHONPATH, built for
+                    # arc_env's Python, cannot shadow tst_env's own rmgpy. AutoTST
+                    # itself must then come from tst_env (a .pth file or the
+                    # activation hook written by install_autotst.sh --conda).
                     script_path = os.path.join(ARC_PATH, 'arc', 'job', 'adapters', 'scripts', 'autotst_script.py')
 
                     tic = datetime.datetime.now()
 
-                    output = run_in_conda_env(AUTOTST_PYTHON, script_path, reaction_label, self.output_path)
+                    output = run_in_conda_env(AUTOTST_PYTHON, script_path, reaction_label, self.output_path,
+                                              strip_pythonpath=True,
+                                              )
 
                     tok = datetime.datetime.now() - tic
 
@@ -271,9 +287,11 @@ class AutoTSTAdapter(JobAdapter):
                                 xyz = xyz_from_data(coords=result['coords'], numbers=result['numbers'])
                                 unique = True
                                 for other_tsg in rxn.ts_species.ts_guesses:
-                                    if other_tsg.success and almost_equal_coords(xyz, other_tsg.initial_xyz):
+                                    if other_tsg.success and other_tsg.initial_xyz is not None \
+                                            and almost_equal_coords(xyz, other_tsg.initial_xyz):
                                         if 'autotst' not in other_tsg.method.lower():
                                             other_tsg.method += ' and AutoTST'
+                                        other_tsg.add_method_source('AutoTST')
                                         unique = False
                                         break
                                 if unique and not colliding_atoms(xyz):

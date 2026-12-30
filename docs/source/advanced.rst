@@ -43,7 +43,11 @@ ARC recognizes these current job type keys:
 * ``conf_sp`` - conformer single-point jobs;
 * ``opt`` - geometry optimization;
 * ``fine`` - fine-grid optimization;
-* ``freq`` - frequency calculation;
+* ``freq`` - frequency calculation. With xTB the symmetry search of the program is switched off, so
+  the entropy and the free energy in xTB's own thermo table are computed with a symmetry number
+  of 1. ARC does not use them. For a linear species xTB can leave an imaginary mode out of its list
+  of frequencies: ARC compares the list with the ``hessian`` file of the job, and a job that lost
+  such a mode counts as failed, and for a TS ARC goes on to the next guess;
 * ``sp`` - single-point energy;
 * ``rotors`` - rotor scans;
 * ``irc`` - intrinsic reaction coordinate;
@@ -384,6 +388,29 @@ For multiline blocks:
            %scf
              MaxIter 500
            end
+
+Running ASE / UMA jobs on a cluster
+-----------------------------------
+
+For an ASE-backed level (e.g. a UMA/fairchem MLIP), the ``block`` args also carry the knobs ARC
+needs to submit the job to a compute server's queue: ``python`` (the server-side interpreter of the
+calculator's environment), ``env_setup`` (shell commands run before the job, e.g. loading modules
+and activating the conda env), ``queue`` (the queue/partition to submit to), and ``gpu_resource``
+(the scheduler's GPU request, e.g. ``gpu:1`` on Slurm or ``ngpus=1`` on PBS):
+
+.. code-block:: yaml
+
+   level:
+     method: uma
+     args:
+       block:
+         python: /home/User/.conda/envs/UMA_env/bin/python
+         env_setup: module load CUDA/12.1; conda activate UMA_env
+         queue: GPU_Long
+         gpu_resource: gpu:1
+
+Unlike other args, the values of these four keys keep their original case, since they are
+filesystem paths, shell commands, and queue names.
 
 Multireference Methods (MRCI)
 -----------------------------
@@ -882,14 +909,12 @@ The above code generates the following input file::
       sp: true
 
     species:
-    - E0: null
-      arkane_file: null
+    - arkane_file: null
       bond_corrections:
         N=O: 1
       charge: 0
       external_symmetry: null
       force_field: MMFF94
-      generate_thermo: true
       is_ts: false
       label: 'NO'
       mol: |
@@ -898,8 +923,7 @@ The above code generates the following input file::
         2 O u0 p2 c0 {1,D}
       multiplicity: 2
       number_of_rotors: 0
-    - E0: null
-      arkane_file: null
+    - arkane_file: null
       bond_corrections:
         C-H: 3
         C-O: 1
@@ -921,7 +945,6 @@ The above code generates the following input file::
         H      -1.28488154    0.84437992   -0.22108130
         H       1.02953840    0.95815005   -0.41011413
       force_field: MMFF94
-      generate_thermo: true
       is_ts: false
       label: vinoxy
       mol: |

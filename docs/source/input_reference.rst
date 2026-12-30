@@ -33,7 +33,8 @@ Top-Level Keys
 Project and execution:
 
 * ``project`` - project name. Required for new projects.
-* ``project_directory`` - local directory for project output.
+* ``project_directory`` - local directory for project output. A relative path is counted from the folder of the
+  input file, and ``~`` is the home folder.
 * ``verbose`` - logging level.
 * ``running_jobs`` - restart state for submitted jobs.
 * ``output`` - restart/status state for species.
@@ -114,10 +115,39 @@ Identity and structure:
 * ``mol`` - RMG Molecule object when using the Python API.
 * ``species_dict`` - dictionary representation used in restarts/API workflows.
 
+.. note::
+
+    When a species is given as a dictionary (a ``species_dict``, or a mapping in the ``species`` list of the
+    input file) whose ``mol`` key holds a serialized graph - the nested mapping of atoms, edges and
+    ``atom_order`` that ARC writes to ``restart.yml``, not an adjacency list string - that graph is used as
+    given and is not re-perceived from the coordinates. This keeps a restarted or copied species identical to
+    the one that was saved, since perception may return a different resonance structure or connectivity for
+    the same coordinates.
+
+    Copying a ``mol`` block out of a restart file and into an input file therefore carries its bond orders,
+    formal charges and atom order into the new run, including into rotor identification, bond corrections and
+    atom mapping, and coordinates that disagree with it are no longer rejected at load time. Give ``smiles``,
+    ``inchi`` or ``adjlist`` instead to have the graph perceived from the coordinates.
+
 Charge, spin, and TS metadata:
 
-* ``charge`` - integer charge.
-* ``multiplicity`` - spin multiplicity.
+* ``charge`` - integer charge. A TS of a reaction takes the reaction's charge if it is not given, and a
+  charge that differs from the reaction's stops ARC. A species that is not a TS takes the net charge of its
+  ``smiles``, ``inchi`` or ``adjlist`` if it is not given; with coordinates only, or beside a ``mol``, it is
+  then 0.
+* ``multiplicity`` - spin multiplicity. A TS of a reaction takes the reaction's multiplicity if it is not
+  given, and one that differs from the reaction's is used with a warning. A TS that serves two reactions of a
+  different charge or multiplicity, and that does not state the value, stops ARC.
+  ARC also stops, before any job, if a TS has coordinates, here or as the ``ts_xyz_guess`` of its reaction, and
+  its multiplicity is neither given nor known from one of its reactions.
+  A ``smiles`` or ``inchi`` with a multiplicity gives the structure of that state if its radicals sit on one
+  atom. For another singlet, for example singlet O2, the structure stays that of the triplet.
+  The rules of ``charge`` and ``multiplicity`` do not touch a TS with a ``yml_path``. The search for a TS guess
+  runs at the charge and multiplicity of the reaction, and the TS's own jobs run at the given ones.
+* ``deduced_state`` - written by ARC for a TS, not set by the user: the ``charge`` and the ``multiplicity`` that
+  ARC took itself, with their values. A value that is edited in the restart file counts as given.
+  A TS with results keeps its state: ARC stops if the reaction would change it, or if a value was edited after
+  jobs had finished. In a restart file of an older ARC, which holds no values here, ARC cannot see such an edit.
 * ``number_of_radicals`` - radical count override.
 * ``is_ts`` - whether this species is a transition state.
 * ``ts_number`` - TS index.
@@ -131,7 +161,7 @@ Thermo and output behavior:
 * ``include_in_thermo_lib`` - include species in output thermo library.
 * ``e0_only`` - compute/store only E0 where applicable.
 * ``bond_corrections`` - custom bond correction data.
-* ``bdes`` - bond dissociation energy atom-pair list.
+* ``bdes`` - bond dissociation energy atom-pair list; ``all_h`` (alone or as a list entry) adds every X-H bond.
 * ``checkfile`` - ESS checkfile path.
 * ``run_time`` - restart/runtime metadata.
 
@@ -143,10 +173,14 @@ Conformers, rotors, and geometry controls:
 * ``consider_all_diastereomers`` - consider all diastereomers during conformer generation.
 * ``fragments`` - fragment atom indices.
 * ``active`` - active-space metadata.
-* ``external_symmetry`` - external symmetry number.
-* ``optical_isomers`` - number of optical isomers.
+* ``external_symmetry`` - external symmetry number (not including rotor symmetries). Passed to Arkane when
+  given; otherwise Arkane derives it from the point group of the optimized conformer.
+* ``optical_isomers`` - number of optical isomers (1 or 2) that Arkane multiplies the partition function by.
+  Passed to Arkane when given; otherwise Arkane derives it from the point group of the optimized conformer
+  (2 for a chiral point group).
 * ``multi_species`` - multi-species label.
-* ``keep_mol`` - preserve the molecule object.
+* ``keep_mol`` - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
+  the coordinates. Not needed for a serialized ``mol`` graph, which is kept regardless (see the note above).
 * ``project_directory`` - species-specific project directory metadata.
 
 Reaction Entries
@@ -203,7 +237,8 @@ Accepted level dictionary keys are:
 * ``compatible_ess``
 * ``solvation_method``
 * ``solvent``
-* ``solvation_scheme_level``
+* ``solvation_scheme_level``: ARC computes single-point energies at this level with and without
+  solvation, but does not yet apply them to thermo or kinetics.
 * ``args``
 * ``year``
 

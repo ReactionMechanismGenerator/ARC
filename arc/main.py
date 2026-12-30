@@ -15,32 +15,36 @@ import shutil
 import time
 from IPython.display import display
 
-from arc.common import (VERSION,
+from arc.common import (ARC_INPUT_SCHEMA_VERSION,
+                        VERSION,
                         ARC_PATH,
+                        absolute_project_directory,
                         check_ess_settings,
                         delete_check_files,
                         get_logger,
-                        globalize_path,
                         initialize_job_types,
                         initialize_log,
                         log_footer,
+                        replace_left_path,
                         save_yaml_file,
                         time_lapse,
+                        warn_of_replaced_paths,
                         )
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
-from arc.level import Level, assign_frequency_scale_factor
-from arc.job.factory import _registered_job_adapters
+from arc.level import Level, assign_frequency_scale_factor, get_freq_level_for_composite_method
+from arc.job.adapters.common import ts_adapters_used_by_the_map
+from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
 from arc.output import write_output_yml
 from arc.processor import process_arc_project, resolve_neb_level
 from arc.reaction import ARCReaction
-from arc.scheduler import Scheduler
+from arc.scheduler import Scheduler, get_level_name
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
-from arc.statmech.arkane import check_arkane_aec, check_arkane_bacs
+from arc.statmech.arkane import check_arkane_aec, check_arkane_bacs, record_harmonic_fallback_warnings
 from arc.utils.scale import determine_scaling_factors
 
 
@@ -148,6 +152,10 @@ class ARC(object):
         ts_adapters (list, optional): Entries represent different TS adapters.
         report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.
         skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
+        schema_version (int, optional): The input schema version read from a restart file.
+                                        Accepted for restart compatibility and ignored.
+        arc_version (str, optional): The ARC version that wrote a restart file.
+                                     Accepted for restart compatibility and ignored.
 
     Attributes:
         project (str): The project's name. Used for naming the working directory.
@@ -271,6 +279,8 @@ class ARC(object):
                  verbose=logging.INFO,
                  report_e_elect: bool | None = False,
                  skip_nmd: bool | None = False,
+                 schema_version: int | None = None,
+                 arc_version: str | None = None,
                  ):
 
         if project is None:
@@ -280,7 +290,7 @@ class ARC(object):
 
         self.__version__ = VERSION
         self.verbose = verbose
-        self.project_directory = project_directory if project_directory is not None \
+        self.project_directory = absolute_project_directory(project_directory, base=os.getcwd()) if project_directory \
             else os.path.join(ARC_PATH, 'Projects', self.project)
         os.makedirs(self.project_directory, exist_ok=True)
         self.output = output
@@ -329,8 +339,10 @@ class ARC(object):
         self.ts_adapters = ts_adapters
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
+        registered_job_adapters = get_registered_job_adapters()
+        mapped_ts_adapters = ts_adapters_used_by_the_map(registered=None)
         for ts_adapter in self.ts_adapters or list():
-            if ts_adapter.lower() not in _registered_job_adapters.keys():
+            if ts_adapter.lower() not in registered_job_adapters.keys() and ts_adapter.lower() not in mapped_ts_adapters:
                 raise InputError(f'Unknown TS adapter: "{ts_adapter}"')
 
         # attributes related to level of theory specifications
@@ -435,6 +447,8 @@ class ARC(object):
         A helper function for dumping this object as a dictionary in a YAML file for restarting ARC.
         """
         restart_dict = dict()
+        restart_dict['schema_version'] = ARC_INPUT_SCHEMA_VERSION
+        restart_dict['arc_version'] = VERSION
         if self.adaptive_levels is not None:
             restart_dict['adaptive_levels'] = [
                 {'atom_range': [atom_range[0], atom_range[1]],
@@ -633,9 +647,11 @@ class ARC(object):
                                    )
 
         self.output = self.scheduler.output
+        record_harmonic_fallback_warnings(self.output, self.scheduler.species_dict)
         save_yaml_file(path=os.path.join(self.project_directory, 'output', 'status.yml'), content=self.output)
 
-        self.clean_check_files(remote_project_paths=self.scheduler.remote_project_paths)
+        self.clean_check_files(remote_project_paths=self.scheduler.cleanable_remote_project_paths(),
+                               keep_local=self.scheduler.keeps_local_check_files())
         self.delete_leftovers()
 
         self.save_project_info_file()
@@ -667,7 +683,7 @@ class ARC(object):
         _yml_scale = assign_frequency_scale_factor(level=_freq_level_for_lookup) if _freq_level_for_lookup is not None else None
         _user_provided_scale = (_yml_scale is None or _yml_scale != self.freq_scale_factor)
 
-        neb_level = resolve_neb_level(self.ts_adapters)
+        neb_level = resolve_neb_level(self.scheduler.ts_adapters)
 
         try:
             write_output_yml(
@@ -676,7 +692,7 @@ class ARC(object):
                 species_dict=self.scheduler.species_dict,
                 reactions=self.scheduler.rxn_list,
                 output_dict=self.output,
-                opt_level=self.opt_level,
+                opt_level=self.get_performed_opt_level(),
                 freq_level=self.freq_level,
                 sp_level=self.sp_level,
                 neb_level=neb_level,
@@ -688,6 +704,8 @@ class ARC(object):
                 arkane_level_of_theory=self.arkane_level_of_theory,
                 irc_requested=self.job_types.get('irc', True),
                 t0=self.t0,
+                ts_adapters=self.scheduler.ts_adapters,
+                ts_adapters_source=self.scheduler.ts_adapters_source,
             )
         except Exception as e:
             logger.error(f'Could not write output.yml: {e}')
@@ -695,6 +713,23 @@ class ARC(object):
         status_dict = self.summary()
         log_footer(execution_time=self.execution_time)
         return status_dict
+
+    def get_performed_opt_level(self) -> Level | None:
+        """
+        Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.
+        A warning names the levels that ran if one of them is another level.
+
+        Returns:
+            Level | None: The level, or ``None`` if it is not known. It is always ``None`` for a composite method.
+        """
+        if self.composite_method is not None or self.opt_level is None:
+            return None
+        ran = {species.opt_level for species in self.scheduler.species_dict.values()} - {None}
+        if {get_level_name(level) for level in ran} - {get_level_name(self.opt_level.simple())}:
+            logger.warning(f'The configured opt level is {self.opt_level.simple()}, but the optimizations ran at '
+                           f'{", ".join(sorted(ran))}. The output file names no opt level.')
+            return None
+        return self.opt_level if ran or self.job_types['opt'] else None
 
     def save_project_info_file(self):
         """
@@ -805,6 +840,16 @@ class ARC(object):
                 if 'errors' in output and output['errors']:
                     logger.info(f'  and errors: {output["errors"]}')
                 logger.info('\n')
+        failure_lines = ts_adapter_failure_lines(self.reactions)
+        if failure_lines:
+            logger.error('TS search adapters raised an exception (tracebacks are logged above):\n  '
+                         + '\n  '.join(failure_lines) + '\n')
+        unknown = getattr(self.scheduler, 'labels_with_unknown_sp_level', None)
+        if unknown:
+            logger.warning(f'The level of the stored sp energy of these species is not known: {", ".join(unknown)}.')
+        no_sp = getattr(self.scheduler, 'labels_with_no_sp', None)
+        if no_sp:
+            logger.warning(f'These species had converged with no sp, and this run asked for it: {", ".join(no_sp)}.')
         return status_dict
 
     def determine_ess_settings(self, diagnostics=False):
@@ -969,7 +1014,7 @@ class ARC(object):
         logger.info(f'Using harmonic frequencies scaling factor: {self.freq_scale_factor} '
                     f'(source: {factor_source}).')
 
-    def clean_check_files(self, remote_project_paths: dict | None = None) -> None:
+    def clean_check_files(self, remote_project_paths: dict | None = None, keep_local: bool = False) -> None:
         """
         Delete ESS checkfiles, both locally and on the servers this project ran jobs on.
         Pass ``True`` to the ``keep_checks`` flag in ARC to avoid deleting check files.
@@ -977,10 +1022,13 @@ class ARC(object):
         Args:
             remote_project_paths (dict, optional): Keys are server names, values are the respective remote
                                                    paths of the project's directory on that server.
+            keep_local (bool, optional): Whether to keep the local check files, e.g., while jobs are left on an
+                                         unreadable queue or held back from one for a restart.
         """
         if self.keep_checks:
             return
-        delete_check_files(self.project_directory)
+        if not keep_local:
+            delete_check_files(self.project_directory)
         delete_check_files_on_servers(remote_project_paths or dict())
 
     def delete_leftovers(self):
@@ -1061,13 +1109,23 @@ class ARC(object):
             logger.info(f'Composite method: {self.composite_method}')
             self.opt_level, self.sp_level = None, None
 
-            if not self.freq_level:
-                self.freq_level = default_levels_of_theory['freq_for_composite']
-                default_flag = ' (composite default)'
+            if self.job_types['freq'] or self.job_types['irc']:
+                if not self.freq_level:
+                    # Prescribed by the composite protocol, not a global default: the scale factor
+                    # stored for a composite is that protocol's own ZPE factor (see level.py). Asked for
+                    # only where this level is actually used, since a composite ARC has no level for must
+                    # not abort a run that never reaches a job it could mispair. Beyond freq jobs that is
+                    # the IRC path: opt_level is None for a composite run, so spawn_post_irc_jobs() opts
+                    # its endpoint species at freq_level.
+                    self.freq_level = get_freq_level_for_composite_method(self.composite_method)
+                    default_flag = ' (composite default)'
+                else:
+                    default_flag = ''
+                logger.info(f'Frequencies:{default_flag} {self.freq_level}')
             else:
-                default_flag = ''
-            self.freq_level = Level(repr=self.freq_level)
-            logger.info(f'Frequencies:{default_flag} {self.freq_level}')
+                logger.warning('Not performing frequency calculation, since it was not requested by the user.')
+            if self.freq_level:
+                self.freq_level = Level(repr=self.freq_level)
 
             if self.job_types['rotors']:
                 if not self.scan_level:
@@ -1289,6 +1347,7 @@ class ARC(object):
         Standardize the paths in the output dictionary.
         """
         if self.output is not None and self.output:
+            replaced = list()
             for label, spc_output in self.output.items():
                 if 'paths' in spc_output:
                     for key, val in spc_output['paths'].items():
@@ -1299,10 +1358,10 @@ class ARC(object):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, val)
                                 elif os.path.isfile(os.path.join(ARC_PATH, 'Projects', val)):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, 'Projects', val)
-                                elif os.path.isfile(os.path.join(globalize_path(
-                                        string=val, project_directory=self.project_directory))):
-                                    self.output[label]['paths'][key] = globalize_path(
-                                        string=val, project_directory=self.project_directory)
+                                else:
+                                    self.output[label]['paths'][key] = replace_left_path(
+                                        path=val, project_directory=self.project_directory, replaced=replaced)
+            warn_of_replaced_paths(replaced=replaced, project_directory=self.project_directory)
             logger.debug(f'output dictionary successfully parsed:\n{self.output}')
         elif self.output is None:
             self.output = dict()
@@ -1337,6 +1396,24 @@ def check_rotor_scan_resolution(rotor_scan_resolution: float | None) -> float | 
                          f'number of steps. Got: {rotor_scan_resolution}, which leaves a remainder of '
                          f'{divmod(360, rotor_scan_resolution)[1]}.')
     return rotor_scan_resolution
+
+
+def ts_adapter_failure_lines(reactions: list) -> list[str]:
+    """
+    List every TS search adapter exception the Scheduler caught, one line per failure, for the run summary.
+
+    Args:
+        reactions (list): The ARCReaction objects of the run.
+
+    Returns:
+        list[str]: Lines naming the reaction, the adapter, the exception type and its message.
+    """
+    lines = list()
+    for rxn in reactions:
+        for failure in getattr(getattr(rxn, 'ts_species', None), 'ts_adapter_failures', None) or []:
+            lines.append(f"{rxn.label}: TS adapter {failure['adapter']!r} raised "
+                         f"{failure['exception_type']}: {failure['message']}")
+    return lines
 
 
 def process_adaptive_levels(adaptive_levels: list | None) -> dict | None:

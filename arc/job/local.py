@@ -4,20 +4,27 @@ When transitioning to Python 3, use
 `subprocess.run() <https://docs.python.org/3/library/subprocess.html#subprocess.run>`_
 """
 
+import contextlib
 import datetime
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
+from collections.abc import Callable
 
 from arc.common import get_logger
-from arc.exceptions import SettingsError
+from arc.exceptions import QueueQueryError, SettingsError
 from arc.imports import settings
-from arc.job.ssh import check_job_status_in_stdout
+from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
+from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout, submission_cap_reached
 
 
 logger = get_logger()
+
+SUBMISSION_CAP_REACHED = 'cap_reached'
 
 servers, check_status_command, submit_command, submit_filenames, delete_command, output_filenames = \
     settings['servers'], settings['check_status_command'], settings['submit_command'], settings['submit_filenames'],\
@@ -28,7 +35,9 @@ def execute_command(command: str | list[str],
                     shell: bool = True,
                     no_fail: bool = False,
                     executable: str | None = None,
-                    ) -> tuple[list | None, list | None]:
+                    return_exit_status: bool = False,
+                    timeout: float | None = None,
+                    ) -> tuple[list | None, list | None] | tuple[list | None, list | None, int | None]:
     """
     Execute a command.
 
@@ -42,10 +51,16 @@ def execute_command(command: str | list[str],
         no_fail (bool, optional): If ``True`` then ARC will not crash if an error is encountered.
         executable (str, optional): Select a specific shell to run with, e.g., '/bin/bash'.
                                     Default shell of the subprocess command is '/bin/sh'.
+        return_exit_status (bool, optional): Whether to also return the command's exit status.
+        timeout (float, optional): Seconds the command may run before it is killed. ``None`` waits for it.
 
-    Returns: tuple[list, list]:
+    Raises:
+        TimeoutError: If the command ran longer than ``timeout`` seconds.
+
+    Returns: tuple[list, list] | tuple[list, list, int]:
         - A list of lines of standard output stream.
         - A list of lines of the standard error stream.
+        - The exit status, only if ``return_exit_status`` is ``True``.
     """
     error = None
     if not isinstance(command, list):
@@ -55,16 +70,19 @@ def execute_command(command: str | list[str],
     sleep_time = 60  # Seconds
     while i < max_times_to_try:
         try:
-            if executable is None:
-                completed_process = subprocess.run(command, shell=shell, capture_output=True)
-            else:
+            if timeout is None:
                 completed_process = subprocess.run(command, shell=shell, capture_output=True, executable=executable)
+            else:
+                completed_process = run_with_timeout(command, shell=shell, executable=executable, timeout=timeout)
+            if return_exit_status:
+                return (_format_stdout(completed_process.stdout), _format_stdout(completed_process.stderr),
+                        completed_process.returncode)
             return _format_stdout(completed_process.stdout), _format_stdout(completed_process.stderr)
         except subprocess.CalledProcessError as e:
             error = e  # Store the error so we can raise a SettingsError if needed.
             if no_fail:
                 _output_command_error_message(command, e, logger.warning)
-                return None, None
+                return (None, None, None) if return_exit_status else (None, None)
             else:
                 _output_command_error_message(command, e, logger.error)
                 logger.error(f'ARC is sleeping for {sleep_time * i} seconds before retrying.\nPlease check whether '
@@ -80,6 +98,76 @@ def execute_command(command: str | list[str],
                         f'\nTips: use "which" command to locate cluster software commands on server.'
                         f'\nExample: type "which sbatch" on a server running Slurm to find the correct '
                         f'sbatch path required in the submit_command dictionary.')
+
+
+def run_with_timeout(command: list[str],
+                     shell: bool,
+                     executable: str | None,
+                     timeout: float,
+                     capture: bool = True,
+                     ) -> subprocess.CompletedProcess:
+    """
+    Run a command in its own process group, and kill the whole group if it runs too long, if a signal ends it, or if
+    ARC is interrupted. In the main thread, a TERM or HUP that ARC does not ignore kills the group, then acts on ARC.
+
+    Args:
+        command (list[str]): The command.
+        shell (bool): Whether to run the command through the shell.
+        executable (str | None): The shell to run it with, ``None`` for the default one.
+        timeout (float): Seconds the command may run.
+        capture (bool, optional): Whether to keep the command's stdout and stderr.
+                                  If ``False``, they go where ARC's own stdout and stderr go.
+
+    Raises:
+        TimeoutError: If the command ran longer than ``timeout`` seconds. Its process group is killed first.
+        BaseException: Anything else that ends the wait, e.g., a ``KeyboardInterrupt``, after the same kill.
+
+    Returns:
+        subprocess.CompletedProcess: The finished command. Its stdout and stderr are ``None`` without ``capture``.
+    """
+    stream = subprocess.PIPE if capture else None
+    process, early_signals, old_handlers = None, list(), dict()
+
+    def kill_group() -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+    def end_by_signal(signum: int, _) -> None:
+        if process is None:
+            early_signals.append(signum)
+            return
+        if process.returncode is None or process.returncode < 0:
+            kill_group()
+        signal.signal(signum, old_handlers[signum])
+        os.kill(os.getpid(), signum)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(signum) not in (signal.SIG_IGN, None):
+                    old_handlers[signum] = signal.getsignal(signum)
+                    signal.signal(signum, end_by_signal)
+        with subprocess.Popen(command, shell=shell, executable=executable, stdout=stream,
+                              stderr=stream, start_new_session=True) as process:
+            try:
+                for signum in early_signals:
+                    end_by_signal(signum, None)
+                stdout, stderr = process.communicate(timeout=timeout)
+            except BaseException as e:
+                kill_group()
+                process.communicate()
+                if isinstance(e, subprocess.TimeoutExpired):
+                    raise TimeoutError(f'The command "{command}" did not finish within {timeout} seconds.') from e
+                raise
+        if process.returncode < 0:
+            kill_group()
+        return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+    finally:
+        for signum, old_handler in old_handlers.items():
+            if signal.getsignal(signum) is end_by_signal:
+                signal.signal(signum, old_handler)
+        for signum in early_signals if process is None else ():
+            os.kill(os.getpid(), signum)
 
 
 def _output_command_error_message(command: list[str],
@@ -149,10 +237,15 @@ def check_job_status(job_id: int) -> str:
         3268.0 R 10 28161 a2726 18
         3269.0 R 10 28161 a2727 17
         3270.0 P 10 28161 a2728 23
+
+    Raises:
+        QueueQueryError: If the queue status command keeps failing, so the job's status is unknown.
     """
     server = 'local'
     cmd = check_status_command[servers[server]['cluster_soft']]
-    stdout = execute_command(cmd)[0]
+    stdout = run_queue_query(lambda: execute_command(cmd, return_exit_status=True,
+                                                     timeout=configured_queue_query_timeout()),
+                             server=server)
     return check_job_status_in_stdout(job_id=job_id, stdout=stdout, server=server)
 
 
@@ -165,7 +258,11 @@ def delete_job(job_id: int | str):
     if not success:
         logger.warning(f'Detected possible error when trying to delete job {job_id}. Checking to see if the job is '
                        f'still running...')
-        running_jobs = check_running_jobs_ids()
+        try:
+            running_jobs = check_running_jobs_ids(missing_command_reads_empty=False)
+        except QueueQueryError as e:
+            logger.warning(f'ARC could not verify whether job {job_id} is still running: {e}')
+            return
         if job_id in running_jobs:
             logger.error(f'Job {job_id} was scheduled for deletion, but the deletion command has appeared to errored. '
                          f'The job is still running.')
@@ -174,9 +271,19 @@ def delete_job(job_id: int | str):
             logger.info(f'Job {job_id} is no longer running.')
 
 
-def check_running_jobs_ids() -> list[str]:
+def check_running_jobs_ids(missing_command_reads_empty: bool = True,
+                           on_missing_command: Callable[[], None] | None = None,
+                           ) -> list[str]:
     """
     Check which jobs are still running on the server for this user.
+
+    Args:
+        missing_command_reads_empty (bool, optional): Whether a missing queue command (exit status 127) reads as no
+                                                      jobs. Pass ``False`` while ARC tracks jobs on the local queue.
+        on_missing_command (Callable[[], None], optional): Called when a missing queue command was read as no jobs.
+
+    Raises:
+        QueueQueryError: If the queue status command keeps failing, so which jobs run is unknown.
 
     Returns:
         list[str]: List of job IDs.
@@ -189,7 +296,11 @@ def check_running_jobs_ids() -> list[str]:
     if cluster_soft not in ['slurm', 'oge', 'sge', 'pbs', 'htcondor']:
         raise ValueError(f"Server cluster software {servers['local']['cluster_soft']} is not supported.")
     cmd = check_status_command[servers['local']['cluster_soft']]
-    stdout = execute_command(cmd)[0]
+    stdout = run_queue_query(lambda: execute_command(cmd, return_exit_status=True,
+                                                     timeout=configured_queue_query_timeout()),
+                             server='local',
+                             missing_command_reads_empty=missing_command_reads_empty,
+                             on_missing_command=on_missing_command)
     running_job_ids = parse_running_jobs_ids(stdout, cluster_soft=cluster_soft)
     return running_job_ids
 
@@ -225,20 +336,26 @@ def submit_job(path: str,
                cluster_soft: str | None = None,
                submit_cmd: str | None = None,
                submit_filename: str | None = None,
-               recursion: bool = False,
+               wait_on_cap: bool = True,
                ) -> tuple[str | None, str | None]:
     """
     Submit a job.
+    If the scheduler refuses the submission because the per-user job cap is reached,
+    the submission is retried every ``SUBMISSION_CAP_WAIT_SECONDS`` until it is accepted,
+    unless ``wait_on_cap`` is ``False``, in which case the refusal is returned immediately
+    so that the caller can resize the submission (e.g., a smaller job array).
 
     Args:
         path (str): The job's folder path, where the submit script is located (just the folder path, w/o the filename).
         cluster_soft (str, optional): The server cluster software.
         submit_cmd (str, optional): The submit command.
         submit_filename (str, optional): The submit script file name.
-        recursion (bool, optional): Whether this call is within a recursion.
+        wait_on_cap (bool, optional): Whether to wait and retry when the per-user job cap is reached.
 
     Returns:
         tuple[str | None, str | None]: job_status, job_id
+            ``job_status`` is ``SUBMISSION_CAP_REACHED`` and ``job_id`` is ``None``
+            if the cap was reached and ``wait_on_cap`` is ``False``.
     """
     cluster_soft = cluster_soft or servers['local']['cluster_soft']
     job_status, job_id = '', ''
@@ -246,36 +363,30 @@ def submit_job(path: str,
     submit_filename = submit_filename or submit_filenames[cluster_soft]
     cmd = f'cd "{path}"; {submit_cmd} {submit_filename}'
     stdout, stderr = execute_command(cmd)
-    if not len(stdout):
+    if not len(stdout) and not submission_cap_reached(cluster_soft, stderr):
         time.sleep(10)
         stdout, stderr = execute_command(cmd)
+    if not wait_on_cap and stderr and submission_cap_reached(cluster_soft, stderr):
+        logger.warning(f'The scheduler refused the submission because of the per-user job cap:\n{stderr}')
+        return SUBMISSION_CAP_REACHED, None
+    waited = False
+    while stderr and submission_cap_reached(cluster_soft, stderr):
+        logger.warning(f'Max number of submitted jobs was reached, sleeping {SUBMISSION_CAP_WAIT_SECONDS} s '
+                       f'before retrying the submission...')
+        time.sleep(SUBMISSION_CAP_WAIT_SECONDS)
+        waited = True
+        stdout, stderr = execute_command(cmd)
+    if waited and len(stdout):
+        logger.info('The job was submitted after waiting for the per-user job cap to clear.')
     if stderr:
-        if cluster_soft.lower() == 'slurm' and any('AssocMaxSubmitJobLimit' in err_line for err_line in stderr):
-            logger.warning(f'Max number of submitted jobs was reached, sleeping...')
-            time.sleep(5 * 60)
-            submit_job(path=path,
-                       cluster_soft=cluster_soft,
-                       submit_cmd=submit_cmd,
-                       submit_filename=submit_filename,
-                       recursion=True,
-                       )
-        if cluster_soft.lower() == 'pbs' and  (any('qsub: would exceed' in err_line for err_line in stderr ) or any('qsub: Maximum number of jobs' in err_line for err_line in stderr)):
-            logger.warning(f'Max number of submitted jobs was reached, sleeping...')
-            time.sleep(5 * 60)
-            submit_job(path=path,
-                       cluster_soft=cluster_soft,
-                       submit_cmd=submit_cmd,
-                       submit_filename=submit_filename,
-                       recursion=True,
-                       )
-        elif cluster_soft.lower() == 'pbs' and any('qsub: Illegal attribute or resource value' in err_line for err_line in stderr):
+        if cluster_soft.lower() == 'pbs' and any('qsub: Illegal attribute or resource value' in err_line for err_line in stderr):
             raise ValueError(f'Got the following error when trying to submit job:\n{stderr}. Please check your submit script')
         elif cluster_soft.lower() == 'pbs' and (
                 any('Please do NOT submit jobs on compute nodes' in err_line for err_line in stderr)
                 or any('Jobs should be submitted on login server' in err_line for err_line in stderr)
         ):
             raise ValueError('PBS job submission attempted from a compute node. Submit jobs from the login server.')
-    if not len(stdout) or recursion:
+    if not len(stdout):
         return None, None
     if len(stderr) > 0 or len(stdout) == 0:
         logger.warning(f'Got the following error when trying to submit job:\n{stderr}.')
@@ -411,12 +522,18 @@ def delete_all_local_arc_jobs(jobs: list[str | int] | None = None) -> None:
 
     Args:
         jobs (list[str | int], optional): Specific ARC job IDs to delete.
+
+    Raises:
+        QueueQueryError: If the queue status command keeps failing, so the jobs to delete are unknown.
     """
     server = 'local'
     if server in servers:
         print('\nDeleting all ARC jobs from local server...')
         cmd = check_status_command[servers[server]['cluster_soft']]
-        stdout = execute_command(cmd, no_fail=True)[0]
+        stdout = run_queue_query(lambda: execute_command(cmd, no_fail=True, return_exit_status=True,
+                                                         timeout=configured_queue_query_timeout()),
+                                 server=server,
+                                 missing_command_reads_empty=True)
         for status_line in stdout:
             s = re.search(r' a\d+', status_line)
             if s is not None:
