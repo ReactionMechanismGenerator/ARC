@@ -70,6 +70,7 @@ def _make_mock_sched(project_directory):
     sched.species_dict = {'H2O': spc}
     sched.output = {'H2O': {'paths': {}, 'job_types': {}}}
     sched.deduce_job_adapter = MagicMock(return_value='gaussian')
+    sched.get_job_level.side_effect = lambda label, level_of_theory, job_type: level_of_theory
     # A real Scheduler defaults this to None (the rotor_scan_resolution input key was not given);
     # spell it out, since a bare MagicMock attribute is truthy and would pose as a run-level value.
     sched.rotor_scan_resolution = None
@@ -220,6 +221,30 @@ class TestTryPipeTsOpt(unittest.TestCase):
         level = Level(method='wb97xd', basis='def2-tzvp')
         handled = self.planner.try_pipe_ts_opt('H2O', xyzs, level)
         self.assertEqual(handled, set())
+
+    def _use_solvated_xtb(self) -> Level:
+        """Let a queued xTB be the program of every job, and get a level of it with a solvation model."""
+        incore = patch('arc.job.pipe.pipe_planner.default_incore_adapters', [])
+        incore.start()
+        self.addCleanup(incore.stop)
+        self.sched.deduce_job_adapter.return_value = 'xtb'
+        self.sched.ess_settings = {'xtb': ['local']}
+        return Level(method='gfn2', solvation_method='alpb', solvent='water')
+
+    def test_solvated_xtb_is_refused_for_the_guesses_of_a_ts(self):
+        """xTB optimizes a TS in the gas phase, so the batch is refused."""
+        level = self._use_solvated_xtb()
+        xyzs = self.sched.species_dict['H2O'].conformers
+        self.sched.species_dict['TS0'] = ARCSpecies(label='TS0', is_ts=True, xyz=xyzs[0])
+        with self.assertRaisesRegex(InputError, 'xTBAdapter'):
+            self.planner.try_pipe_ts_opt('TS0', xyzs, level)
+        self.assertEqual(self.coord.active_pipes, dict())
+
+    def test_solvated_xtb_is_piped_for_the_conformers_of_a_species(self):
+        """xTB applies the solvation model to the optimization of a species that is no TS."""
+        self.sched.conformer_opt_level = self._use_solvated_xtb()
+        self.assertEqual(self.planner.try_pipe_conformers('H2O'), set(range(12)))
+        self.assertEqual([len(pipe.tasks) for pipe in self.coord.active_pipes.values()], [12])
 
 
 class TestTryPipeSpeciesSp(unittest.TestCase):

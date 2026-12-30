@@ -1218,22 +1218,34 @@ class Scheduler(object):
             self.run_sp_job(label)
 
     def _flush_pending_pipe_freq(self) -> None:
-        """Flush pending species freq jobs through planner or fallback."""
+        """
+        Flush pending species freq jobs through planner or fallback.
+
+        A batch runs at ``self.freq_level``, so a species with another adaptive freq level is submitted individually.
+        """
         if not self._pending_pipe_freq:
             return
         pending = set(self._pending_pipe_freq)
         self._pending_pipe_freq.clear()
-        piped = self.pipe_planner.try_pipe_species_freq(sorted(pending))
+        batch = sorted(label for label in pending
+                       if self.get_job_level(label, self.freq_level, 'freq') == self.freq_level)
+        piped = self.pipe_planner.try_pipe_species_freq(batch) if batch else set()
         for label in sorted(pending - piped):
             self.run_freq_job(label)
 
     def _flush_pending_pipe_irc(self) -> None:
-        """Flush pending IRC jobs through planner or fallback."""
+        """
+        Flush pending IRC jobs through planner or fallback.
+
+        A batch runs at ``self.irc_level``, so a TS with another adaptive irc level is submitted individually.
+        """
         if not self._pending_pipe_irc:
             return
         pending = set(self._pending_pipe_irc)
         self._pending_pipe_irc.clear()
-        piped = self.pipe_planner.try_pipe_irc(sorted(pending))
+        batch = sorted((label, direction) for label, direction in pending
+                       if self.get_job_level(label, self.irc_level, 'irc') == self.irc_level)
+        piped = self.pipe_planner.try_pipe_irc(batch) if batch else set()
         for label, direction in sorted(pending - piped):
             self.run_irc_job(label=label, irc_direction=direction)
 

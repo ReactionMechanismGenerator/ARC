@@ -128,11 +128,12 @@ class PipePlanner:
     def try_pipe_conformers(self, label: str) -> set[int]:
         """
         Route conformer optimization through pipe mode.
+        The batch runs at the level that a conf_opt job of the species has, which is the adaptive level if one applies.
 
         Returns:
             set[int]: Conformer indices that were piped (all or empty).
         """
-        level = self.sched.conformer_opt_level
+        level = self.sched.get_job_level(label, self.sched.conformer_opt_level, 'conf_opt')
         n_conformers = len(self.sched.species_dict[label].conformers)
         submitted = self._try_pipe_job(
             run_id=f'{label}_conf_opt',
@@ -217,10 +218,12 @@ class PipePlanner:
     def try_pipe_ts_opt(self, label: str, xyzs: list[dict], level) -> set[int]:
         """
         Route TS optimization jobs through pipe mode.
+        The batch runs at the adaptive level that a conf_opt job of the TS has, or at ``level`` if none applies.
 
         Returns:
             set[int]: TS guess indices that were piped (all or empty).
         """
+        level = self.sched.get_job_level(label, level, 'conf_opt')
         submitted = self._try_pipe_job(
             run_id=f'{label}_ts_opt',
             level=level,
@@ -307,6 +310,7 @@ class PipePlanner:
     def try_pipe_rotor_scans_1d(self, label: str, rotor_indices: list[int]) -> set[int]:
         """
         Batch 1D rotor scan jobs through pipe mode.
+        The batch runs at the level that a scan job of the species has, which is the adaptive level if one applies.
 
         The scan resolution carried in the task payload follows the same precedence the scheduler
         applies to ESS scans in ``set_scan_resolution()``: the run-level ``rotor_scan_resolution``
@@ -319,9 +323,9 @@ class PipePlanner:
         Returns:
             set[int]: Rotor indices that were piped (all or empty).
         """
-        level = self.sched.scan_level
-        if level is None:
+        if self.sched.scan_level is None:
             return set()
+        level = self.sched.get_job_level(label, self.sched.scan_level, 'scan')
         scan_res = self.sched.rotor_scan_resolution or rotor_scan_resolution
         submitted = self._try_pipe_job(
             run_id=f'{label}_scan_1d',

@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.pipe.pipe_state import (
     PipeRunState,
@@ -1527,6 +1528,125 @@ class TestFlushPendingPipeConfSp(unittest.TestCase):
             with patch.object(self.sched, 'run_sp_job') as mock_sp:
                 self.sched._flush_pending_pipe_conf_sp()
         mock_sp.assert_not_called()  # {3,4} - {3,4,99} = empty
+
+
+class TestPipeBatchesWithAdaptiveLevels(unittest.TestCase):
+    """With adaptive levels, a job in a pipe batch runs at the level that the job alone has."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_adaptive_')
+        self.sched = _make_scheduler(self.tmpdir)
+        self.sched.irc_level = Level(repr=default_levels_of_theory['irc'])
+        self.own = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        self.smd = Level(method='ccsd(t)', basis='cc-pvtz', software='molpro', solvation_method='smd', solvent='water')
+        self.small = [f'small_{i:02d}' for i in range(10)]
+        _patch_successful_submission(self)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _set_adaptive_level(self, kinds: tuple, level: Level):
+        """Give the job types ``kinds`` of a species with three heavy atoms or more the level ``level``."""
+        self.sched.adaptive_levels = {(1, 2): {('sp',): self.sched.sp_level}, (3, 'inf'): {kinds: level}}
+
+    def _add_species(self, label: str, smiles: str, is_ts: bool = False) -> ARCSpecies:
+        """Add a species, or a TS with the geometry of that species, to the Scheduler."""
+        xyz = ARCSpecies(label=label, smiles=smiles).get_xyz()
+        spc = ARCSpecies(label=label, is_ts=True, xyz=xyz) if is_ts else ARCSpecies(label=label, smiles=smiles, xyz=xyz)
+        spc.final_xyz = xyz
+        self.sched.species_dict[label] = spc
+        self.sched.output[label] = {'paths': {'geo': '', 'freq': ''}, 'errors': ''}
+        self.sched.job_dict[label] = dict()
+        return spc
+
+    def _add_small_and_large(self, is_ts: bool = False):
+        """Add ten species with one heavy atom and one with three."""
+        for label in self.small:
+            self._add_species(label, 'O', is_ts=is_ts)
+        self._add_species('large', 'CCO', is_ts=is_ts)
+
+    def _get_tasks(self) -> list[TaskSpec]:
+        """Get the tasks of all active pipe runs."""
+        return [task for pipe in self.sched.active_pipes.values() for task in pipe.tasks]
+
+    def _flush(self, flush) -> tuple[list, set, list]:
+        """
+        Call a flush method with the execution of a job replaced.
+
+        Returns:
+            tuple[list, set, list]: The piped labels, the levels in the batch, and the label, type and level
+                                    of each job that is sent alone.
+        """
+        with patch('arc.job.adapter.JobAdapter.execute', autospec=True) as mock_execute, \
+                patch.object(self.sched, 'save_restart_dict'):
+            flush()
+        tasks, jobs = self._get_tasks(), [c.args[0] for c in mock_execute.call_args_list]
+        return sorted(task.owner_key for task in tasks), {Level(repr=task.level).simple() for task in tasks}, \
+            [(job.species[0].label, job.job_type, job.level.simple()) for job in jobs]
+
+    def _pipe_scans(self) -> set[int]:
+        """Pipe 12 rotors of the large species."""
+        self._add_species('large', 'CCO').rotors_dict = {i: {'torsion': [0, 1, 2, 3], 'success': None}
+                                                         for i in range(12)}
+        return self.sched.pipe_planner.try_pipe_rotor_scans_1d('large', list(range(12)))
+
+    def _assert_piped_at_own_level(self, handled: set[int]):
+        """Assert that 12 tasks are piped, all at the adaptive level of the large species."""
+        self.assertEqual(handled, set(range(12)))
+        self.assertEqual([str(Level(repr=task.level)) for task in self._get_tasks()], [str(self.own)] * 12)
+
+    def test_freq(self):
+        """A frequency runs at the adaptive level that the optimization of the species has."""
+        self._set_adaptive_level(('opt', 'freq'), self.own)
+        self._add_small_and_large()
+        self.sched._pending_pipe_freq = set(self.small + ['large'])
+        self.assertNotEqual(self.own, self.sched.freq_level)
+        self.assertEqual(self._flush(self.sched._flush_pending_pipe_freq),
+                         (self.small, {'wb97xd/def2tzvp'}, [('large', 'freq', 'b3lyp/6-31g(d)')]))
+        self.assertEqual(self.sched.freq_level.simple(), 'wb97xd/def2tzvp')
+        self.assertEqual(self.sched.get_job_level('large', self.sched.opt_level, 'opt'), self.own)
+
+    def test_irc(self):
+        """An IRC of a TS with another adaptive level runs alone, and the others are piped."""
+        self._set_adaptive_level(('irc',), self.own)
+        self._add_small_and_large(is_ts=True)
+        self.sched._pending_pipe_irc = {(label, 'forward') for label in self.small + ['large']}
+        self.assertEqual(self._flush(self.sched._flush_pending_pipe_irc),
+                         (self.small, {'wb97xd/def2tzvp'}, [('large', 'irc', 'b3lyp/6-31g(d)')]))
+
+    def test_conformers(self):
+        """The conformers of a species are optimized at its adaptive level."""
+        self._set_adaptive_level(('conf_opt',), self.own)
+        spc = self._add_species('large', 'CCO')
+        spc.conformers, spc.conformer_energies = [spc.get_xyz()] * 12, [None] * 12
+        self._assert_piped_at_own_level(self.sched.pipe_planner.try_pipe_conformers('large'))
+
+    def test_ts_guesses(self):
+        """The guesses of a TS are optimized at its adaptive level for conformers."""
+        self._set_adaptive_level(('conf_opt',), self.own)
+        xyzs = [self._add_species('large', 'CCO', is_ts=True).get_xyz()] * 12
+        self._assert_piped_at_own_level(
+            self.sched.pipe_planner.try_pipe_ts_opt('large', xyzs, self.sched.ts_guess_level))
+
+    def test_scans(self):
+        """The rotors of a species are scanned at its adaptive level."""
+        self._set_adaptive_level(('scan',), self.own)
+        self._assert_piped_at_own_level(self._pipe_scans())
+
+    def test_the_solvation_of_a_level_that_does_not_run_is_not_refused(self):
+        """A solvation model of the configured level does not matter to a species with another level."""
+        self._set_adaptive_level(('scan',), self.own)
+        self.sched.scan_level = self.smd
+        self._assert_piped_at_own_level(self._pipe_scans())
+
+    def test_the_solvation_of_the_level_that_runs_is_refused(self):
+        """A solvation model of the adaptive level that the program cannot apply is refused."""
+        self._set_adaptive_level(('scan',), self.smd)
+        with self.assertRaisesRegex(InputError, 'MolproAdapter'):
+            self._pipe_scans()
+        self.assertEqual(self.sched.active_pipes, dict())
 
 
 class TestDeterministicEssError(unittest.TestCase):
