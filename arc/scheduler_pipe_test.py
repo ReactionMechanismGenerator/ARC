@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from arc.imports import settings
@@ -1337,11 +1338,17 @@ class TestFlushPendingPipeSp(unittest.TestCase):
         fallback_labels = sorted([c.args[0] for c in mock_sp.call_args_list])
         self.assertEqual(fallback_labels, ['spc_A', 'spc_C'])
 
-    def test_flush_skips_pipe_for_species_whose_sp_level_equals_opt_level(self):
-        """Species whose sp energy comes from the opt output are not batched, other species are."""
+    def add_opt_job(self, label):
+        """Give a species an opt job of this session at the opt level, whose output is its geometry path."""
+        self.sched.job_dict[label] = {'opt': {'opt_a1': SimpleNamespace(
+            level=self.sched.opt_level, local_path_to_output_file=self.sched.output[label]['paths']['geo'])}}
+
+    def test_flush_skips_pipe_only_for_species_with_an_opt_job_at_the_sp_level(self):
+        """A species whose opt job supplies the sp energy is not batched, one with only a geometry path is."""
         self.sched._pending_pipe_sp = {'spc_A', 'spc_B'}
         self.sched.output['spc_A'] = {'paths': {'geo': '/path/to/spc_A_opt.log'}}
-        self.sched.output['spc_B'] = {'paths': {'geo': ''}}
+        self.sched.output['spc_B'] = {'paths': {'geo': '/path/to/spc_B_opt.log'}}
+        self.add_opt_job('spc_A')
         self.sched.sp_level = self.sched.opt_level
         with patch.object(self.sched.pipe_planner, 'try_pipe_species_sp', return_value={'spc_B'}) as mock_planner, \
              patch.object(self.sched, 'run_sp_job') as mock_sp:
@@ -1394,8 +1401,9 @@ class TestFlushPendingPipeSp(unittest.TestCase):
                          [('large', 'sp', adaptive_level)])
 
     def test_sp_reuses_opt_output(self):
-        """The sp job is skipped only for an identical, non-composite level with a known opt geometry path."""
+        """The sp job is skipped only for an identical, non-composite level with an opt job that made the geometry."""
         self.sched.output['spc_A'] = {'paths': {'geo': '/path/to/spc_A_opt.log'}}
+        self.add_opt_job('spc_A')
         self.sched.sp_level = self.sched.opt_level
         self.assertTrue(self.sched.sp_reuses_opt_output('spc_A'))
         self.sched.output['spc_A']['paths']['geo'] = ''

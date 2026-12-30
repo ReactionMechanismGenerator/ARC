@@ -59,6 +59,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      ts_adapter_install_targets,
                                      ts_adapters_by_rmg_family,
                                      ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.gaussian import get_gaussian_basis
 from arc.job.adapters.ts.availability import ts_adapter_unavailable_reason
 from arc.job.adapters.ts.crest import setting_unavailable_reason as crest_setting_unavailable_reason
 from arc.job.factory import job_factory
@@ -125,6 +126,18 @@ def _ts_guess_path_provenance(tsg: object) -> tuple[str | None, str | None]:
         if source_key and source_paths.get(source):
             return source_key, source_paths[source]
     return None, None
+
+
+def get_level_name(level: Level | dict | str) -> str:
+    """
+    Name a level of theory by what decides its energy, e.g., ``'wb97xd/def2tzvp'`` for wB97XD/def2-TZVP in Gaussian.
+
+    The program, its version, and the ``args`` are left out. The name of a ``def2-`` basis is the one that Gaussian
+    uses, and CBS-QB3-Paraskevas is named CBS-QB3, as it is run.
+    """
+    name = level if isinstance(level, str) else Level(repr=level).string_representation(include_args=False)
+    name = re.sub(r", software(_version)?: [^,']*", '', name.lower())
+    return name.replace('def2-', 'def2').replace('cbs-qb3-paraskevas', 'cbs-qb3')
 
 LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     default_job_types, default_ts_adapters, max_ess_trsh, max_rotor_trsh, rotor_scan_resolution, servers_dict = \
@@ -687,6 +700,8 @@ class Scheduler(object):
         ts_adapters (list): Entries represent different TS adapters.
         report_e_elect (bool): Whether to report electronic energy.
         skip_nmd (bool): Whether to skip normal mode displacement check.
+        labels_with_unknown_sp_level (list): The labels of species with a stored sp energy whose level is not known.
+        labels_with_no_sp (list): The labels of species that had converged with no sp before a restart asked for it.
     """
 
     def __init__(self,
@@ -820,6 +835,8 @@ class Scheduler(object):
                            f'ARC computes its solvated and gas-phase single-point energies, but does not apply '
                            f'them to thermo or kinetics.')
         self.unique_species_labels = list()
+        self.labels_with_unknown_sp_level = list()
+        self.labels_with_no_sp = list()
         self.stability_unimplemented_ess = set()
         self.unbreakable_reference_ess = set()
         self.single_electron_levels = set()
@@ -956,6 +973,8 @@ class Scheduler(object):
                     species.initial_xyz = species.conformers[0]
                 if species.label not in self.running_jobs:
                     self.running_jobs[species.label if not species.multi_species else species.multi_species] = list()
+                had_converged = bool(self.output[species.label]['convergence'])
+                only_sp_is_owed = self.drop_sp_at_another_level(species.label) and had_converged
                 if self.output[species.label]['convergence']:
                     # A converged species is scheduled no further, except for a rotor that was never scanned.
                     if restored_rotor_scans_owed:
@@ -971,15 +990,15 @@ class Scheduler(object):
                             self.run_composite_job(species.label)
                         else:
                             self.run_sp_job(label=species.label)
-                        if self.job_types['onedmin']:
+                        if self.job_types['onedmin'] and not only_sp_is_owed:
                             self.run_onedmin_job(species.label)
                 elif species.get_xyz(generate=False) and not self.job_types['conf_opt'] and not self.job_types['opt'] \
                         and species.irc_label is None:
-                    if self.job_types['freq']:
+                    if self.job_types['freq'] and not (only_sp_is_owed and self.output[species.label]['paths']['freq']):
                         self.run_freq_job(species.label)
                     if self.job_types['sp'] and not self.is_solvation_scheme_sp(species.label):
                         self.run_sp_job(species.label)
-                    if self.job_types['rotors']:
+                    if self.job_types['rotors'] and (restored_rotor_scans_owed or not only_sp_is_owed):
                         if not self.job_types['opt']:
                             self.run_scan_jobs(species.label)
 
@@ -1016,13 +1035,14 @@ class Scheduler(object):
                                 self.run_opt_job(species.label, fine=self.fine_only)
                         if self.output[species.label]['paths']['geo'] and 'sp' not in self.job_dict[species.label].keys() \
                                 and not self.output[species.label]['paths']['sp'] and self.job_types['sp'] \
-                                and species.irc_label is None:
+                                and (species.irc_label is None or species.is_ts):
                             self.run_sp_job(species.label)
                         if self.output[species.label]['paths']['geo'] and 'freq' not in self.job_dict[species.label].keys() \
                                 and not self.output[species.label]['paths']['freq'] and self.job_types['freq'] \
                                 and (species.is_ts or species.number_of_atoms > 1) and species.irc_label is None:
                             self.run_freq_job(species.label)
-                        if self.rotor_scans_pending_on_restart(species):
+                        if restored_rotor_scans_owed if only_sp_is_owed \
+                                else self.rotor_scans_pending_on_restart(species):
                             # Additional restart-related checks are performed within run_scan_jobs().
                             self.run_scan_jobs(species.label)
                 if self.is_solvation_scheme_sp(species.label):
@@ -2571,12 +2591,34 @@ class Scheduler(object):
             self.run_job(label=label, xyz=self.species_dict[label].get_xyz(generate=False),
                          level_of_theory=self.freq_level, job_type='freq')
 
+    def get_opt_job_for_sp(self, label: str, level: Level | None = None) -> JobAdapter | None:
+        """
+        Get the optimization job of this session whose output holds the sp energy of a species.
+
+        This job made the geometry of the species, and ran at the level that the sp job would run at. There is none
+        if the configured sp and opt levels differ, if the method is composite, or for a TS at an xtb level.
+
+        Args:
+            label (str): The species label.
+            level (Level, optional): The sp level. Defaults to ``self.sp_level``.
+
+        Returns:
+            JobAdapter | None: The optimization job, or ``None`` if an sp job is needed.
+        """
+        level = level or self.sp_level
+        if level != self.opt_level or self.composite_method \
+                or (level.software == 'xtb' and self.species_dict[label].is_ts):
+            return None
+        sp_level = self.get_job_level(label, level, 'sp').copy()
+        if sp_level.software == 'gaussian' and sp_level.basis is not None:
+            sp_level.basis = get_gaussian_basis(sp_level.basis)
+        geo_path = self.output[label].get('paths', dict()).get('geo')
+        return next((job for job in self.job_dict.get(label, dict()).get('opt', dict()).values()
+                     if geo_path and job.local_path_to_output_file == geo_path and job.level == sp_level), None)
+
     def sp_reuses_opt_output(self, label: str, level: Level | None = None) -> bool:
         """
         Whether the sp energy of a species is parsed from its optimization output, so that no sp job is needed.
-
-        This holds when the sp level equals the optimization level, the method is not composite, the species
-        is not an xtb TS, and the optimization geometry path is known.
 
         Args:
             label (str): The species label.
@@ -2585,11 +2627,7 @@ class Scheduler(object):
         Returns:
             bool: ``True`` if the optimization output serves as the sp output.
         """
-        level = level or self.sp_level
-        return bool(level == self.opt_level and not self.composite_method
-                    and not (level.software == 'xtb' and self.species_dict[label].is_ts)
-                    and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
-                    and self.output[label]['paths']['geo'])
+        return self.get_opt_job_for_sp(label, level) is not None
 
     def lacks_active_space(self, label: str, level: Level | None) -> bool:
         """
@@ -2639,6 +2677,61 @@ class Scheduler(object):
         logger.error(f'{reason}{source}. Not running the sp job of {label}.')
         self.output[label]['errors'] += f'Error: {reason}; '
 
+    def get_asked_sp_level(self, label: str) -> Level:
+        """Get the level at which the main sp job of a species runs."""
+        return self.get_job_level(label, self.sp_level, 'sp')
+
+    def drop_sp_at_another_level(self, label: str) -> bool:
+        """
+        Drop the stored sp results of a species if they are not at the asked sp level, and return whether it did so.
+        An energy of an unknown level is kept with a warning. ``opt_level`` is the level of an energy that an older ARC
+        read from the opt output, unless adaptive levels are used, or the asked level differs from it only by what
+        ``opt_level`` does not hold, e.g., the dispersion. A species that converged with no sp path had no sp, since an
+        energy that is taken from the opt output on purpose has that output as its sp path. IRC species need no sp.
+        """
+        species, output = self.species_dict[label], self.output[label]
+        paths = output.get('paths', dict())
+        if not self.job_types['sp'] or self.composite_method or self.sp_level is None:
+            return False
+        had_no_sp = output['convergence'] and not paths.get('sp') and (species.is_ts or species.irc_label is None)
+        if not had_no_sp and (not paths.get('sp') or not output['job_types'].get('sp')):
+            return False
+        asked_level = self.get_asked_sp_level(label)
+        if had_no_sp:
+            self.labels_with_no_sp.append(label)
+            opt_level = get_level_name(species.opt_level) if species.opt_level else 'an unknown level'
+            source = f', its energy is from the optimization at {opt_level}' \
+                if species.e_elect is not None and not paths.get('composite') else ''
+            logger.warning(f'No sp ran for {label}{source}. Running its sp at {get_level_name(asked_level)}.')
+            self.drop_sp(label)
+            return True
+        asked, stored = get_level_name(asked_level), species.sp_level and get_level_name(species.sp_level)
+        if not stored and species.opt_level and paths['sp'] == paths.get('geo') and self.adaptive_levels is None:
+            opt = get_level_name(species.opt_level)
+            stored = opt if opt == asked or opt != get_level_name(asked_level.simple()) else None
+        if not stored and label not in self.labels_with_unknown_sp_level:
+            self.labels_with_unknown_sp_level.append(label)
+            logger.warning(f'The level of the stored sp energy of {label} is not known. It is kept and taken as '
+                           f'{asked}. If it is at another level, write that level as "sp_level" of {label} in the '
+                           f'restart file, and ARC will run the sp again.')
+        if not stored or stored == asked:
+            return False
+        logger.warning(f'The stored sp energy of {label} was computed at {stored}. Running its sp at {asked}.')
+        self.drop_sp(label)
+        return True
+
+    def drop_sp(self, label: str):
+        """Drop the sp results of a species, and the energy checks of the reactions in which it takes part."""
+        species, output = self.species_dict[label], self.output[label]
+        paths = output['paths']
+        paths.update({key: '' for key in ('sp', 'sp_sol', 'sp_no_sol') if key in paths})
+        output['job_types']['sp'], output['convergence'] = False, None
+        self.output_multi_spc.get(species.multi_species, dict()).pop('sp', None)
+        species.e_elect, species.t1, species.sp_level = None, None, None
+        for rxn in self.rxn_list:
+            if label in rxn.reactants + rxn.products + [rxn.ts_label]:
+                rxn.ts_species.ts_checks.update({'E0': None, 'e_elect': None})
+
     def run_sp_job(self,
                    label: str,
                    level: Level | None = None,
@@ -2671,29 +2764,13 @@ class Scheduler(object):
                          job_type='conf_sp',
                          conformer=conformer)
             return
-        if self.sp_reuses_opt_output(label, level):
+        opt_job = self.get_opt_job_for_sp(label, level)
+        if opt_job is not None:
             logger.info(f'Not running an sp job for {label} at {level} since the optimization was done at the '
                         f'same level of theory. Using the optimization output to parse the sp energy.')
-            recent_opt_job_name, recent_opt_job = 'opt_a0', None
-            if 'opt' in self.job_dict[label].keys():
-                for opt_job_name, opt_job in self.job_dict[label]['opt'].items():
-                    if int(opt_job_name.split('_a')[-1]) > int(recent_opt_job_name.split('_a')[-1]):
-                        recent_opt_job_name, recent_opt_job = opt_job_name, opt_job
-                if recent_opt_job is not None:
-                    recent_opt_job.rename_output_file()
-                self.post_sp_actions(label=label,
-                                     sp_path=os.path.join(recent_opt_job.local_path_to_output_file),
-                                     level=level,
-                                     job=recent_opt_job,
-                                     )
-            # If opt is not in the job dictionary, the likely explanation is this job has been restarted
-            elif 'geo' in self.output[label]['paths']:  # Then just use this path directly
-                self.post_sp_actions(label=label,
-                                     sp_path=self.output[label]['paths']['geo'],
-                                     level=level,
-                                     )
-            else:
-                raise RuntimeError(f'Unable to set the path for the sp job for species {label}')
+            opt_job.rename_output_file()
+            self.post_sp_actions(label=label, sp_path=opt_job.local_path_to_output_file, level=opt_job.level,
+                                 job=opt_job)
             return
 
         if 'sp' not in self.job_dict[label].keys():
@@ -2701,7 +2778,13 @@ class Scheduler(object):
         if self.composite_method:
             raise SchedulerError(f'run_sp_job() was called for {label} which has a composite method level of theory')
         sp_level = self.get_job_level(label, level, 'sp')
-        if 'mrci' in sp_level.method or 'rs2' in sp_level.method:
+        is_multireference = 'mrci' in sp_level.method or 'rs2' in sp_level.method
+        if self.job_types['sp'] and level == self.opt_level and self.output[label]['paths'].get('geo') \
+                and not (level.software == 'xtb' and self.species_dict[label].is_ts) \
+                and not (is_multireference and self.job_dict[label]['sp']):
+            logger.info(f'Running an sp job for {label} at {sp_level}: no optimization job of this session is known '
+                        f'to have made its geometry at this level.')
+        if is_multireference:
             prelim_level = 'ccsd/cc-pvdz'
             if self.job_dict[label]['sp'] or self.get_job_level(label, prelim_level, 'sp') != prelim_level:
                 prelim_path = self.output[label]['paths']['sp'] if self.job_dict[label]['sp'] else ''
@@ -4825,7 +4908,9 @@ class Scheduler(object):
         self.output[spc_label]['job_types']['opt'] = True
         if self.job_types['fine']:
             self.output[spc_label]['job_types']['fine'] = True
-        self.species_dict[spc_label].opt_level = self.opt_level.simple()
+        configured, ran = self.opt_level.simple() if self.opt_level is not None else '', job.level.simple()
+        same_level = get_level_name(configured) == get_level_name(ran)
+        self.species_dict[spc_label].opt_level = configured if same_level else ran
         plotter.save_geo(species=self.species_dict[spc_label], project_directory=self.project_directory)
         if self.species_dict[spc_label].is_ts:
             rxn_str = f' of reaction {self.species_dict[spc_label].rxn_label}' \
@@ -5300,6 +5385,11 @@ class Scheduler(object):
                                  level=job.level,
                                  job=job,
                                  )
+            if self.drop_sp_at_another_level(label):
+                running = [sp_job.level for job_name, sp_job in self.job_dict[label].get('sp', dict()).items()
+                           if job_name in self.running_jobs.get(label, list())]
+                if get_level_name(self.get_asked_sp_level(label)) not in map(get_level_name, running):
+                    self.run_sp_job(label)
             # Update restart dictionary and save the yaml restart file:
             self.save_restart_dict()
             if self.species_dict[label].number_of_atoms == 1:
@@ -5324,15 +5414,8 @@ class Scheduler(object):
         where one ran and the optimization job where the sp level equals the opt level and no
         sp job was submitted. Its SCF reference is recorded here, under 'sp', because it is the
         job that supplied the energy whichever of the two it is. A caller that has no job to
-        name, a species restored from a restart among them, records nothing.
-
-        THE ONE CALLER THAT NAMES NO JOB is ``run_sp_job``'s path for a project restarted with no
-        opt job left in its job dictionary, which reaches the optimization log through
-        ``output[label]['paths']['geo']`` and has no job object to hand over. It is reached only
-        where the sp level equals the opt level, where one job supplied both the geometry and the
-        energy and the two therefore share one SCF reference by construction, so the reference
-        comparison that record feeds has nothing to find. What it costs is that ``output.yml``
-        reports a null ``reference_mismatch`` for such a project rather than ``false``.
+        name, which is a composite job's or a pipe run's, records nothing.
+        No E0 check and no solvation-scheme sp follows a job at another level than the asked one.
 
         Args:
             label (str): The species label.
@@ -5353,6 +5436,7 @@ class Scheduler(object):
         if self.sp_level is not None and 'ccsd' in self.sp_level.method:
             self.species_dict[label].t1 = parser.parse_t1(self.output[label]['paths']['sp'])
         self.species_dict[label].e_elect = parser.parse_e_elect(self.output[label]['paths']['sp'])
+        self.species_dict[label].sp_level = get_level_name(level) if level is not None else None
         self.check_spin_contamination(label=label, sp_path=self.output[label]['paths']['sp'])
         if level is not None and level.method_type == 'wavefunction' and self.species_dict[label].active is None:
             self.species_dict[label].active = parser.parse_active_space(sp_path=self.output[label]['paths']['sp'],
@@ -5365,6 +5449,11 @@ class Scheduler(object):
                 txt += ". It might have multireference characteristic."
             logger.info(f'Species {label} has a T1 diagnostic parameter of {self.species_dict[label].t1}{txt}')
             self.output[label]['info'] += f'T1 = {self.species_dict[label].t1}; '
+
+        if job is not None and self.job_types['sp'] and self.sp_level is not None \
+                and self.species_dict[label].sp_level != get_level_name(self.get_asked_sp_level(label)):
+            self.output[label]['job_types']['sp'] = True
+            return
 
         has_scheme_level = getattr(self.sp_level, 'solvation_scheme_level', None) is not None
         if has_scheme_level:
