@@ -17,7 +17,7 @@ from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.factory import get_registered_job_adapters
 from arc.main import check_rotor_scan_resolution
-from arc.species.species import lift_legacy_extension_keys
+from arc.species.species import lift_legacy_extension_keys, normalize_bdes
 from arc.statmech.adapter import StatmechEnum
 
 
@@ -201,6 +201,7 @@ class Species(BaseModel):
     rxn_label: str | None = None
     rxn_zone_atom_indices: list | None = None
     scf_references: dict | None = None
+    skipped_methods: dict[str, str] | None = None
     smiles: str | None = None
     stability_analysis_ran: Flag = False
     stability_pending_opt_job: str | None = None
@@ -241,6 +242,20 @@ class Species(BaseModel):
             return lift_legacy_extension_keys(data)
         except InputError as e:
             raise ValueError(str(e)) from e
+
+    @field_validator('bdes', mode='before')
+    @classmethod
+    def normalize_bdes(cls, value):
+        """
+        Accept the bare string ``'all_h'`` for ``bdes`` and normalize it to ``['all_h']``.
+
+        Args:
+            value: The raw ``bdes`` value.
+
+        Returns:
+            The list form for ``'all_h'``, or the original value for anything else.
+        """
+        return normalize_bdes(value)
 
     @model_validator(mode='after')
     def check_label_specified(self) -> 'Species':
@@ -304,11 +319,15 @@ class Reaction(BaseModel):
     done_opt_r_n_p: Flag | None = None
     extensions: dict[str, dict] | None = None
     family: str | None = None
+    family_candidates: list[dict] | None = None
     family_own_reverse: Flag | None = None
+    family_source: str | None = None
+    family_tie: dict | None = None
     index: StrictInt | None = None
     kinetics: dict | None = None
     long_kinetic_description: str | None = None
     multiplicity: Annotated[int, Field(ge=1, strict=True)] | None = None
+    n_family_candidates: StrictInt | None = None
     p_species: list[ReactionSpecies] | None = None
     preserve_param_in_scan: list | None = None
     products: list[str] | None = None

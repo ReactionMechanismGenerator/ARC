@@ -10,7 +10,14 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from arc.common import ARC_PATH
+import pytest
+
+import arc.main
+from arc.common import ARC_PATH, read_yaml_file, save_yaml_file
+from arc.exceptions import InputError
+from arc.job.adapters.mockter import MockAdapter
+from arc.level import Level
+from arc.species import ARCSpecies
 
 
 def _load_arc_cli():
@@ -18,6 +25,39 @@ def _load_arc_cli():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class _StoppedAtLog(Exception):
+    """Raised in place of ``initialize_log()``, which starts git. It carries the project directory ARC uses."""
+
+
+def _stop_arc_at_its_log(monkeypatch, tmp_path):
+    """Start in an empty folder, stop ARC once it made its project directory, and detach the log files of other tests"""
+
+    def stop(project_directory, **kwargs):
+        raise _StoppedAtLog(project_directory)
+
+    monkeypatch.setattr(arc.main, 'initialize_log', stop)
+    monkeypatch.setattr(arc.main.logger, 'handlers', list())
+    for name in ['start', 'inputs']:
+        (tmp_path / name).mkdir()
+    monkeypatch.chdir(tmp_path / 'start')
+
+
+def _patch_home(monkeypatch, tmp_path):
+    """Make a folder of the test the home folder"""
+    for name in ['HOME', 'USERPROFILE']:
+        monkeypatch.setenv(name, str(tmp_path / 'home'))
+
+
+def _run_main(module, monkeypatch, tmp_path, stated):
+    """Run ``main()`` on a new input file that states a project directory, and return the one that ARC uses"""
+    input_file = tmp_path / 'inputs' / 'input.yml'
+    input_file.write_text(f'project: p\nproject_directory: {stated}\n')
+    monkeypatch.setattr(sys, 'argv', ['ARC.py', os.path.relpath(input_file)])
+    with pytest.raises(_StoppedAtLog) as stopped:
+        module.main()
+    return stopped.value.args[0]
 
 
 class TestStandaloneTCKDBHook(unittest.TestCase):
@@ -292,6 +332,89 @@ class TestInvalidInputReporting(unittest.TestCase):
         """A non-string top-level key is reported through the validation seam, not as a TypeError."""
         stderr = self._run_main_on('project: test\n1: x\n')
         self.assertIn('Invalid ARC input file', stderr)
+
+
+@pytest.mark.parametrize('started_in', ['inputs', 'start'])
+@pytest.mark.parametrize('stated, expected', [('runs/p', 'inputs/runs/p'), ('./p', 'inputs/p'), ('../p', 'p'),
+                                              ('.', 'inputs')])
+def test_a_relative_project_directory_is_counted_from_the_input_file(monkeypatch, tmp_path, started_in, stated,
+                                                                     expected):
+    """Test that a relative project directory is counted from the input file, wherever ARC is started"""
+    module = _load_arc_cli()
+    _stop_arc_at_its_log(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path / started_in)
+    assert _run_main(module, monkeypatch, tmp_path, stated) == str(tmp_path / expected)
+    assert (tmp_path / expected).is_dir()
+    assert os.listdir(tmp_path / 'start') == []
+
+
+def test_a_project_directory_with_a_tilde_is_in_the_home_folder(monkeypatch, tmp_path):
+    """Test that a project directory below ``~`` is in the home folder, and no folder is named ``~``"""
+    module = _load_arc_cli()
+    _stop_arc_at_its_log(monkeypatch, tmp_path)
+    _patch_home(monkeypatch, tmp_path)
+    assert _run_main(module, monkeypatch, tmp_path, '~/runs/p') == str(tmp_path / 'home' / 'runs' / 'p')
+    assert (tmp_path / 'home' / 'runs' / 'p').is_dir()
+    assert os.listdir(tmp_path / 'start') == []
+    assert os.listdir(tmp_path / 'inputs') == ['input.yml']
+
+
+def test_a_project_with_a_relative_directory_restarts_in_its_own_folder(monkeypatch, tmp_path):
+    """Test that the saved paths of a project with a relative directory name its files in a restart started there"""
+    module = _load_arc_cli()
+    _stop_arc_at_its_log(monkeypatch, tmp_path)
+    project_directory = _run_main(module, monkeypatch, tmp_path, 'runs/p')
+    job = MockAdapter(project='p', project_directory=project_directory, job_type='opt', job_num=1, job_name='opt_a1',
+                      level=Level(method='CCMockSD(T)', basis='cc-pVmockZ'), testing=True,
+                      species=[ARCSpecies(label='O', xyz=['O 0 0 1'], multiplicity=3)])
+    for path in [job.local_path_to_output_file, job.local_path_to_check_file]:
+        with open(path, 'w') as f:
+            f.write('a result')
+    save_yaml_file(path=os.path.join(project_directory, 'restart.yml'),
+                   content={'output': {'O': {'paths': {'geo': job.local_path_to_output_file}}},
+                            'species': [{'label': 'O', 'checkfile': job.local_path_to_check_file}]})
+    monkeypatch.chdir(project_directory)
+    content = read_yaml_file(path='restart.yml', project_directory=os.getcwd())
+    assert os.path.isfile(content['output']['O']['paths']['geo'])
+    assert os.path.isfile(content['species'][0]['checkfile'])
+
+
+def test_a_project_directory_of_an_unknown_user_is_refused(monkeypatch, tmp_path):
+    """Test that ARC.py and ARC name a user without a home folder, and make no folder"""
+    module = _load_arc_cli()
+    _stop_arc_at_its_log(monkeypatch, tmp_path)
+    with pytest.raises(InputError, match='~no_such_user_x/p'):
+        _run_main(module, monkeypatch, tmp_path, '~no_such_user_x/p')
+    with pytest.raises(InputError, match='~no_such_user_x/p'):
+        arc.main.ARC(project='p', project_directory='~no_such_user_x/p')
+    assert os.listdir(tmp_path / 'start') == []
+    assert os.listdir(tmp_path / 'inputs') == ['input.yml']
+
+
+@pytest.mark.parametrize('stated, expected', [('runs/p', 'start/runs/p'), ('~/p', 'home/p'),
+                                              ('', 'arc/Projects/p')])
+def test_the_project_directory_given_to_arc_becomes_absolute(monkeypatch, tmp_path, stated, expected):
+    """Test that ARC counts a relative project directory from the current folder, and an empty one as not given"""
+    _stop_arc_at_its_log(monkeypatch, tmp_path)
+    monkeypatch.setattr(arc.main, 'ARC_PATH', str(tmp_path / 'arc'))
+    if stated.startswith('~'):
+        _patch_home(monkeypatch, tmp_path)
+    with pytest.raises(_StoppedAtLog) as stopped:
+        arc.main.ARC(project='p', project_directory=stated)
+    assert stopped.value.args[0] == str(tmp_path / expected)
+    assert (tmp_path / expected).is_dir()
+
+
+@pytest.mark.parametrize('stated', ['real/p', 'real/p/', 'link/p'])
+def test_an_absolute_project_directory_is_kept(monkeypatch, tmp_path, stated):
+    """Test that an absolute project directory stays the same folder, and a symbolic link in it is kept"""
+    module = _load_arc_cli()
+    _stop_arc_at_its_log(monkeypatch, tmp_path)
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'real')
+    project_directory = _run_main(module, monkeypatch, tmp_path, f'{tmp_path}/{stated}')
+    assert project_directory.rstrip('/') == f'{tmp_path}/{stated}'.rstrip('/')
+    assert (tmp_path / 'real' / 'p').is_dir()
 
 
 if __name__ == '__main__':

@@ -33,7 +33,8 @@ Top-Level Keys
 Project and execution:
 
 * ``project`` - project name. Required for new projects.
-* ``project_directory`` - local directory for project output.
+* ``project_directory`` - local directory for project output. A relative path is counted from the folder of the
+  input file, and ``~`` is the home folder.
 * ``verbose`` - logging level.
 * ``running_jobs`` - restart state for submitted jobs.
 * ``output`` - restart/status state for species.
@@ -145,7 +146,7 @@ Thermo and output behavior:
 * ``include_in_thermo_lib`` - include species in output thermo library.
 * ``e0_only`` - compute/store only E0 where applicable.
 * ``bond_corrections`` - custom bond correction data.
-* ``bdes`` - bond dissociation energy atom-pair list.
+* ``bdes`` - bond dissociation energy atom-pair list; ``all_h`` (alone or as a list entry) adds every X-H bond.
 * ``checkfile`` - ESS checkfile path.
 * ``run_time`` - restart/runtime metadata.
 
@@ -157,8 +158,11 @@ Conformers, rotors, and geometry controls:
 * ``consider_all_diastereomers`` - consider all diastereomers during conformer generation.
 * ``fragments`` - fragment atom indices.
 * ``active`` - active-space metadata.
-* ``external_symmetry`` - external symmetry number.
-* ``optical_isomers`` - number of optical isomers.
+* ``external_symmetry`` - external symmetry number (not including rotor symmetries). Passed to Arkane when
+  given; otherwise Arkane derives it from the point group of the optimized conformer.
+* ``optical_isomers`` - number of optical isomers (1 or 2) that Arkane multiplies the partition function by.
+  Passed to Arkane when given; otherwise Arkane derives it from the point group of the optimized conformer
+  (2 for a chiral point group).
 * ``multi_species`` - multi-species label.
 * ``keep_mol`` - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
   the coordinates. Not needed for a serialized ``mol`` graph, which is kept regardless (see the note above).
@@ -218,7 +222,8 @@ Accepted level dictionary keys are:
 * ``compatible_ess``
 * ``solvation_method``
 * ``solvent``
-* ``solvation_scheme_level``
+* ``solvation_scheme_level``: ARC computes single-point energies at this level with and without
+  solvation, but does not yet apply them to thermo or kinetics.
 * ``args``
 * ``year``
 

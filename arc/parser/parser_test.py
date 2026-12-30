@@ -475,6 +475,21 @@ class TestParser(unittest.TestCase):
         hydrogen_amplitude = float(np.linalg.norm(disp[oh_stretch, 2]))
         self.assertAlmostEqual(oxygen_amplitude / hydrogen_amplitude, 1.0 / 16.0, places=2)
 
+    def test_parse_normal_mode_displacement_reads_all_modes_of_a_linear_molecule_from_xtb(self):
+        """Test that the last mode of a linear molecule, which stands alone in its block, is read as well."""
+        path = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'CO2', 'output.out')
+        freqs, disp = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(len(freqs), 4)
+        np.testing.assert_allclose(freqs, [599.47, 599.47, 1425.91, 2595.15], rtol=0, atol=0.01)
+        self.assertEqual(disp.shape, (4, 3, 3))
+        np.testing.assert_allclose(np.linalg.norm(disp.reshape(4, -1), axis=1), np.ones(4), rtol=0, atol=1e-10)
+
+        oxygen_1, carbon, oxygen_2 = disp[int(np.argmax(freqs))]
+        expected_ratio = 2 * atomic_masses[atomic_numbers['O']] / atomic_masses[atomic_numbers['C']]
+        for oxygen in [oxygen_1, oxygen_2]:
+            self.assertLess(np.dot(carbon, oxygen), 0)
+            self.assertAlmostEqual(np.linalg.norm(carbon) / np.linalg.norm(oxygen), expected_ratio, delta=0.1)
+
     def test_get_normal_mode_displacement_returns_the_parsed_displacements(self):
         """Test that the frequencies and normal mode displacements are returned unchanged."""
         for log_file_path in [os.path.join(ARC_TESTING_PATH, 'freq', 'TS_CH4_OH.log'),
@@ -613,6 +628,33 @@ H      -1.48669570   -0.95874053    0.20627423
 N       2.28178508   -0.42455356    0.14404399
 H       1.32677989   -0.80557411    0.33156013"""
         self.assertEqual(xyz9_str, expected_xyz_9)
+
+    def test_parse_geometry_from_a_gaussian_log_cut_inside_an_orientation_table(self):
+        """Test that a Gaussian log cut inside its last orientation table gives the last complete table"""
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        cases = [('Input orientation:', os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_1.out')),
+                 ('Standard orientation:', os.path.join(ARC_TESTING_PATH, 'composite', 'TS0_composite_2102.out'))]
+        for header, source_path in cases:
+            with open(source_path, 'r') as f:
+                lines = f.readlines()
+            last_table = max(i for i, line in enumerate(lines) if header in line)
+            before_last_table_path = os.path.join(scratch_dir, 'before_last_table.out')
+            with open(before_last_table_path, 'w') as f:
+                f.writelines(lines[:last_table])
+            expected_xyz = parser.parse_geometry(log_file_path=before_last_table_path)
+            for extra_lines in [1, 5, 7]:
+                with self.subTest(header=header, extra_lines=extra_lines):
+                    cut_path = os.path.join(scratch_dir, 'cut.out')
+                    with open(cut_path, 'w') as f:
+                        f.writelines(lines[:last_table + extra_lines])
+                    self.assertEqual(parser.parse_geometry(log_file_path=cut_path), expected_xyz)
+            with self.subTest(header=header, cut='mid-row'):
+                cut_path = os.path.join(scratch_dir, 'cut.out')
+                with open(cut_path, 'w') as f:
+                    f.writelines(lines[:last_table + 6])
+                    f.write(lines[last_table + 6][:40])
+                self.assertEqual(parser.parse_geometry(log_file_path=cut_path), expected_xyz)
 
     def test_parse_geometry_1(self):
         """Test parsing geometry"""
@@ -1017,6 +1059,37 @@ H      -1.69381305    0.40788834    0.90078104"""
         self.assertAlmostEqual(points[0]['electronic_energy_hartree'], -316.80812525887)
         self.assertNotAlmostEqual(points[0]['electronic_energy_hartree'], -316.439293079)
 
+    def test_parse_irc_ts_energy(self):
+        """Test parsing the energy of the TS an IRC log started from, the last energy reported before point 0"""
+        cases = {'rxn_1_irc_1.out': -303.577879721,
+                 'cyano_irc_1.out': -363.100327672,
+                 'irc_failed.out': -306.074250216}
+        for name, expected in cases.items():
+            with self.subTest(log=name):
+                self.assertAlmostEqual(parser.parse_irc_ts_energy(
+                    log_file_path=os.path.join(ARC_TESTING_PATH, 'irc', name)), expected)
+        tmp_dir = tempfile.mkdtemp(prefix='test_parse_irc_ts_energy_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        with open(os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_1.out'), 'r') as f:
+            lines = f.readlines()
+        point_0 = next(i for i, line in enumerate(lines) if 'Point Number:' in line and 'Path Number:' in line)
+        contents = {'post-SCF': lines[:point_0] + [' E2(B2PLYPD3) =    -0.3688321800D+00 '
+                                                   'E(B2PLYPD3) =    -0.31680812525887D+03\n'] + lines[point_0:],
+                    'no energy before point 0': [line for line in lines[:point_0] if 'SCF Done' not in line]
+                    + lines[point_0:],
+                    'cut before point 0': lines[:point_0]}
+        expected = {'post-SCF': -316.80812525887, 'no energy before point 0': None, 'cut before point 0': None}
+        for case, content in contents.items():
+            with self.subTest(case=case):
+                path = os.path.join(tmp_dir, 'irc.out')
+                with open(path, 'w') as f:
+                    f.writelines(content)
+                energy = parser.parse_irc_ts_energy(log_file_path=path)
+                if expected[case] is None:
+                    self.assertIsNone(energy)
+                else:
+                    self.assertAlmostEqual(energy, expected[case])
+
     def test_parse_1d_scan_full_result_never_raises(self):
         """The wrapper documents that it never raises; hold it to that.
 
@@ -1149,6 +1222,73 @@ H      -1.69381305    0.40788834    0.90078104"""
         """Test that a restricted Gaussian log, which prints no <S**2>, yields None"""
         path = os.path.join(ARC_TESTING_PATH, 'composite', 'C2H5NO2__C2H5ONO.out')
         self.assertIsNone(parser.parse_s_squared(path))
+
+    def test_parse_neb_ts_failure(self):
+        """Test reading why an ORCA NEB-TS run did not finish, phase by phase"""
+        cases = {'neb_killed_preopt_reactant.log': 'during the endpoint pre-optimization',
+                 'neb_killed_preopt_product.log': 'during the endpoint pre-optimization',
+                 'neb_killed_neb_iterations.log': 'during the NEB iterations',
+                 'neb_killed_ts_opt.log': 'during the TS optimization',
+                 'neb_killed_after_ts_opt.log': 'after the TS optimization',
+                 }
+        for file_name, phase in cases.items():
+            with self.subTest(file_name=file_name):
+                cause = parser.parse_neb_ts_failure(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', file_name))
+                self.assertTrue(cause.startswith('orca_neb did not finish:'))
+                self.assertIn(phase, cause)
+        self.assertIsNone(parser.parse_neb_ts_failure(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_finished.log')))
+        self.assertIsNone(parser.parse_neb_ts_failure(os.path.join(ARC_TESTING_PATH, 'neb', 'neb_res.out')))
+
+    def test_neb_guess_requires_neb_convergence(self):
+        """Only the final run's NEB convergence admits an unfinished TS guess."""
+        for name, usable in [('neb_killed_preopt_reactant.log', False),
+                             ('neb_killed_preopt_product.log', False),
+                             ('neb_killed_neb_iterations.log', False),
+                             ('neb_killed_ts_opt.log', True),
+                             ('neb_killed_after_ts_opt.log', True),
+                             ('neb_finished.log', True)]:
+            with self.subTest(name=name):
+                path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', name)
+                self.assertEqual(parser.parse_neb_ts_failure(path, require_finished=False) is None, usable)
+
+    def test_parse_neb_ts_failure_needs_every_marker(self):
+        """Test that normal termination alone, or convergence without it, is not a finished NEB-TS run"""
+        with open(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_finished.log'), 'r') as f:
+            finished = f.read()
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        cases = {'no_neb': ('THE NEB OPTIMIZATION HAS CONVERGED', 'the NEB did not converge'),
+                 'no_ts': ('THE TS OPTIMIZATION HAS CONVERGED', 'the TS did not converge'),
+                 'no_termination': ('ORCA TERMINATED NORMALLY', 'after the TS optimization'),
+                 }
+        for name, (marker, phase) in cases.items():
+            with self.subTest(name=name):
+                path = os.path.join(tmp_dir, f'{name}.log')
+                with open(path, 'w') as f:
+                    f.write(finished.replace(marker, 'X'))
+                cause = parser.parse_neb_ts_failure(path)
+                self.assertIn(phase, cause)
+                if name in ('no_neb', 'no_ts'):
+                    self.assertTrue(cause.startswith('orca_neb did not finish: ORCA terminated normally, but '))
+        path = os.path.join(tmp_dir, 'error.log')
+        with open(path, 'w') as f:
+            f.write(finished.replace('****ORCA TERMINATED NORMALLY****',
+                                     'ORCA finished by error termination in SCF gradient'))
+        self.assertIn('ORCA finished by error termination in SCF gradient', parser.parse_neb_ts_failure(path))
+        path = os.path.join(tmp_dir, 'empty.log')
+        open(path, 'w').close()
+        self.assertIn('before the NEB calculation started', parser.parse_neb_ts_failure(path))
+        with open(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_neb_iterations.log'), 'r') as f:
+            killed = f.read()
+        path = os.path.join(tmp_dir, 'finished_then_killed.log')
+        with open(path, 'w') as f:
+            f.write(finished + killed)
+        self.assertIn('during the NEB iterations', parser.parse_neb_ts_failure(path))
+        self.assertIn('during the NEB iterations', parser.parse_neb_ts_failure(path, require_finished=False))
+        path = os.path.join(tmp_dir, 'killed_then_finished.log')
+        with open(path, 'w') as f:
+            f.write(killed + finished)
+        self.assertIsNone(parser.parse_neb_ts_failure(path))
 
     def test_parse_s_squared_orca(self):
         """Test parsing the S**2 diagnostic of an ORCA open-shell doublet"""

@@ -34,11 +34,15 @@ Compile ARC's Cython extensions:
 
    make compile
 
-Run the unit tests when you want to verify the installation:
+To verify the installation, run the unit tests after ``make install-rmg``, which
+installs the RMG database that they need:
 
 .. code-block:: bash
 
+   make install-rmg
    make test
+
+The tests of optional programs that are not installed are skipped.
 
 If you only need the Docker image, see :ref:`docker`.
 
@@ -180,6 +184,12 @@ configuration:
 Most users should keep a short ``~/.arc/settings.py`` containing only changed
 values, such as ``servers``, ``global_ess_settings``, ``levels_ess``, and job
 defaults. Missing values fall back to ARC's repository defaults.
+For ``default_job_types``, ``default_levels_of_theory`` and ``preserve_params_in_scan``,
+a key that the local file leaves out takes ARC's default. Only the name-keyed mapping
+``default_levels_of_theory['freq_for_composite']`` also merges per method name, retaining
+omitted methods. Each level of theory, including a level given as a dictionary, replaces
+the whole default level; other nested values also replace their defaults whole.
+Every other setting in the local file replaces ARC's whole.
 
 Remote Servers and SSH
 ----------------------
@@ -304,6 +314,7 @@ After activating ``arc_env``:
 .. code-block:: bash
 
    make compile
+   make install-rmg
    make test
 
 For a smaller functional check, run a minimal YAML project from :ref:`examples`.

@@ -7,8 +7,8 @@ TS guesses as a YAML file consumable by ARC's GoFlowAdapter.
 
 This script must be invoked from inside the ``goflow_env`` conda environment
 (it imports ``goflow``, ``hydra``, ``torch``, ``torch_geometric`` and
-``torchdiffeq``). The parent ARC process shells out to it via
-``subprocess.run`` so that ARC's main env does not have to carry the heavy
+``torchdiffeq``). The parent ARC process runs it as a program of its own
+so that ARC's main env does not have to carry the heavy
 ML dependency stack.
 
 Architecture note
