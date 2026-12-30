@@ -5,7 +5,9 @@
 This module contains unit tests of the arc.job.trsh module
 """
 
+import numpy as np
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -15,7 +17,10 @@ import arc.job.trsh as trsh
 from arc.common import ARC_TESTING_PATH, save_yaml_file
 from arc.exceptions import TrshError
 from arc.imports import settings
-from arc.parser.parser import parse_1d_scan_energies
+from arc.job.adapters.gaussian import GaussianAdapter
+from arc.level import Level
+from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
+from arc.species import ARCSpecies
 
 supported_ess = settings["supported_ess"]
 
@@ -44,7 +49,10 @@ class TestTrsh(unittest.TestCase):
         }
 
     def test_determine_ess_status(self):
-        """Test the determine_ess_status() function"""
+        """
+        Test the determine_ess_status() function.
+        In the Orca NEB log, a SOSCF header and a single-token separator line precede the first SCF iteration energy.
+        """
 
         # Gaussian
 
@@ -207,11 +215,6 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(error, "")
         self.assertEqual(line, "")
 
-        # test detection of a normally terminated Orca NEB-TS job.
-        # NEB logs switch to SOSCF right after the
-        # ***  Starting incremental Fock matrix formation  ***
-        # line, so the first SCF iteration energy is several lines further down, past a separator line
-        # that holds a single token. The SCF parser must skip such lines rather than fail on them.
         path = os.path.join(ARC_TESTING_PATH, "neb", "neb_res.out")
         status, keywords, error, line = trsh.determine_ess_status(
             output_path=path, species_label="test", job_type="tsg", software="orca"
@@ -396,18 +399,14 @@ class TestTrsh(unittest.TestCase):
         The heuristic needs BOTH energies; whenever either is missing there is nothing to compare and
         a normally terminated job must simply be reported as done (never raise).
 
-        Both fixtures are real Orca NEB output (arc/testing/neb/neb_res.out) truncated at a point that
-        leaves the SCF block incomplete, so they carry genuine Orca formatting rather than a
-        hand-written approximation. Each pins a different half of the fix:
+        Both fixtures are the start of a real Orca NEB output (arc/testing/neb/neb_res.out), cut inside the
+        first SCF block and followed by Orca's normal termination lines:
 
         - neb_scf_no_iteration_line.out keeps the incremental-Fock marker, the SOSCF header and the
-          column header but no numeric iteration row. It exercises the forward scan, which must run
-          off the end of the file without ever assigning an initial energy instead of indexing past
-          a one-token separator line.
+          column header but no numeric iteration row, so the forward scan reaches the end of the file
+          without assigning an initial energy.
         - neb_scf_no_total_energy.out keeps a parseable iteration row but stops before the
           'TOTAL SCF ENERGY' block, so the initial energy is assigned while the final one is not.
-          Before the guard required both energies this read an unassigned local and raised
-          UnboundLocalError out of determine_ess_status, which no caller catches.
         """
         for file_name in ('neb_scf_no_iteration_line.out', 'neb_scf_no_total_energy.out'):
             path = os.path.join(ARC_TESTING_PATH, 'neb', file_name)
@@ -1011,55 +1010,56 @@ class TestTrsh(unittest.TestCase):
             trsh.trsh_negative_freq(label='2-methoxy_n-methylaniline', log_file=gaussian_neg_freq_path)
         expected_current_neg_freqs_trshed = [-18.07]
         self.assertEqual(current_neg_freqs_trshed, expected_current_neg_freqs_trshed)
-        expected_conformers = [{'symbols': ('C', 'N', 'C', 'C', 'O', 'C', 'C', 'C', 'C', 'C',
-                                            'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
-                                'isotopes': (12, 14, 12, 12, 16, 12, 12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
-                                'coords': ((1.594007, 2.403416, -0.07830928634059947),
-                                           (1.38126, 0.982746, -0.09401470363370595),
-                                           (0.132808, 0.524622, -0.008713254037844386),
-                                           (-0.094298, -0.898343, -0.060980778264910704),
-                                           (0.838851, -1.856028, -0.2008542138464136),
-                                           (2.24123, -1.636965, 0.24357411305964283),
-                                           (-1.398852, -1.390697, -0.06968303230275509),
-                                           (-2.487721, -0.546972, 0.008673254037844387),
-                                           (-2.300616, 0.840612, 0.10443604845413262),
-                                           (-1.033759, 1.353715, 0.10441904845413262),
-                                           (1.1793300978405823, 2.8826114755398544, 0.8734619510797088),
-                                           (1.1385669021594176, 2.8928465244601456, -0.8938670489202911),
-                                           (2.665025, 2.602779, -0.04588672014131042),
-                                           (2.4813881330978163, -1.0934802866902185, 0.9879432514329849),
-                                           (2.672003, -2.637149, 0.10192048920291205),
-                                           (2.634424866902184, -1.0780867133097816, -0.7788617485670152),
-                                           (-1.525589, -2.465278, -0.03837743345109202),
-                                           (-3.487346, -0.961916, 0.002509762230072801),
-                                           (-3.155537, 1.504321, 0.053595006831528826),
-                                           (-0.898688, 2.426019, 0.04851648237138322))},
-                               {'symbols': ('C', 'N', 'C', 'C', 'O', 'C', 'C', 'C', 'C', 'C',
-                                            'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
-                                'isotopes': (12, 14, 12, 12, 16, 12, 12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
-                                'coords': ((1.594007, 2.403416, 0.07757528634059946),
-                                           (1.38126, 0.982746, 0.09308870363370594),
-                                           (0.132808, 0.524622, 0.008607254037844387),
-                                           (-0.094298, -0.898343, 0.06026277826491071),
-                                           (0.838851, -1.856028, 0.1990822138464136),
-                                           (2.24123, -1.636965, -0.24140011305964282),
-                                           (-1.398852, -1.390697, 0.0688810323027551),
-                                           (-2.487721, -0.546972, -0.008647254037844386),
-                                           (-2.300616, 0.840612, -0.10341004845413262),
-                                           (-1.033759, 1.353715, -0.10342704845413263),
-                                           (1.1391739021594176, 2.8926505244601453, 0.8935400489202912),
-                                           (1.1787230978405823, 2.8828074755398547, -0.8737889510797088),
-                                           (2.665025, 2.602779, 0.044464720141310414),
-                                           (2.631973866902184, -1.0784217133097818, 0.7821427485670152),
-                                           (2.672003, -2.637149, -0.09886048920291204),
-                                           (2.483839133097816, -1.0931452866902183, -0.9846622514329849),
-                                           (-1.525589, -2.465278, 0.036915433451092015),
-                                           (-3.487346, -0.961916, -0.002509762230072801),
-                                           (-3.155537, 1.504321, -0.05181500683152882),
-                                           (-0.898688, 2.426019, -0.046854482371383226))}]
-        self.assertEqual(conformers, expected_conformers)
+
+        xyz = parse_geometry(log_file_path=gaussian_neg_freq_path)
+        freqs, modes = parse_normal_mode_displacement(log_file_path=gaussian_neg_freq_path)
+        largest_neg_freq_idx = min(range(len(freqs)), key=lambda i: freqs[i])
+        self.assertAlmostEqual(float(freqs[largest_neg_freq_idx]), -18.0696, places=4)
+        coords = np.array(xyz['coords'], np.float64)
+        mode = np.array(modes[largest_neg_freq_idx], np.float64)
+
+        self.assertEqual(len(conformers), 2)
+        steps = list()
+        for conformer in conformers:
+            self.assertEqual(conformer['symbols'], xyz['symbols'])
+            self.assertEqual(conformer['isotopes'], xyz['isotopes'])
+            steps.append(np.array(conformer['coords'], np.float64) - coords)
+        np.testing.assert_allclose(steps[0], 0.25 * mode, atol=1e-10)
+        np.testing.assert_allclose(steps[1], -0.25 * mode, atol=1e-10)
+
         self.assertEqual(output_errors, list())
         self.assertEqual(output_warnings, list())
+
+    def test_trsh_negative_freq_orca(self):
+        """Test troubleshooting a negative frequency using Orca normal-mode displacements."""
+        log_file = os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out')
+        current_neg_freqs_trshed, conformers, output_errors, output_warnings = \
+            trsh.trsh_negative_freq(label='orca_ts', log_file=log_file)
+
+        self.assertEqual(current_neg_freqs_trshed, [-1271.62])
+        self.assertEqual(len(conformers), 2)
+        xyz = parse_geometry(log_file_path=log_file)
+        freqs, modes = parse_normal_mode_displacement(log_file_path=log_file)
+        mode_index = int(np.argmin(freqs))
+        coords = np.array(xyz['coords'], np.float64)
+        mode = np.array(modes[mode_index], np.float64)
+        np.testing.assert_allclose(np.array(conformers[0]['coords']) - coords, 0.25 * mode, atol=1e-10)
+        np.testing.assert_allclose(np.array(conformers[1]['coords']) - coords, -0.25 * mode, atol=1e-10)
+        self.assertEqual(output_errors, list())
+        self.assertEqual(output_warnings, list())
+
+    def test_trsh_negative_freq_for_an_ess_without_normal_mode_displacements(self):
+        """Test that an ESS output file reporting no normal mode displacements is reported, not indexed."""
+        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out', 'C2H6_freq_QChem.out',
+                          'CH2O_freq_terachem.dat']:
+            log_file = os.path.join(ARC_TESTING_PATH, 'freq', file_name)
+            self.assertEqual(parse_normal_mode_displacement(log_file_path=log_file), (None, None))
+            current_neg_freqs_trshed, conformers, output_errors, output_warnings = \
+                trsh.trsh_negative_freq(label='spc', log_file=log_file)
+            self.assertEqual(current_neg_freqs_trshed, list())
+            self.assertEqual(conformers, list())
+            self.assertEqual(output_errors, list())
+            self.assertEqual(output_warnings, list())
 
     def test_scan_quality_check(self):
         """Test scan quality check for 1D rotor"""
@@ -1251,6 +1251,280 @@ class TestTrsh(unittest.TestCase):
             self.assertEqual(error, 'Optimization failed: boom')
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class TestGaussianCartesianTrshRoute(unittest.TestCase):
+    """The Gaussian input written after troubleshooting carries opt=cartesian exactly when troubleshooting added it."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Create a scratch project directory."""
+        cls.project_directory = tempfile.mkdtemp(prefix='test_GaussianCartesianTrshRoute_')
+        cls.addClassCleanup(shutil.rmtree, cls.project_directory, ignore_errors=True)
+
+    def troubleshoot_and_write_route(self, name: str, keywords: list[str], ess_trsh_methods: list[str],
+                                     job_type: str = 'opt') -> tuple[list, list, bool, str, str]:
+        """
+        Troubleshoot a failed Gaussian job of the given type and write the input for its rerun.
+
+        Args:
+            name (str): A unique name for the job directory.
+            keywords (list[str]): The error keywords of the failed job.
+            ess_trsh_methods (list[str]): The troubleshooting methods used so far.
+            job_type (str, optional): The job type of the failed job.
+
+        Returns:
+            tuple[list, list, bool, str, str]: The troubleshooting methods after this round, the troubleshooting
+                keywords, whether troubleshooting failed, the route line of the written input, and the
+                troubleshooting log text.
+        """
+        method = 'cbs-qb3' if job_type == 'composite' else 'wb97xd'
+        basis = None if job_type == 'composite' else 'def2-TZVP'
+        level_dict = {'method': method, 'basis': basis} if basis else {'method': method}
+        with self.assertLogs('arc', level='INFO') as captured:
+            trsh.logger.info('troubleshooting log start')
+            result = trsh.trsh_ess_job(label='ethanol', level_of_theory=level_dict,
+                                       server='server1', job_status={'keywords': keywords}, job_type=job_type,
+                                       software='gaussian', fine=False, memory_gb=16, num_heavy_atoms=3, cpu_cores=8,
+                                       ess_trsh_methods=ess_trsh_methods)
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = result[1], result[7], result[11]
+        species = ARCSpecies(label='ethanol', smiles='CCO')
+        rotor_index = None
+        if job_type == 'scan':
+            species.determine_rotors()
+            rotor_index = 0
+        job = GaussianAdapter(execution_type='incore',
+                              job_type=job_type,
+                              level=Level(method=method, basis=basis),
+                              ess_trsh_methods=ess_trsh_methods,
+                              args={'keyword': {}, 'block': {}, 'trsh': {'trsh': trsh_keyword}},
+                              project='test',
+                              project_directory=os.path.join(self.project_directory, name),
+                              species=[species],
+                              rotor_index=rotor_index,
+                              testing=True,
+                              )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, 'input.gjf'), 'r') as f:
+            route = next(line for line in f if line.startswith('#'))
+        return ess_trsh_methods, trsh_keyword, couldnt_trsh, route, '\n'.join(captured.output)
+
+    def troubleshoot_and_write(self, name: str, keywords: list[str], ess_trsh_methods: list[str]) -> tuple[list, list[str]]:
+        """
+        Troubleshoot a failed Gaussian opt job and return the opt options of the route the adapter writes for the rerun.
+
+        Args:
+            name (str): A unique name for the job directory.
+            keywords (list[str]): The error keywords of the failed job.
+            ess_trsh_methods (list[str]): The troubleshooting methods used so far.
+
+        Returns:
+            tuple[list, list[str]]: The troubleshooting methods after this round, and the options of ``opt=(...)``.
+        """
+        ess_trsh_methods, _, _, route, _ = self.troubleshoot_and_write_route(name, keywords, ess_trsh_methods)
+        return ess_trsh_methods, opt_options(route)
+
+    def test_cartesian_added_after_earlier_opt_methods_reaches_the_route(self):
+        """An internal coordinate error after maxcycle=200 and RFO gives a route with cartesian and both options."""
+        methods, options = self.troubleshoot_and_write('first', ['InternalCoordinateError'],
+                                                       ['opt=(maxcycle=200)', 'opt=(RFO)'])
+        self.assertIn('cartesian', methods)
+        for option in ['cartesian', 'maxcycle=200', 'rfo']:
+            self.assertIn(option, options)
+
+    def test_cartesian_kept_when_a_later_opt_method_is_added(self):
+        """A MaxOptCycles round after cartesian was added keeps cartesian next to the new GDIIS option."""
+        methods, options = self.troubleshoot_and_write('later', ['MaxOptCycles'],
+                                                       ['cartesian', 'opt=(maxcycle=200)', 'opt=(RFO)'])
+        self.assertIn('opt=(GDIIS)', methods)
+        self.assertIn('cartesian', options)
+        self.assertIn('gdiis', options)
+
+    def test_no_cartesian_without_an_internal_coordinate_error(self):
+        """Opt troubleshooting that never added cartesian does not write it."""
+        for name, ess_trsh_methods in [('none', []), ('maxcycle', ['opt=(maxcycle=200)']),
+                                       ('rfo', ['opt=(maxcycle=200)', 'opt=(RFO)'])]:
+            methods, options = self.troubleshoot_and_write(name, ['MaxOptCycles'], list(ess_trsh_methods))
+            self.assertNotIn('cartesian', methods)
+            self.assertNotIn('cartesian', options)
+
+
+    def test_cartesian_kept_for_every_optimising_job_type(self):
+        """A MaxOptCycles round after cartesian was added keeps cartesian in the route and the log of each optimising job type."""
+        for job_type in ['conf_opt', 'optfreq', 'composite']:
+            with self.subTest(job_type=job_type):
+                methods, trsh_keyword, _, route, log = self.troubleshoot_and_write_route(
+                    f'kept_{job_type}', ['MaxOptCycles'],
+                    ['cartesian', 'opt=(maxcycle=200)', 'int=(Acc2E=14)'], job_type=job_type)
+                self.assertIn('opt=(RFO)', methods)
+                self.assertIn('cartesian', opt_options(route), msg=route)
+                self.assertIn('rfo', opt_options(route), msg=route)
+                self.assertIn('using opt=cartesian', log)
+
+    def test_scan_never_gets_cartesian_after_a_maxcycle_round(self):
+        """A scan that fails in l103 after a MaxOptCycles round keeps modredundant and gets no cartesian."""
+        methods, trsh_keyword, _, route, log = self.troubleshoot_and_write_route(
+            'scan_after_maxcycle', ['InternalCoordinateError'], ['opt=(maxcycle=200)'], job_type='scan')
+        options = opt_options(route)
+        self.assertIn('maxcycle=200', options, msg=route)
+        self.assertEqual(sorted(options), ['calcfc', 'maxcycle=200', 'maxstep=5', 'modredundant', 'noeigentest'],
+                         msg=route)
+        self.assertFalse(any('cartesian' in keyword for keyword in trsh_keyword), msg=trsh_keyword)
+        self.assertNotIn('cartesian', methods)
+        self.assertNotIn('opt=cartesian', log)
+
+    def test_opt_scf_failure_keeps_an_earlier_maxcycle(self):
+        """An opt job that fails on SCF after a MaxOptCycles round keeps maxcycle=200 in its route."""
+        methods, _, _, route, _ = self.troubleshoot_and_write_route(
+            'opt_scf_after_maxcycle', ['SCF'], ['opt=(maxcycle=200)'], job_type='opt')
+        self.assertIn('scf=(qc)', methods)
+        self.assertIn('maxcycle=200', opt_options(route), msg=route)
+
+    def test_non_optimising_job_types_get_no_opt_keyword_after_an_scf_round(self):
+        """A freq or sp job that fails on SCF after a MaxOptCycles round is not given an opt keyword."""
+        for job_type in ['freq', 'sp']:
+            with self.subTest(job_type=job_type):
+                methods, trsh_keyword, _, route, _ = self.troubleshoot_and_write_route(
+                    f'no_opt_{job_type}', ['SCF'], ['opt=(maxcycle=200)'], job_type=job_type)
+                self.assertIn('scf=(qc)', methods)
+                self.assertFalse(any(keyword.startswith('opt') for keyword in trsh_keyword), msg=trsh_keyword)
+                self.assertNotIn('opt=', route.lower(), msg=route)
+
+    def test_opt_keyword_job_types(self):
+        """Earlier opt remedies are appended only for job types whose route carries an opt keyword."""
+        self.assertEqual(trsh.GAUSSIAN_OPT_KEYWORD_JOB_TYPES, {'opt', 'conf_opt', 'optfreq', 'composite', 'scan'})
+
+    def test_scan_internal_coordinate_error_adds_no_cartesian(self):
+        """A scan whose first failure is an internal coordinate error is not given cartesian."""
+        methods, trsh_keyword, _, route, log = self.troubleshoot_and_write_route(
+            'scan_first', ['InternalCoordinateError'], [], job_type='scan')
+        self.assertFalse(any('cartesian' in keyword for keyword in trsh_keyword), msg=trsh_keyword)
+        self.assertNotIn('cartesian', methods)
+        self.assertIn('modredundant', opt_options(route), msg=route)
+        self.assertNotIn('cartesian', opt_options(route), msg=route)
+        self.assertNotIn('opt=cartesian', log)
+
+    def test_scan_with_a_recorded_cartesian_gets_no_cartesian(self):
+        """A scan whose recorded methods already hold cartesian (e.g., from an older restart) neither writes nor logs it."""
+        methods, trsh_keyword, _, route, log = self.troubleshoot_and_write_route(
+            'scan_recorded', ['MaxOptCycles'], ['cartesian', 'opt=(maxcycle=200)'], job_type='scan')
+        self.assertIn('opt=(RFO)', methods)
+        self.assertFalse(any('cartesian' in keyword for keyword in trsh_keyword), msg=trsh_keyword)
+        self.assertIn('modredundant', opt_options(route), msg=route)
+        self.assertNotIn('cartesian', opt_options(route), msg=route)
+        self.assertNotIn('opt=cartesian', log)
+
+    def test_cartesian_job_types(self):
+        """Only the optimising job types the Gaussian adapter writes a plain opt keyword for get cartesian."""
+        self.assertEqual(trsh.GAUSSIAN_CARTESIAN_JOB_TYPES, {'opt', 'conf_opt', 'optfreq', 'composite'})
+
+
+def opt_options(route: str) -> list[str]:
+    """
+    Get the options of the ``opt=(...)`` keyword of a Gaussian route line.
+
+    Args:
+        route (str): The route line.
+
+    Returns:
+        list[str]: The lowercased options.
+    """
+    options = re.search(r'opt=\(([^)]*)\)', route).group(1)
+    return [option.strip().lower() for option in options.split(',')]
+
+class TestTrshJobOnServerConnections(unittest.TestCase):
+    """Troubleshooting a server must not leave an SSH connection open behind it."""
+
+    def _trsh(self, nodes=None):
+        """Troubleshoot a job on a remote server, and return the borrow mock and the result."""
+        client = patch.object(trsh, 'borrow_ssh_client')
+        borrow = client.start()
+        self.addCleanup(client.stop)
+        ssh = borrow.return_value.__enter__.return_value
+        ssh.list_available_nodes.return_value = nodes if nodes is not None else ['node01']
+        ssh.read_remote_file.return_value = ['#!/bin/bash\n'] * 10
+        result = trsh.trsh_job_on_server(server='server1',
+                                         job_name='opt_a103',
+                                         job_id=123,
+                                         job_server_status='errored',
+                                         remote_path='/home/u/runs/job',
+                                         server_nodes=list())
+        return borrow, ssh, result
+
+    def test_every_connection_is_borrowed_and_released(self):
+        """The node lookup used to open a client with no context manager, and never close it."""
+        borrow, _, _ = self._trsh()
+        self.assertEqual(borrow.call_count, 4)
+        self.assertEqual(borrow.return_value.__exit__.call_count, borrow.call_count)
+
+    def test_every_connection_is_for_the_troubleshooted_server(self):
+        borrow, _, _ = self._trsh()
+        self.assertEqual({call.args[0] for call in borrow.call_args_list}, {'server1'})
+
+    def test_the_node_lookup_still_picks_a_node(self):
+        """The leak fix must not change what troubleshooting decides."""
+        _, ssh, result = self._trsh(nodes=['node01', 'node02'])
+        ssh.list_available_nodes.assert_called_once()
+        self.assertEqual(result, ('node01', True))
+
+    def test_an_unknown_cluster_software_is_reported_rather_than_raising(self):
+        """
+        The report of an unknown cluster software was spelled ``logger.denug``, so reaching this
+        branch raised AttributeError instead of declining to troubleshoot.
+        """
+        client = patch.object(trsh, 'borrow_ssh_client')
+        borrow = client.start()
+        self.addCleanup(client.stop)
+        ssh = borrow.return_value.__enter__.return_value
+        ssh.list_available_nodes.return_value = ['node01']
+        ssh.read_remote_file.return_value = ['#!/bin/bash\n'] * 10
+        server = dict(trsh.servers['server1'], cluster_soft='Cobalt')
+        with patch.dict(trsh.servers, {'server1': server}), \
+                patch.dict(trsh.submit_filenames, {'Cobalt': 'submit.sh'}), \
+                self.assertLogs(trsh.logger, level='DEBUG') as captured:
+            result = trsh.trsh_job_on_server(server='server1',
+                                             job_name='opt_a103',
+                                             job_id=123,
+                                             job_server_status='errored',
+                                             remote_path='/home/u/runs/job',
+                                             server_nodes=list())
+        self.assertEqual(result, (None, False))
+        self.assertIn('Unknown cluster software Cobalt', '\n'.join(captured.output))
+
+    def test_the_node_directive_is_inserted_when_the_submit_file_has_none(self):
+        """
+        The loop that looks for an existing node directive broke on its first iteration
+        regardless of what that line held, so a submit file without one was uploaded unchanged.
+        """
+        borrow, ssh, result = self._trsh()
+        uploaded = ssh.upload_file.call_args.kwargs['file_string']
+        self.assertIn('#$ -l h=node01', uploaded)
+        self.assertEqual(result, ('node01', True))
+
+    def test_an_existing_node_directive_is_replaced_rather_than_added(self):
+        """A submit file that already names a node must come back naming the new one, once."""
+        client = patch.object(trsh, 'borrow_ssh_client')
+        borrow = client.start()
+        self.addCleanup(client.stop)
+        ssh = borrow.return_value.__enter__.return_value
+        ssh.list_available_nodes.return_value = ['node02']
+        ssh.read_remote_file.return_value = ['#!/bin/bash\n'] * 4 + ['#$ -l h=node01\n'] + ['#!/bin/bash\n'] * 5
+        trsh.trsh_job_on_server(server='server1',
+                                job_name='opt_a103',
+                                job_id=123,
+                                job_server_status='errored',
+                                remote_path='/home/u/runs/job',
+                                server_nodes=list())
+        uploaded = ssh.upload_file.call_args.kwargs['file_string']
+        self.assertEqual(uploaded.count('#$ -l h='), 1)
+        self.assertIn('#$ -l h=node02', uploaded)
+
+    def test_no_node_available_gives_up_without_uploading(self):
+        """With nothing to switch to there is nothing to resubmit, and no third connection."""
+        borrow, ssh, result = self._trsh(nodes=list())
+        self.assertEqual(result, (None, False))
+        ssh.upload_file.assert_not_called()
+        self.assertEqual(borrow.return_value.__exit__.call_count, borrow.call_count)
 
 
 if __name__ == "__main__":
