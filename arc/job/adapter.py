@@ -11,6 +11,7 @@ or be submitted to the queue, in which case a powerful "pipe" (similar to job ar
 
 import csv
 import datetime
+import glob
 import itertools
 import math
 import os
@@ -26,7 +27,7 @@ import numpy as np
 
 from arc.checks.common import get_conformer_job_name
 from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
-from arc.exceptions import JobError, QueueQueryError
+from arc.exceptions import JobError, QueueQueryError, ServerError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
                            check_job_status,
@@ -67,6 +68,25 @@ constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
 MEMORY_GB_TO_MIB = 1024
 DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
+
+SUBMISSIONS_FILE_NAME = 'submissions.txt'
+highest_job_numbers = dict()
+
+
+def raise_highest_job_number(project_directory: str, names: list[str]) -> int:
+    """
+    Raise the highest number known for a project in this session to the numbers in some job, folder or queue names.
+
+    Args:
+        project_directory (str): The project directory.
+        names (list[str]): Names such as ``'opt_a12'`` or ``'a12'``. A name without a number is skipped.
+
+    Returns:
+        int: The highest number known by now, ``0`` if there is none.
+    """
+    numbers = [int(match.group(1)) for match in (re.search(r'(?:^|_)a(\d+)$', name) for name in names) if match]
+    highest_job_numbers[project_directory] = max(numbers + [highest_job_numbers.get(project_directory, 0)])
+    return highest_job_numbers[project_directory]
 
 
 class JobEnum(str, Enum):
@@ -256,8 +276,10 @@ class JobAdapter(ABC):
         leverage available short of full remote-pipe support.
         """
         execution_type = JobExecutionTypeEnum(self.execution_type)
-        if execution_type == JobExecutionTypeEnum.queue and self.job_adapter not in (
-                'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani'):
+        submits = self.submits_to_queue()
+        if submits:
+            ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ())) + self.read_submissions()
+            self._submission_ignored_job_ids = tuple(dict.fromkeys(ignored_ids))
             checkpoint = getattr(self, '_before_queue_submit', None)
             if checkpoint is not None:
                 checkpoint()
@@ -280,10 +302,50 @@ class JobAdapter(ABC):
                     self._shared_ssh = None
         else:
             self._dispatch_execution(execution_type)
+        if submits and self.job_id:
+            self.record_submission()
         if self.job_status[0] != SUBMISSION_UNKNOWN:
             self._submission_ignored_job_ids = ()
         if not self.restarted:
             self.write_initiated_job_to_csv_file()
+
+    def submits_to_queue(self) -> bool:
+        """Whether this job goes to a queue. The queue methods of the adapters listed here run locally instead."""
+        return JobExecutionTypeEnum(self.execution_type) == JobExecutionTypeEnum.queue and self.job_adapter not in (
+            'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani')
+
+    def read_submissions(self) -> tuple[str, ...]:
+        """
+        Read the IDs of the earlier jobs that were submitted from this job's folder to its server.
+
+        ``recover_submission()`` must not use them: the ID of the job it looks for may be among them.
+
+        Returns:
+            tuple[str, ...]: The IDs, without this job's present one and without a line that was cut.
+        """
+        path = os.path.join(self.local_path, SUBMISSIONS_FILE_NAME)
+        try:
+            with open(path, errors='replace') as f:
+                job_ids = [line.split('\t')[0] for line in f if line.endswith(f'\t{self.server}\n')]
+        except FileNotFoundError:
+            return ()
+        except OSError as e:
+            logger.warning(f'Could not read the earlier submissions of {self.job_name} in {path}: {e}')
+            return ()
+        return tuple(job_id for job_id in job_ids if job_id != str(self.job_id))
+
+    def record_submission(self) -> None:
+        """Add this submission to the file in the job's folder that ``read_submissions()`` reads."""
+        path = os.path.join(self.local_path, SUBMISSIONS_FILE_NAME)
+        try:
+            with open(path, 'a+', errors='replace') as f:
+                f.seek(0)
+                content = f.read()
+                line_end = '\n' if content and not content.endswith('\n') else ''
+                line = f'{self.job_id}\t{self.server}'
+                f.write(line_end if line in content.splitlines() else f'{line_end}{line}\n')
+        except OSError as e:
+            logger.warning(f'Could not record job ID {self.job_id} of {self.job_name} in {path}: {e}')
 
     def _open_or_borrow_ssh(self) -> ContextManager[SSHClient]:
         """Return a context manager yielding an :class:`SSHClient` for ``self.server``,
@@ -308,6 +370,46 @@ class JobAdapter(ABC):
             return nullcontext(shared)
         return borrow_ssh_client(self.server)
 
+    def set_aside_old_results(self) -> bool:
+        """
+        Rename the result files that an earlier job left in the folder of this job, just before the submission.
+        Else a job that writes no output is judged by the old file, and its energy and geometry are taken as new.
+
+        These are the files that ARC downloads, the output file, and the stdout, stderr and log files of the queue.
+        A file that was uploaded for this job (its input, a checkfile, ``data.hdf5``) stays, and so does a local file
+        that it was copied from, which a second start of the job copies again. Nothing is deleted: the new name is
+        ``old_<time>_<name>``. For a checkfile it still ends with ``.chk``, so that the clean-up finds it.
+        A job with no server has no folder to look in. Its queue method reports the missing server.
+
+        Returns:
+            bool: Whether no old result is left. If ``False``, the job must not be submitted.
+        """
+        if self.server is None:
+            return True
+        names = {dl_file['file_name'] for dl_file in self.files_to_download} | {'out.txt', 'err.txt', 'job.log'}
+        names |= {output_filenames[self.job_adapter]} if self.job_adapter in output_filenames else set()
+        names = sorted(names - {up_file['file_name'] for up_file in self.files_to_upload})
+        prefix = f'old_{datetime.datetime.now():%y%m%d_%H%M%S_%f}_'
+        folder = self.local_path if self.server == 'local' else self.remote_path
+        try:
+            if self.server == 'local':
+                sources = [os.path.realpath(up_file['local']) for up_file in self.files_to_upload]
+                moved = [name for name in names if os.path.isfile(os.path.join(folder, name))
+                         and os.path.realpath(os.path.join(folder, name)) not in sources]
+                for name in moved:
+                    os.rename(os.path.join(folder, name), os.path.join(folder, prefix + name))
+            else:
+                with self._open_or_borrow_ssh() as ssh:
+                    moved = ssh.rename_files(remote_path=folder, file_names=names, prefix=prefix)
+        except (OSError, ServerError) as e:
+            logger.error(f'Not submitting job {self.job_name} of {self.species_label}: an old result in {folder} on '
+                         f'{self.server} could not be set aside. Got: {e}')
+            return False
+        if moved:
+            logger.info(f'The folder {folder} of job {self.job_name} on {self.server} held results of an earlier job. '
+                        f'Renamed {", ".join(moved)} to {prefix}*.')
+        return True
+
     def _dispatch_execution(self, execution_type: JobExecutionTypeEnum) -> None:
         """Inner body of :meth:`execute`, factored out so the SSH-share
         wrapper around it stays small and readable."""
@@ -321,7 +423,10 @@ class JobAdapter(ABC):
             self.final_time = datetime.datetime.now()
             self.determine_run_time()
         elif execution_type == JobExecutionTypeEnum.queue:
-            self.execute_queue()
+            if self.submits_to_queue() and not self.set_aside_old_results():
+                self.job_status[0], self.job_id = 'errored', 0
+            else:
+                self.execute_queue()
         elif execution_type == JobExecutionTypeEnum.pipe:
             raise ValueError('Pipe execution is handled at the Scheduler level. '
                              'JobAdapters inside a pipe must be executed by the worker '
@@ -378,6 +483,8 @@ class JobAdapter(ABC):
             logger.warning(f'Could not look for job {self.job_name} on {self.server}. Got: {e}')
             recovered = SUBMISSION_UNKNOWN, None
         self.job_status[0], self.job_id = recovered or ('initializing', None)
+        if self.job_id:
+            self.record_submission()
 
     def set_job_shell_file_to_upload(self) -> dict:
         """
@@ -707,13 +814,8 @@ class JobAdapter(ABC):
             except FileNotFoundError:
                 pass  # Another process already rotated the file.
 
-    def _set_job_number(self):
-        """
-        Used as the entry number in the database, as well as the job name on the server.
-        Also sets other attributes: job_name, job_server_id.
-        This is not an abstract method and should not be overwritten.
-        """
-        # 1. Set job_number.
+    def make_job_list(self) -> str:
+        """Make initiated_jobs.csv with its header if it is missing or of a very old version, and return its path."""
         local_arc_path_ = local_arc_path if os.path.isdir(local_arc_path) else ARC_PATH
         csv_path = os.path.join(local_arc_path_, 'initiated_jobs.csv')
         if os.path.isfile(csv_path):
@@ -729,6 +831,16 @@ class JobAdapter(ABC):
                 row = ['job_num', 'project', 'species_label', 'job_type', 'is_ts', 'charge', 'multiplicity',
                        'job_name', 'job_id', 'server', 'job_adapter', 'memory', 'level']
                 writer.writerow(row)
+        return csv_path
+
+    def _set_job_number(self):
+        """
+        Used as the entry number in the database, as well as the job name on the server.
+        Also sets other attributes: job_name, job_server_id.
+        This is not an abstract method and should not be overwritten.
+        The count of initiated_jobs.csv starts again when it is archived or deleted, the numbers of a project must not.
+        """
+        csv_path = self.make_job_list()
         with open(csv_path, 'r') as f:
             reader = csv.reader(f, dialect='excel')
             line_count = 0
@@ -738,7 +850,10 @@ class JobAdapter(ABC):
                 job_num += 1
                 if job_num == 100000:
                     job_num = 0
-            self.job_num = job_num
+        folders = glob.glob(os.path.join('*', '*', '*_a*'), root_dir=os.path.join(self.project_directory, 'calcs'),
+                            include_hidden=True)
+        self.job_num = max(job_num, raise_highest_job_number(self.project_directory, folders) + 1)
+        raise_highest_job_number(self.project_directory, [f'a{self.job_num}'])
         # Rotate after counting to avoid a second full read of the file.
         self._rotate_csv_if_needed(csv_path, max_lines=10000, line_count=line_count)
         # 2. Set other related attributes job_name and job_server_name.
@@ -759,9 +874,7 @@ class JobAdapter(ABC):
         Write an initiated ARC job into the initiated_jobs.csv file.
         """
         if not self.testing:
-            local_arc_path_ = local_arc_path if os.path.isdir(local_arc_path) else ARC_PATH
-            csv_path = os.path.join(local_arc_path_, 'initiated_jobs.csv')
-            with open(csv_path, 'a') as f:
+            with open(self.make_job_list(), 'a') as f:
                 writer = csv.writer(f, dialect='excel')
                 row = [self.job_num, self.project, self.species_label, self.job_type, self.is_ts, self.charge,
                        self.multiplicity, self.job_name, self.job_id, self.server, self.job_adapter,

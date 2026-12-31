@@ -946,6 +946,22 @@ class TestRemoteCommandQuoting(unittest.TestCase):
                 tokens = self._tokens(self._command_from('_create_dir', path))
                 self.assertEqual(tokens, ['mkdir', '-p', '--', path])
 
+    def test_rename_files(self):
+        """The files that exist get the prefix, and an answer that is missing or names a kept file is an error."""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        for name in ('input.log', 'a b.log', 'input.gjf'):
+            open(os.path.join(folder, name), 'w').close()
+        client = self._client()
+        client._ssh = _ShellParamikoClient()
+        self.assertEqual(client.rename_files(folder, ['input.log', 'a b.log', 'err.txt'], 'old_1_'),
+                         ['input.log', 'a b.log'])
+        self.assertEqual(sorted(os.listdir(folder)), ['input.gjf', 'old_1_a b.log', 'old_1_input.log'])
+        for answer in ([], [''], ['kept input.log\n', 'all checked\n']):
+            with self.subTest(answer=answer), self.assertRaises(ServerError), \
+                    patch.object(client, '_send_command_to_server', return_value=(answer, [])):
+                client.rename_files(folder, ['input.log'], 'old_2_')
+
     def test_check_file_exists_keeps_a_valid_test_expression(self):
         """The path must be one word inside [ -f ... ] and the && echo must be intact."""
         for path in self.HOSTILE:

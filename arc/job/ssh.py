@@ -937,6 +937,34 @@ class SSHClient(object):
         command = f'chmod{recursive} -- {mode} {shlex.quote(file_name)}'
         self._send_command_to_server(command, remote_path)
 
+    def rename_files(self, remote_path: str, file_names: list[str], prefix: str) -> list[str]:
+        """
+        Put a prefix before the names of those of the given files that are in a folder on the server.
+
+        Args:
+            remote_path (str): The folder.
+            file_names (list[str]): The file names, without a path.
+            prefix (str): The prefix.
+
+        Returns:
+            list[str]: The old names of the files that were renamed.
+
+        Raises:
+            ServerError: If a file kept its name, or if the server did not answer.
+        """
+        commands = list()
+        for name in file_names:
+            old, new = shlex.quote(name), shlex.quote(prefix + name)
+            commands.append(f'[ -f {old} ] && mv -- {old} {new} && echo "renamed "{old}')
+            commands.append(f'[ -f {old} ] && echo "kept "{old}')
+        command = '; '.join(commands + ['echo "all checked"'])
+        lines = [line.strip() for line in self._send_command_to_server(command, remote_path)[0]]
+        kept = [line for line in lines if line.startswith('kept ')]
+        if kept or 'all checked' not in lines:
+            raise ServerError(f'Could not rename the old files in {remote_path} on {self.server}: '
+                              f'{kept or "no answer"}')
+        return [line.split(' ', 1)[1] for line in lines if line.startswith('renamed ')]
+
     def remove_dir(self, remote_path: str) -> None:
         """
         Remove a directory, and everything under it, on the server.
