@@ -53,6 +53,28 @@ class TestTrsh(unittest.TestCase):
             }
         }
 
+    def test_determine_ess_status_orca_irc(self):
+        """Test the status of ORCA IRC outputs"""
+        def status_of(name, job_type='irc'):
+            return trsh.determine_ess_status(output_path=os.path.join(ARC_TESTING_PATH, 'irc', name, 'input.log'),
+                                             species_label='TS0', job_type=job_type, software='orca')
+
+        for name in ['orca_hcn_irc_f', 'orca_hcn_irc_b', 'orca_ohh2_irc_f', 'orca_ohh2_irc_b',
+                     'orca_hcn_irc_mp2_f', 'orca_hcn_irc_smd_f']:
+            self.assertEqual(status_of(name)[0], 'done', msg=name)
+        for job_type in ['irc', 'opt']:
+            status, keywords, error, _ = status_of('orca_hcn_irc_maxiter', job_type=job_type)
+            self.assertEqual(status, 'errored')
+            self.assertEqual(keywords, ['IRC', 'MaxIter'])
+            self.assertIn('maximum number of IRC iterations', error)
+        status, keywords, _, _ = trsh.determine_ess_status(
+            output_path=os.path.join(self.base_path['orca'], 'orca_successful_sp.log'),
+            species_label='TS0', job_type='irc', software='orca')
+        self.assertEqual((status, keywords), ('errored', ['IRC', 'NoPath']))
+        status, keywords, _, _ = status_of('orca_hcn_irc_scf_failed')
+        self.assertEqual(status, 'errored')
+        self.assertNotIn('MaxIter', keywords)
+
     def test_determine_ess_status(self):
         """Test the determine_ess_status() function"""
 

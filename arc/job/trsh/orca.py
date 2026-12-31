@@ -17,6 +17,7 @@ logger = get_logger()
 def determine_orca_status(forward_lines: tuple[str, ...],
                           reverse_lines: tuple[str, ...],
                           species_label: str,
+                          job_type: str | None = None,
                           ) -> tuple[str, list[str], str, str]:
     """
     Determine the status of an Orca job from the lines of its output file.
@@ -25,10 +26,15 @@ def determine_orca_status(forward_lines: tuple[str, ...],
     SCF iteration and the total SCF energy. A job for which either energy cannot be read is done. A non-RI F12-CC job
     of an open-shell species, which Orca rejects for a UHF reference, is ``F12_UHF``.
 
+    A normally terminated IRC job, recognized by its job type or by the IRC header of its output, is done only if
+    it reports a path summary. It is ``IRC`` and ``MaxIter`` if Orca stopped the path at the iteration limit, and
+    ``IRC`` and ``NoPath`` if it reports no path.
+
     Args:
         forward_lines (tuple[str, ...]): The lines of the ESS output file, in file order.
         reverse_lines (tuple[str, ...]): The lines of the ESS output file, in reverse order.
         species_label (str): The species label.
+        job_type (str, optional): The job type.
 
     Returns: tuple[str, list[str], str, str]
         - The status. Either 'done' or 'errored'.
@@ -39,6 +45,16 @@ def determine_orca_status(forward_lines: tuple[str, ...],
     keywords, error, line = list(), '', ''
     len_forward_lines = len(forward_lines)
     done = False
+    is_irc = job_type == 'irc' \
+        or any('Intrinsic Reaction Coordinate Calculation' in line for line in forward_lines)
+    if is_irc and any('ORCA TERMINATED NORMALLY' in line for line in reverse_lines):
+        for line in reverse_lines:
+            if 'MAXIMUM NUMBER OF ITERATIONS REACHED - STOPPING IRC RUN' in line:
+                error = 'ORCA reached the maximum number of IRC iterations before the path converged.'
+                return 'errored', ['IRC', 'MaxIter'], error, line
+        if any('IRC PATH SUMMARY' in line for line in reverse_lines):
+            return 'done', list(), '', ''
+        return 'errored', ['IRC', 'NoPath'], 'ORCA wrote no IRC path.', ''
     for i, line in enumerate(reverse_lines):
         if 'ORCA TERMINATED NORMALLY' in line:
             scf_energy_initial_iteration = None
@@ -214,7 +230,8 @@ class OrcaTroubleshooter(ESSTroubleshooter):
         """
         return determine_orca_status(forward_lines=forward_lines,
                                      reverse_lines=reverse_lines,
-                                     species_label=species_label)
+                                     species_label=species_label,
+                                     job_type=job_type)
 
     def apply_remedies(self) -> None:
         """
