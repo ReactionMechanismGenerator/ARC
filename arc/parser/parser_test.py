@@ -3505,5 +3505,99 @@ class TestBaseParserStability(unittest.TestCase):
             self.assertIsNone(parser.parse_wavefunction_stability(path))
 
 
+class TestOrcaIRCParsing(unittest.TestCase):
+    """
+    Contains unit tests for parsing ORCA IRC outputs.
+    """
+
+    CASES = {'orca_hcn_irc_f': ('forward', 'F', 23, -93.355329805569),
+             'orca_hcn_irc_b': ('reverse', 'B', 35, -93.355329805569),
+             'orca_ohh2_irc_f': ('forward', 'F', 62, -76.912061115391),
+             'orca_ohh2_irc_b': ('reverse', 'B', 27, -76.912061115391),
+             'orca_hcn_irc_maxiter': ('forward', 'F', 3, -93.355329805569),
+             'orca_hcn_irc_mp2_f': ('forward', 'F', 35, -93.000855425309),
+             'orca_hcn_irc_smd_f': ('forward', 'F', 28, -93.354302986806),
+             }
+
+    @staticmethod
+    def _log(name):
+        """Return the path of an ORCA IRC log fixture."""
+        return os.path.join(ARC_TESTING_PATH, 'irc', name, 'input.log')
+
+    def _copy(self, name='orca_hcn_irc_f'):
+        """Copy an ORCA IRC fixture to a scratch directory and return the log and trajectory paths."""
+        directory = tempfile.mkdtemp(prefix='arc_test_orca_irc_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        shutil.copytree(os.path.dirname(self._log(name)), directory, dirs_exist_ok=True)
+        return os.path.join(directory, 'input.log'), os.path.join(directory, 'input_IRC_F_trj.xyz')
+
+    def test_parse_orca_irc_outputs(self):
+        """Test the path, endpoint, TS geometry and TS energy of ORCA IRC outputs"""
+        for name, (direction, letter, n_points, ts_energy) in self.CASES.items():
+            with self.subTest(name=name):
+                log = self._log(name)
+                trj = os.path.join(os.path.dirname(log), f'input_IRC_{letter}_trj.xyz')
+                frames = parser.parse_trajectory(trj)
+                self.assertEqual(len(frames), n_points)
+                endpoint = parser.parse_geometry(log)
+                self.assertTrue(almost_equal_coords(endpoint, frames[-1]))
+                traj = parser.parse_irc_traj(log)
+                self.assertEqual(len(traj), n_points + 1)
+                self.assertFalse(almost_equal_coords(endpoint, traj[0]))
+                self.assertTrue(almost_equal_coords(traj[1], frames[0]))
+                points = parser.parse_irc_path(log)
+                self.assertEqual(len(points), n_points)
+                self.assertEqual([point['point_number'] for point in points], list(range(1, n_points + 1)))
+                self.assertEqual({point['direction'] for point in points}, {direction})
+                self.assertEqual({point['reaction_coordinate'] for point in points}, {None})
+                for point, frame in zip(points, frames):
+                    self.assertEqual(point['xyz'], frame)
+                self.assertAlmostEqual(parser.parse_irc_ts_energy(log), ts_energy, places=8)
+
+    def test_parse_orca_irc_table_values(self):
+        """Test the energies and gradients read from the ORCA IRC iteration table"""
+        points = parser.parse_irc_path(self._log('orca_hcn_irc_f'))
+        self.assertAlmostEqual(points[0]['electronic_energy_hartree'], -93.357303, places=6)
+        self.assertAlmostEqual(points[0]['max_gradient'], 0.013690, places=6)
+        self.assertAlmostEqual(points[0]['rms_gradient'], 0.008148, places=6)
+        self.assertAlmostEqual(points[-1]['electronic_energy_hartree'], -93.429644, places=6)
+        ts = parser.parse_irc_traj(self._log('orca_hcn_irc_f'))[0]
+        self.assertAlmostEqual(ts['coords'][0][0], 0.012677, places=5)
+
+    def test_parse_orca_irc_without_a_usable_trajectory(self):
+        """Test that a missing, empty or truncated trajectory raises instead of giving the TS geometry"""
+        with open(os.path.join(os.path.dirname(self._log('orca_hcn_irc_f')), 'input_IRC_F_trj.xyz')) as f:
+            lines = f.readlines()
+        contents = {'missing': None,
+                    'empty': '',
+                    'cut between frames': ''.join(lines[:10]),
+                    'cut inside a frame': ''.join(lines[:-1])}
+        for case, content in contents.items():
+            with self.subTest(case=case):
+                log, trj = self._copy()
+                if content is None:
+                    os.remove(trj)
+                else:
+                    with open(trj, 'w') as f:
+                        f.write(content)
+                with self.assertRaises(ValueError):
+                    parser.parse_geometry(log)
+                with self.assertRaises(ValueError):
+                    parser.parse_irc_path(log)
+
+    def test_parse_orca_irc_that_failed_before_its_first_point(self):
+        """Test an ORCA IRC log that holds no path point"""
+        log = self._log('orca_hcn_irc_scf_failed')
+        with self.assertRaises(ValueError):
+            parser.parse_geometry(log)
+        self.assertIsNone(parser.parse_irc_path(log))
+
+    def test_parse_orca_irc_log_is_not_a_scan(self):
+        """Test that an ORCA IRC log is read as an IRC trajectory and not as a rotor scan"""
+        log = self._log('orca_hcn_irc_f')
+        self.assertIsNone(parser.parse_1d_scan_coords(log))
+        self.assertEqual(len(parser.parse_trajectory(log)), 24)
+
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
