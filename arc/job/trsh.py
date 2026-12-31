@@ -1532,6 +1532,26 @@ def trsh_job_on_server(server: str,
     return node, True
 
 
+def get_lowest_scan_conformer(label: str, energies: list | np.ndarray, log_file: str) -> dict | None:
+    """
+    Get the geometry of the lowest point of a 1D rotor scan.
+
+    Args:
+        label (str): The species label.
+        energies (list | np.ndarray): The energies of the scan points.
+        log_file (str): The path to the output file of the scan.
+
+    Returns:
+        dict | None: The geometry, or ``None`` if the file does not give one geometry for each energy.
+    """
+    xyzs = parse_1d_scan_coords(log_file) or list()
+    if len(xyzs) != len(energies):
+        logger.error(f'The rotor scan of {label} has {len(energies)} energies but {len(xyzs)} geometries: {log_file}. '
+                     f'ARC cannot tell which geometry is the lowest one, and does not change the conformer.')
+        return None
+    return xyzs[int(np.argmin(energies))]
+
+
 def scan_quality_check(label: str,
                        pivots: list,
                        energies: list,
@@ -1694,10 +1714,9 @@ def scan_quality_check(label: str,
             message = (f'Species {label} is not oriented correctly around pivots {pivots}, '
                        f'searching for a better conformation...')
             logger.info(message)
-            min_index = int(np.argmin(energies))
-            conf_xyzs = parse_1d_scan_coords(log_file)
-            if len(conf_xyzs) > min_index:
-                actions = {'change conformer': conf_xyzs[min_index]}
+            xyz = get_lowest_scan_conformer(label=label, energies=energies, log_file=log_file)
+            if xyz is not None:
+                actions = {'change conformer': xyz}
                 return invalidate, invalidation_reason, message, actions
 
         if 0 in changed_ic_dict.keys() and len(changed_ic_dict) == 1:
@@ -1768,9 +1787,9 @@ def scan_quality_check(label: str,
                        f'Another conformer exists which is {energy_diff:.2f} kJ/mol lower. '
                        f'searching for a better conformation...')
             logger.info(message)
-            min_index = int(np.argmin(energies))
-            conf_xyzs = parse_1d_scan_coords(log_file)
-            actions = {'change conformer': conf_xyzs[min_index]}
+            xyz = get_lowest_scan_conformer(label=label, energies=energies, log_file=log_file)
+            if xyz is not None:
+                actions = {'change conformer': xyz}
             return invalidate, invalidation_reason, message, actions
 
     if (np.max(energies) - np.min(energies)) > maximum_barrier:
