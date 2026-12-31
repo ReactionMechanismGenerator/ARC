@@ -592,8 +592,8 @@ geometry. The output of an ``rpath`` job (one that echoes ``JOBTYPE rpath``) who
 is absent or incomplete raises ``ValueError`` for the geometry, which the Scheduler records as a
 failed IRC. An output of an input of more than one job is ``done`` only if the closing banner is
 the one of its last job, so an ``irc`` or ``optfreq`` output that stops after its first job is not
-``done``. An IRC runs in Q-Chem when the software of its level is Q-Chem, named or deduced, and in
-Gaussian otherwise.
+``done``. An IRC runs in Q-Chem when the software of its level is Q-Chem, named or deduced, in ORCA
+when it is ORCA (see :ref:`advanced`), and in Gaussian otherwise.
 
 Every Q-Chem job of a density functional method, of any job type and including the
 frequency job of an ``optfreq`` job, is written with ``XC_GRID 3`` (SG-3), unless the

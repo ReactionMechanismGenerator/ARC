@@ -426,6 +426,41 @@ and activating the conda env), ``queue`` (the queue/partition to submit to), and
 Unlike other args, the values of these four keys keep their original case, since they are
 filesystem paths, shell commands, and queue names.
 
+IRC Jobs in ORCA
+----------------
+
+IRC jobs run in Gaussian unless the IRC level resolves to Q-Chem or to ORCA. A level resolves to ORCA if it
+names ``software: orca``, is a DLPNO method, or is assigned to ORCA by ``levels_ess`` in the settings.
+
+.. code-block:: yaml
+
+   irc_level:
+     method: wb97x-d3
+     basis: def2-tzvp
+     software: orca
+
+The default IRC level is a Gaussian one. A run with a reaction or a TS stops at start-up if an IRC level it
+may use, ``irc_level`` or one of ``adaptive_levels``, needs an ESS that is not in ``ess_settings`` or cannot
+be followed by ORCA. An IRC job refused only when it is created is recorded as a failed IRC of its TS.
+
+ARC runs one job per direction, ``forward`` and ``reverse``. ORCA calls the second one ``backward``. The
+names refer to the sign of the transition mode, not to the reactants or the products. If both paths leave the
+TS on the same side, the IRC of that TS is recorded as failed and the TS is left unverified.
+
+* **Methods:** HF, DFT (double hybrids included), MP2 and RI-MP2. DLPNO-MP2 and DLPNO double hybrids only
+  with a restricted reference. Coupled cluster, DLPNO coupled cluster, multireference methods, MP3 and MP4
+  are refused.
+* **Hessian:** each job computes its own at the IRC level, so a TS costs two Hessians. It is analytic
+  (``Freq``) except for double hybrids, MP2 methods, VV10 (``-v``) functionals and ``use_num_freq`` set to ``true``, ``yes`` or ``1``,
+  which use ``NumFreq``.
+* **Length:** at most 100 iterations. Settings of a ``%irc`` block given in the level's ``args`` replace
+  those ARC writes, except ``Direction`` and ``Hess_Filename``, which are refused. A path stopped at the
+  limit is used if it got far enough from the TS.
+* **Failures:** a job that ORCA ends with an error gives no endpoint. ARC does not troubleshoot IRC jobs.
+* **Submit scripts:** ORCA writes the path to ``input_IRC_F_trj.xyz`` or ``input_IRC_B_trj.xyz``. A custom
+  submit script that copies back named files only must copy these as well, for example with
+  ``cp input_IRC_*_trj.xyz "$SubmitDir/"``.
+
 Multireference Methods (MRCI)
 -----------------------------
 

@@ -61,7 +61,8 @@ Levels of theory:
 * ``freq_level`` - frequency level.
 * ``sp_level`` - single-point energy level.
 * ``scan_level`` - rotor scan level.
-* ``irc_level`` - IRC level.
+* ``irc_level`` - IRC level. It runs in Gaussian unless the level resolves to Q-Chem or ORCA
+  (see :ref:`advanced`).
 * ``orbitals_level`` - orbitals level.
 * ``arkane_level_of_theory`` - level used for Arkane atom and bond corrections.
 * ``adaptive_levels`` - level choices by heavy-atom count.
