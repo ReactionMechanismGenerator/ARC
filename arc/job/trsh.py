@@ -271,6 +271,16 @@ def determine_ess_status(output_path: str,
 
         elif software == 'orca':
             done = False
+            is_irc = job_type == 'irc' \
+                or any('Intrinsic Reaction Coordinate Calculation' in line for line in forward_lines)
+            if is_irc and any('ORCA TERMINATED NORMALLY' in line for line in reverse_lines):
+                for line in reverse_lines:
+                    if 'MAXIMUM NUMBER OF ITERATIONS REACHED - STOPPING IRC RUN' in line:
+                        error = 'ORCA reached the maximum number of IRC iterations before the path converged.'
+                        return 'errored', ['IRC', 'MaxIter'], error, line
+                if any('IRC PATH SUMMARY' in line for line in reverse_lines):
+                    return 'done', list(), '', ''
+                return 'errored', ['IRC', 'NoPath'], 'ORCA wrote no IRC path.', ''
             for i, line in enumerate(reverse_lines):
                 if 'ORCA TERMINATED NORMALLY' in line:
                     scf_energy_initial_iteration = None
