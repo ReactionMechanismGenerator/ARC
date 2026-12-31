@@ -16,7 +16,9 @@ from arc.common import count_electrons, get_logger, is_multiplicity_parity_valid
 from arc.exceptions import InputError
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
-from arc.job.adapters.common import (_initialize_adapter,
+from arc.job.adapters.common import (BROKEN_SYMMETRY_METHODS,
+                                     DOUBLE_HYBRID_METHODS,
+                                     _initialize_adapter,
                                      adopted_reference_is_unrestricted,
                                      derived_instability_breaks_spin_symmetry,
                                      is_restricted,
@@ -235,9 +237,161 @@ ${block}
 
 
 ORBITALS_DOWNLOAD_JOB_TYPES = ['composite', 'opt', 'optfreq', 'stability']
-ORBITALS_GUESS_JOB_TYPES = ['conf_opt', 'conf_sp', 'freq', 'opt', 'optfreq', 'scan', 'sp', 'stability']
-SYMMETRY_BREAKING_JOB_TYPES = ['conf_opt', 'conf_sp', 'freq', 'opt', 'optfreq', 'scan', 'sp']
+ORBITALS_GUESS_JOB_TYPES = ['conf_opt', 'conf_sp', 'freq', 'irc', 'opt', 'optfreq', 'scan', 'sp', 'stability']
+SYMMETRY_BREAKING_JOB_TYPES = ['conf_opt', 'conf_sp', 'freq', 'irc', 'opt', 'optfreq', 'scan', 'sp']
 MULTIREFERENCE_METHOD_TOKENS = ('casscf', 'mrci', 'nevpt2', 'caspt2', 'rs2')
+ORCA_IRC_DIRECTIONS = {'forward': 'forward', 'reverse': 'backward'}
+ORCA_IRC_TRAJECTORY_LETTERS = {'forward': 'F', 'reverse': 'B'}
+ORCA_IRC_MAX_ITERATIONS = 100
+ORCA_IRC_SUB_BLOCKS = ('monitor_internals',)
+ORCA_IRC_RESERVED_SETTINGS = ('Direction', 'Hess_Filename')
+ORCA_DOUBLE_HYBRID_FAMILIES = ('b2ncplyp', 'wb2', 'revdsd', 'revdod', 'dsd', 'dod', 'rsxqidh', 'rsx0dh', 'wb88pp86',
+                               'wpbepp86', 'pr2scan', 'wpr2scan', 'kpr2scan', 'r2scan0dh', 'r2scan02', 'r2scancidh',
+                               'r2scanqidh')
+
+
+def _is_double_hybrid(method: str) -> bool:
+    """
+    Determine whether a method is a double hybrid functional.
+
+    Args:
+        method (str): The method, in any of its spellings.
+
+    Returns:
+        bool: Whether the method, without its ``dlpno-``, ``ri-``, ``scs-`` and ``sos-`` prefixes,
+              starts with the name of a double hybrid functional.
+    """
+    name = re.sub(r'^(?:(?:dlpno|ri|scs|sos\d?)-)+', '', method.lower())
+    name = re.sub(r'[-()]', '', name)
+    return name.startswith((*DOUBLE_HYBRID_METHODS, *ORCA_DOUBLE_HYBRID_FAMILIES))
+
+
+def _is_mp2(method: str) -> bool:
+    """
+    Determine whether a method is an MP2 variant.
+
+    Args:
+        method (str): The method.
+
+    Returns:
+        bool: Whether the method is MP2, RI-MP2, DLPNO-MP2 or a spin-scaled form of them.
+    """
+    return method.lower().endswith('mp2')
+
+
+def orca_can_follow_irc(level: Level, restricted: bool = True) -> bool:
+    """
+    Determine whether ORCA can follow an IRC path at a level of theory.
+
+    HF, DFT (double hybrids included), MP2 and RI-MP2 have the gradients a path needs, and so do DLPNO-MP2
+    and DLPNO double hybrids with a restricted reference. Coupled cluster, DLPNO coupled cluster,
+    configuration interaction, multireference methods and perturbation theory beyond second order do not.
+
+    Args:
+        level (Level): The level of theory.
+        restricted (bool, optional): Whether the job runs a restricted reference.
+
+    Returns:
+        bool: Whether an IRC job can be run.
+    """
+    method = level.method.lower()
+    if any(token in method for token in MULTIREFERENCE_METHOD_TOKENS) or 'f12' in method \
+            or re.search(r'mp(?:[3-9]|2\.\d)', method) is not None \
+            or ('dlpno' in method and not restricted):
+        return False
+    return _is_mp2(method) \
+        or method.replace('-', '') in BROKEN_SYMMETRY_METHODS \
+        or _is_double_hybrid(method) \
+        or level.method_type == 'dft'
+
+
+def _read_irc_blocks(block: str) -> list[tuple[int, set[str]]]:
+    """
+    Read the ``%irc`` blocks of ORCA input blocks. A comment runs from ``#`` to the next ``#`` or to the end
+    of its line, and ``=``, ``;`` and ``,`` separate words as whitespace does. Comments and the content of
+    sub-blocks are not read.
+
+    Args:
+        block (str): The input blocks.
+
+    Returns:
+        list[tuple[int, set[str]]]: For each ``%irc`` block, the index in ``block`` right after ``%irc``
+                                    and the lowercase words of its settings.
+    """
+    text = re.sub(r'#[^#\n]*#?', lambda comment: ' ' * len(comment.group()), block)
+    blocks = list()
+    for header in re.finditer(r'%irc\b', text, flags=re.IGNORECASE):
+        depth, words = 0, set()
+        for token in re.findall(r'"[^"]*"|[^\s"=;,]+', text[header.end():]):
+            word = token.lower()
+            if word == 'end':
+                if not depth:
+                    break
+                depth -= 1
+            elif word in ORCA_IRC_SUB_BLOCKS:
+                depth += 1
+            elif not depth:
+                words.add(word)
+        blocks.append((header.end(), words))
+    return blocks
+
+
+def _read_use_num_freq(args: dict) -> bool:
+    """
+    Read the ``use_num_freq`` option of a job, taken from the settings if the job's arguments do not give it.
+
+    Args:
+        args (dict): The job arguments.
+
+    Returns:
+        bool: Whether numerical frequencies were requested.
+
+    Raises:
+        InputError: If the value is not ``true``, ``yes``, ``1``, ``false``, ``no`` or ``0``.
+    """
+    value = args['keyword'].get('use_num_freq',
+                                orca_default_options_dict['freq']['keyword'].get('use_num_freq', False))
+    word = str(value).strip().lower()
+    if word in ('true', 'yes', '1'):
+        return True
+    if word in ('false', 'no', '0'):
+        return False
+    raise InputError(f'use_num_freq must be one of true, yes, 1, false, no or 0, got {value!r}.')
+
+
+def get_reserved_irc_settings(args: dict | None) -> list[str]:
+    """
+    Get the ``%irc`` settings which the input blocks of a level set although only ARC may set them.
+
+    Args:
+        args (dict | None): The job or level arguments.
+
+    Returns:
+        list[str]: The reserved settings found, in the spelling of ``ORCA_IRC_RESERVED_SETTINGS``.
+    """
+    blocks = '\n'.join(str(value) for value in ((args or dict()).get('block') or dict()).values())
+    words = set().union(*[words for _, words in _read_irc_blocks(blocks)])
+    return [setting for setting in ORCA_IRC_RESERVED_SETTINGS if setting.lower() in words]
+
+
+def _merge_irc_block(block: str, settings_lines: dict) -> str:
+    """
+    Add ARC's IRC settings to the input blocks, keeping the settings of an existing ``%irc`` block.
+
+    Args:
+        block (str): The input blocks.
+        settings_lines (dict): ARC's ``%irc`` settings, keyed by keyword, with the value as written.
+
+    Returns:
+        str: The blocks, holding exactly one ``%irc`` block if they held at most one.
+    """
+    user_blocks = _read_irc_blocks(block)
+    user_words = user_blocks[0][1] if user_blocks else set()
+    lines = ''.join(f'\n{key} {value}' for key, value in settings_lines.items() if key.lower() not in user_words)
+    if not user_blocks:
+        return f'{block}\n%irc{lines}\nend\n'
+    start = user_blocks[0][0]
+    return f'{block[:start]}{lines}\n{block[start:]}'
 
 
 class OrcaAdapter(JobAdapter):
@@ -406,10 +560,11 @@ class OrcaAdapter(JobAdapter):
         starting structure for: the ``opt``, ``conf_opt``, ``optfreq`` and ``scan`` jobs, whose
         first SCF is the one the guess seeds and whose later points ORCA propagates orbitals
         through itself, and the ``freq``, ``sp``, ``conf_sp`` and ``stability`` jobs, which run
-        a single SCF. The job types absent from it are those ``write_input_file`` writes no
+        a single SCF, and the ``irc`` job, whose first SCF is that of the transition state the path
+        starts from. The job types absent from it are those ``write_input_file`` writes no
         keyword for, so ORCA is handed no calculation for a guess to seed: ``composite``, for
-        which ORCA offers no composite method; ``irc`` and ``orbitals``, for which this adapter
-        writes neither a path-following nor an orbital-printing input; ``directed_scan``, for
+        which ORCA offers no composite method; ``orbitals``, for which this adapter
+        writes no orbital-printing input; ``directed_scan``, for
         which it writes neither the scan block nor the constraints such a job needs; and
         ``gen_confs``, ``tsg`` and ``onedmin``, which belong to other adapters entirely.
 
@@ -558,12 +713,35 @@ class OrcaAdapter(JobAdapter):
         Both the ``Scan`` block and the enclosing ``%geom`` block are closed, whatever the number
         of torsions.
 
+        An ``irc`` job follows one side of the path from the transition state: ``forward`` is ORCA's
+        ``forward`` and ``reverse`` is ORCA's ``backward``, labels which refer to the sign of the
+        transition mode and not to the reactants or the products. The job computes the Hessian at its
+        own level with ``Freq``, or with ``NumFreq`` for double hybrids, MP2 methods, VV10 (``-v``)
+        functionals and on ``use_num_freq``, and reads it from ``input.hess``. The path is limited to
+        ``ORCA_IRC_MAX_ITERATIONS`` iterations. Settings of a ``%irc`` block given in the level's
+        arguments replace those of ARC, and may not include ``ORCA_IRC_RESERVED_SETTINGS``.
+
+        The ``use_num_freq`` keyword argument of the ``freq`` and ``irc`` jobs is ``true``, ``yes`` or ``1``,
+        or ``false``, ``no`` or ``0``, taken from the settings if the job's arguments do not give it; any
+        other value raises an ``InputError``. It is not written to the input as a keyword.
+
         A ``stability`` job is a single point that adds ``STABPerform`` and
         ``STABRestartUHFifUnstable true`` to the ``%scf`` block. ORCA follows an instability it
         finds and analyses the relaxed solution again, so such a log holds two analyses; the
         verdict of the wavefunction under test is the first of them.
         ``docs/source/advanced.rst`` records why the follow is not optional.
         """
+        if self.job_type == 'irc':
+            if self.irc_direction not in ORCA_IRC_DIRECTIONS:
+                raise InputError(f'An Orca IRC job needs an irc_direction of {" or ".join(ORCA_IRC_DIRECTIONS)}, '
+                                 f'got {self.irc_direction} for {self.species_label}.')
+            if not orca_can_follow_irc(self.level, restricted=is_restricted(self)):
+                raise InputError(f'Orca cannot follow an IRC path at the level of theory {self.level} for '
+                                 f'{self.species_label}. Use HF, DFT, MP2 or restricted DLPNO-MP2 in irc_level.')
+            reserved = get_reserved_irc_settings(self.args)
+            if reserved:
+                raise InputError(f'ARC sets {" and ".join(reserved)} of the %irc block itself, remove '
+                                 f'{"them" if len(reserved) > 1 else "it"} from the args of irc_level.')
         if 'f12' in self.level.method and not self.level.cabs:
             raise ValueError(
                 f"Level '{self.level}' uses an F12 method without a CABS basis. "
@@ -604,7 +782,7 @@ class OrcaAdapter(JobAdapter):
             # Use a consistent DFT grid for fine_opt jobs and for any job with a frequency calculation
             # (`freq` and `optfreq`), so `optfreq` is treated like `freq` here and defaults to `defgrid3`.
             # Users can override by setting `dft_grid` in args.keyword (e.g. dft_grid: DEFGRID1).
-            self.args['keyword'].setdefault('dft_grid', 'defgrid3' if self.fine or self.job_type in ['freq', 'optfreq', 'stability'] else 'defgrid2')
+            self.args['keyword'].setdefault('dft_grid', 'defgrid3' if self.fine or self.job_type in ['freq', 'irc', 'optfreq', 'stability'] else 'defgrid2')
         elif self.level.method_type == 'wavefunction':
             input_dict['method_class'] = 'HF'
             if 'dlpno' in self.level.method:
@@ -648,12 +826,15 @@ end
                 input_dict['job_type_1'] = 'Freq'
             elif self.job_type == 'optfreq':
                 input_dict['job_type_2'] = '!Freq'
-            use_num_freq = self.args['keyword'].get('use_num_freq', False) \
-                or orca_default_options_dict['freq']['keyword'].get('use_num_freq', False)
-            if use_num_freq:
+            if _read_use_num_freq(self.args):
                 self.add_to_args(val='NumFreq', key1='keyword')
                 logger.info('Using numerical frequencies calculation in Orca. Note: This job might therefore be '
                             'time-consuming.')
+
+        elif self.job_type == 'irc':
+            method = self.level.method.lower()
+            numerical = _read_use_num_freq(self.args) or _is_double_hybrid(method) or _is_mp2(method) or method.endswith('-v')
+            input_dict['job_type_1'] = f'{"NumFreq" if numerical else "Freq"} IRC'
 
         elif self.job_type in ['sp', 'conf_sp']:
             input_dict['job_type_1'] = 'sp'
@@ -726,7 +907,14 @@ end
             if operands is not None:
                 input_dict['scf_keys'] += f'\nBrokenSym {operands[0]},{operands[1]}'
 
-        input_dict = update_input_dict_with_args(args=self.args, input_dict=input_dict)
+        keywords = {key: value for key, value in self.args.get('keyword', dict()).items() if key != 'use_num_freq'}
+        input_dict = update_input_dict_with_args(args={**self.args, 'keyword': keywords}, input_dict=input_dict)
+        if self.job_type == 'irc':
+            input_dict['block'] = _merge_irc_block(block=input_dict['block'],
+                                                   settings_lines={'MaxIter': ORCA_IRC_MAX_ITERATIONS,
+                                                                   'Direction': ORCA_IRC_DIRECTIONS[self.irc_direction],
+                                                                   'InitHess': 'read',
+                                                                   'Hess_Filename': '"input.hess"'})
 
         input_file = Template(input_template).render(**input_dict)
         capture_input_options(self, input_file)
@@ -746,6 +934,9 @@ end
         Else if ``'source'`` = ``'input_files'``, then the value in ``'local'`` will be taken
         from the respective entry in inputs.py
         If ``'make_x'`` is ``True``, the file will be made executable.
+
+        An ``irc`` job downloads the trajectory of its direction, ``input_IRC_F_trj.xyz`` or
+        ``input_IRC_B_trj.xyz``.
 
         THE ORBITALS FILE. Where ``reads_orbital_guess`` holds, the checkfile the job holds is
         uploaded as ``guess.gbw``, a name ORCA will not overwrite with the ``input.gbw`` the
@@ -797,6 +988,9 @@ end
             # The Hessian file is useful when the user would like to project out the rotors
             if self.job_type in ['freq', 'optfreq']:
                 self.files_to_download.append(self.get_file_property_dictionary(file_name='input.hess'))
+            if self.job_type == 'irc':
+                letter = ORCA_IRC_TRAJECTORY_LETTERS[self.irc_direction]
+                self.files_to_download.append(self.get_file_property_dictionary(file_name=f'input_IRC_{letter}_trj.xyz'))
 
     def set_additional_file_paths(self) -> None:
         """
