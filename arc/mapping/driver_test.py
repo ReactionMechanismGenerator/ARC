@@ -8,6 +8,7 @@ This module contains unit tests of the arc.mapping.driver module
 import os
 import unittest
 import unittest.mock as mock
+import numpy as np
 
 from arc.common import ARC_PATH, logger
 from arc.imports import settings
@@ -29,6 +30,143 @@ class TestMappingDriver(unittest.TestCase):
     """
     Contains unit tests for the mapping module.
     """
+
+    butanol_xyz = """C 1.85352 -0.39740 -0.14682
+C 0.50725 0.31031 -0.32166
+O 0.49834 1.49617 0.43060
+C -0.64152 -0.60050 0.13904
+C -2.00676 0.03163 -0.12598
+H 2.02603 -0.64501 0.92256
+H 1.87811 -1.33293 -0.74549
+H 2.67537 0.26248 -0.49707
+H 0.36744 0.54167 -1.40398
+H 1.03314 2.16164 -0.07646
+H -0.54398 -0.81046 1.22686
+H -0.59195 -1.56839 -0.40648
+H -2.13283 0.23833 -1.21011
+H -2.80761 -0.66651 0.19690
+H -2.11456 0.97896 0.44356"""
+
+    oh_xyz = """O 0.49513 0.00000 0.00000
+H -0.49513 0.00000 0.00000"""
+
+    butanolyl_xyz = """C -1.68377 -0.53184 -0.00653
+C -0.32961 -0.07358 0.54481
+O -0.46355 1.15850 1.20955
+C 0.72325 0.01394 -0.57389
+C 2.08358 0.41421 -0.01617
+H -1.59025 -1.53984 -0.46404
+H -2.42578 -0.58738 0.81801
+H -2.05509 0.17990 -0.77469
+H 0.00519 -0.83096 1.28719
+H -0.76327 1.82953 0.54131
+H 0.81920 -0.97206 -1.07894
+H 0.41024 0.76477 -1.33156
+H 2.81326 0.53313 -0.84461
+H 2.45659 -0.35832 0.68956"""
+
+    water_xyz = """O 0.00743 0.40405 0.00000
+H -0.78662 -0.18763 0.00000
+H 0.77919 -0.21643 0.00000"""
+
+    butylperoxy_xyz = """C -1.68240 0.49363 0.48085
+C -0.74816 0.51430 -0.72861
+C 0.24145 -0.66308 -0.73772
+C 1.30381 -0.57730 0.36321
+O 2.05814 0.59708 0.21504
+O 2.93824 0.58595 1.19760
+H -2.45139 1.28638 0.36601
+H -2.19646 -0.48788 0.55913
+H -1.11952 0.69331 1.41594
+H -1.36978 0.45392 -1.64815
+H -0.20099 1.48104 -0.76016
+H 0.75645 -0.68373 -1.72290
+H -0.31532 -1.62015 -0.63624
+H 0.81687 -0.60764 1.36310
+H 1.96904 -1.46582 0.27289"""
+
+    hydroperoxybutyl_xyz = """C -2.05671 0.37965 -0.48188
+C -1.34208 -0.81447 0.14566
+C -0.01704 -0.43231 0.81423
+C 1.08415 -0.17478 -0.21380
+O 2.30207 0.02995 0.45512
+O 3.20662 0.23030 -0.48552
+H -2.23750 1.16855 0.27882
+H -3.03425 0.04687 -0.88874
+H -1.45915 0.79753 -1.31746
+H -2.01328 -1.28228 0.89811
+H 0.29949 -1.27740 1.46355
+H -0.15233 0.46165 1.46171
+H 0.82962 0.72754 -0.81321
+H 1.16579 -1.05678 -0.88971
+H 3.42460 1.19598 -0.42689"""
+
+    def _butanol_oh_reaction(self):
+        """2-butanol + OH <=> 3-hydroxybutyl + H2O, with a different conformer on each side."""
+        return ARCReaction(r_species=[ARCSpecies(label='butanol', smiles='C[C@H](O)CC', xyz=self.butanol_xyz),
+                                      ARCSpecies(label='OH', smiles='[OH]', xyz=self.oh_xyz)],
+                           p_species=[ARCSpecies(label='butanolyl', smiles='C[C@H](O)C[CH2]', xyz=self.butanolyl_xyz),
+                                      ARCSpecies(label='H2O', smiles='O', xyz=self.water_xyz)])
+
+    @staticmethod
+    def _inverted_spectator_centers(rxn, atom_map):
+        """
+        Return the reactant indices of the spectator sp3 centers that ``atom_map`` inverts,
+        and the number of spectator sp3 centers that were checked.
+        """
+        def flatten(species):
+            coords, neighbors = list(), list()
+            for spc in species:
+                offset, atoms = len(coords), spc.mol.atoms
+                coords.extend(spc.get_xyz()['coords'])
+                neighbors.extend([{offset + atoms.index(other) for other in atom.edges} for atom in atoms])
+            return np.array(coords), neighbors
+
+        def handedness(coords, center, others):
+            v_1, v_2, v_3 = [coords[i] - coords[center] for i in others]
+            return np.sign(np.dot(np.cross(v_1, v_2), v_3))
+
+        reactants, products = rxn.get_reactants_and_products(return_copies=False)
+        r_coords, r_neighbors = flatten(reactants)
+        p_coords, p_neighbors = flatten(products)
+        inverted, checked = list(), 0
+        for i, neighbors in enumerate(r_neighbors):
+            if len(neighbors) != 4 or {atom_map[n] for n in neighbors} != p_neighbors[atom_map[i]]:
+                continue
+            checked += 1
+            others = sorted(neighbors)[:3]
+            if handedness(r_coords, i, others) != handedness(p_coords, atom_map[i], [atom_map[n] for n in others]):
+                inverted.append(i)
+        return inverted, checked
+
+    def test_map_rxn_keeps_spectator_handedness_in_h_abstraction(self):
+        """Test that map_rxn() keeps the handedness of spectator sp3 centers of an H abstraction"""
+        rxn = self._butanol_oh_reaction()
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        xyzs = [dict(spc.get_xyz()) for spc in rxn.r_species + rxn.p_species]
+        atom_map = map_rxn(rxn)
+        self.assertEqual(sorted(atom_map), list(range(17)))
+        inverted, checked = self._inverted_spectator_centers(rxn, atom_map)
+        self.assertEqual(checked, 3)
+        self.assertEqual(inverted, [])
+        self.assertEqual([spc.get_xyz() for spc in rxn.r_species + rxn.p_species], xyzs)
+
+    def test_map_rxn_keeps_spectator_handedness_in_intra_h_migration(self):
+        """Test that map_rxn() keeps the handedness of spectator sp3 centers of an intramolecular H migration"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='ROO', smiles='CCCCO[O]', xyz=self.butylperoxy_xyz)],
+                          p_species=[ARCSpecies(label='QOOH', smiles='C[CH]CCOO', xyz=self.hydroperoxybutyl_xyz)])
+        self.assertEqual(rxn.family, 'intra_H_migration')
+        atom_map = map_rxn(rxn)
+        self.assertEqual(sorted(atom_map), list(range(15)))
+        inverted, checked = self._inverted_spectator_centers(rxn, atom_map)
+        self.assertEqual(checked, 3)
+        self.assertEqual(inverted, [])
+
+    def test_map_rxn_all_returns_a_map_that_keeps_spectator_handedness(self):
+        """Test that map_rxn_all() returns a map which keeps the handedness of all spectator sp3 centers"""
+        rxn = self._butanol_oh_reaction()
+        atom_maps = map_rxn_all(rxn)
+        self.assertIn([], [self._inverted_spectator_centers(rxn, atom_map)[0] for atom_map in atom_maps])
 
     @classmethod
     def setUpClass(cls):

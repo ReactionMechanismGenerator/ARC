@@ -2073,6 +2073,113 @@ class TestMappingEngine(unittest.TestCase):
             for label1, label2 in zip(atoms, xyz):
                 self.assertEqual(label1, label2)
 
+    butanol_xyz = """C 1.85352 -0.39740 -0.14682
+C 0.50725 0.31031 -0.32166
+O 0.49834 1.49617 0.43060
+C -0.64152 -0.60050 0.13904
+C -2.00676 0.03163 -0.12598
+H 2.02603 -0.64501 0.92256
+H 1.87811 -1.33293 -0.74549
+H 2.67537 0.26248 -0.49707
+H 0.36744 0.54167 -1.40398
+H 1.03314 2.16164 -0.07646
+H -0.54398 -0.81046 1.22686
+H -0.59195 -1.56839 -0.40648
+H -2.13283 0.23833 -1.21011
+H -2.80761 -0.66651 0.19690
+H -2.11456 0.97896 0.44356"""
+
+    methylcyclopropane_xyz = """C 1.44655 -0.03275 0.19938
+C 0.13322 -0.07253 -0.58209
+C -0.97993 0.80132 -0.02591
+C -1.03823 -0.70920 0.14895
+H 2.06651 0.80843 -0.17416
+H 1.28807 0.09988 1.29171
+H 1.99739 -0.98164 0.03314
+H 0.14015 -0.20056 -1.68546
+H -1.68393 1.19229 -0.79059
+H -0.75009 1.35545 0.90946
+H -0.84303 -1.05111 1.18808
+H -1.77669 -1.20958 -0.51250"""
+
+    def _assert_update_xyz_keeps_geometry(self, smiles, xyz, bdes, expected_sizes):
+        """Scissor a species with explicit xyz and assert that update_xyz() keeps every fragment's geometry."""
+        parent = ARCSpecies(label='parent', smiles=smiles, xyz=xyz)
+        parent_coords = np.array(parent.get_xyz()['coords'])
+        parent_symbols = parent.get_xyz()['symbols']
+        species = engine.copy_species_list_for_mapping([parent])
+        engine.label_species_atoms(species)
+        cuts = engine.cut_species_based_on_atom_indices(species, bdes)
+        fragment_xyzs = [cut.get_xyz(generate=False) for cut in cuts]
+        new = engine.update_xyz(cuts)
+        self.assertEqual(sorted(len(spc.mol.atoms) for spc in new), expected_sizes)
+        for spc, fragment_xyz in zip(new, fragment_xyzs):
+            indices = [int(atom.label) for atom in spc.mol.atoms]
+            new_xyz = spc.get_xyz()
+            self.assertEqual(new_xyz, fragment_xyz)
+            self.assertEqual(new_xyz['symbols'], tuple(atom.element.symbol for atom in spc.mol.atoms))
+            self.assertEqual(new_xyz['symbols'], tuple(parent_symbols[i] for i in indices))
+            coords = np.array(new_xyz['coords'])
+            np.testing.assert_allclose(coords - coords[0], parent_coords[indices] - parent_coords[indices[0]],
+                                       atol=1e-10)
+
+    def test_update_xyz_keeps_the_geometry_of_an_uncut_species(self):
+        """Test that update_xyz() keeps the coordinates of a species that was not scissored"""
+        self._assert_update_xyz_keeps_geometry('C[C@H](O)CC', self.butanol_xyz, [], [15])
+
+    def test_update_xyz_keeps_the_geometry_of_fragments(self):
+        """Test that update_xyz() keeps the coordinates of fragments after one cut, two cuts, and a ring opening"""
+        self._assert_update_xyz_keeps_geometry('C[C@H](O)CC', self.butanol_xyz, [(1, 3)], [7, 8])
+        self._assert_update_xyz_keeps_geometry('C[C@H](O)CC', self.butanol_xyz, [(1, 3), (2, 9)], [1, 7, 7])
+        self._assert_update_xyz_keeps_geometry('CC1CC1', self.methylcyclopropane_xyz, [(1, 2)], [12])
+
+    def test_update_xyz_keeps_the_geometry_of_a_monoatomic_fragment(self):
+        """Test that update_xyz() keeps the position of a scissored H atom"""
+        self._assert_update_xyz_keeps_geometry('C[C@H](O)CC', self.butanol_xyz, [(0, 5)], [1, 14])
+
+    def test_update_xyz_does_not_modify_its_input(self):
+        """Test that update_xyz() leaves its input untouched and returns a separate xyz dictionary"""
+        spc = ARCSpecies(label='butanol', smiles='C[C@H](O)CC', xyz=self.butanol_xyz)
+        engine.label_species_atoms([spc])
+        xyz = spc.get_xyz()
+        original_xyz = dict(xyz)
+        original_adjlist = spc.mol.to_adjacency_list()
+        original_labels = [atom.label for atom in spc.mol.atoms]
+        new_spc = engine.update_xyz([spc])[0]
+        self.assertIsNot(new_spc.final_xyz, xyz)
+        new_spc.final_xyz['coords'] = tuple()
+        self.assertEqual(spc.get_xyz(), original_xyz)
+        self.assertEqual(spc.mol.to_adjacency_list(), original_adjlist)
+        self.assertEqual([atom.label for atom in spc.mol.atoms], original_labels)
+
+    def test_update_xyz_generates_a_missing_geometry(self):
+        """Test that update_xyz() generates a geometry for a species that only has a 2D graph"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        self.assertIsNone(spc.get_xyz(generate=False))
+        new_spc = engine.update_xyz([spc])[0]
+        self.assertEqual(new_spc.get_xyz(generate=False)['symbols'],
+                         tuple(atom.element.symbol for atom in new_spc.mol.atoms))
+        self.assertIsNone(spc.get_xyz(generate=False))
+
+    def test_update_xyz_replaces_a_geometry_that_does_not_match_the_mol(self):
+        """Test that update_xyz() warns and generates a geometry if the symbols do not match the mol"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        xyz = engine.update_xyz([spc])[0].get_xyz()
+        spc.final_xyz = xyz_from_data(coords=xyz['coords'][::-1], symbols=xyz['symbols'][::-1])
+        with self.assertLogs(logger='arc', level='WARNING') as log:
+            new_spc = engine.update_xyz([spc])[0]
+        self.assertIn('ethanol', '\n'.join(log.output))
+        self.assertEqual(new_spc.get_xyz()['symbols'], tuple(atom.element.symbol for atom in new_spc.mol.atoms))
+
+    def test_update_xyz_warns_if_no_geometry_is_returned(self):
+        """Test that update_xyz() warns and leaves the xyz empty if the generation returns None"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        with mock.patch.object(ARCSpecies, 'get_xyz', return_value=None):
+            with self.assertLogs(logger='arc', level='WARNING') as log:
+                new_spc = engine.update_xyz([spc])[0]
+        self.assertIn('ethanol', '\n'.join(log.output))
+        self.assertIsNone(new_spc.final_xyz)
+
     def test_r_cut_p_cut_isomorphic(self):
         """Test the r_cut_p_cut_isomorphic() function"""
         rxn_1_test = ARCReaction(r_species=[self.r_1, self.r_2], p_species=[self.p_1, self.p_2])

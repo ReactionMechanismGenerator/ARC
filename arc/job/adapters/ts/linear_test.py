@@ -82,6 +82,7 @@ from arc.molecule import Molecule
 from arc.reaction import ARCReaction
 from arc.species.converter import compare_zmats, order_mol_by_atom_map, order_xyz_by_atom_map, str_to_xyz, xyz_from_data, xyz_to_str, zmat_from_xyz
 from arc.species.species import ARCSpecies, TSGuess, colliding_atoms
+from arc.species.vectors import calculate_angle, calculate_distance
 
 
 def _angle_deg(p1: np.ndarray, vertex: np.ndarray, p2: np.ndarray) -> float:
@@ -4926,19 +4927,23 @@ H       0.88979859    0.45040550   -0.69723648"""
         for i in range(len(ts_xyzs)):
             for j in range(i + 1, len(ts_xyzs)):
                 self.assertFalse(almost_equal_coords(ts_xyzs[i], ts_xyzs[j]), msg=f'Dedup failed: guesses {i} and {j} are near-identical.')
-        expected_ts = """C       0.47409326    0.59770509    1.10290571
-C       0.47409326   -0.85422084    0.58957212
-O       0.47409326   -0.85422084   -0.84042783
-O      -0.54534795   -0.14040038   -1.28042795
-H       1.38779179    1.07650792    0.81864710
-H       0.38755877    0.59894437    2.16940001
-H      -0.43960528   -1.33302357    0.87383085
-H       1.30125719   -1.38298436    1.01514096
-C      -0.80643171    1.30979943    0.62879906
-H      -0.53394636    2.36241421    0.55228849
-H      -1.42091238    0.67945072   -0.59805628
-H      -1.77954418    0.97859120    0.99136386"""
+        expected_ts = """C       0.39024435    0.57273653    1.20012678
+C       0.39024435   -0.87918937    0.68679347
+O       0.39024435   -0.87918937   -0.74320660
+O      -0.62919689   -0.16536889   -1.18320662
+H       1.30394288    1.05153930    0.91586808
+H       0.30370985    0.57397596    2.26662108
+H      -0.43532061   -1.40871410    1.11451553
+H       1.30512104   -1.35714995    0.96867010
+C      -0.43682303    1.45449013    0.24615089
+H      -0.14477234    1.12672056   -1.19862366
+H       0.15373923    2.32095074   -0.05147678
+H      -1.34203358    1.78853857    0.75320661"""
         self.assertTrue(any(almost_equal_coords(ts, str_to_xyz(expected_ts)) for ts in ts_xyzs))
+        for ts_xyz in ts_xyzs:
+            migrating_h = min((9, 10, 11), key=lambda h: calculate_distance(ts_xyz, [3, h]))
+            for h in {9, 10, 11} - {migrating_h}:
+                self.assertGreater(calculate_angle(ts_xyz, [0, 8, h]), 95.0)
 
     def test_interpolate_intra_no2_ono_conversion(self):
         """Test the interpolate_isomerization() function for intra_NO2_ONO_conversion: [O-][N+](=O)CC <=> CCON=O"""
