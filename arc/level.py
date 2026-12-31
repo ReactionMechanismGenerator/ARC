@@ -477,8 +477,8 @@ class Level(object):
             ValueError: If ``job_type`` is ``'onedmin'`` and OneDMin is not in ``supported_ess``;
                         if ``job_type`` is ``'orbitals'`` and Q-Chem is not in ``supported_ess``;
                         if the method is a DLPNO method and ORCA is not in ``supported_ess``;
-                        if the method or ``job_type`` is composite, ``job_type`` is ``'irc'`` and the software is not
-                        Q-Chem, or the args contain an IOp, and Gaussian is not in ``supported_ess``;
+                        if the method or ``job_type`` is composite, ``job_type`` is ``'irc'`` and the software is
+                        neither Q-Chem nor ORCA, or the args contain an IOp, and Gaussian is not in ``supported_ess``;
                         if the software is not otherwise set, ``check_levels_ess`` is ``True``, and the method or
                         basis matches a ``levels_ess`` phrase of a program not in ``supported_ess``.
         """
@@ -514,7 +514,7 @@ class Level(object):
 
         # Gaussian
         if self.method_type == 'composite' or job_type == 'composite' \
-                or (job_type == 'irc' and self.software != 'qchem') \
+                or (job_type == 'irc' and self.software not in ('qchem', 'orca')) \
                 or any([sum(['iop' in value.lower() for value in subdict.values()]) for subdict in self.args.values()]):
             if 'gaussian' not in supported_ess:
                 raise ValueError(f'Could not find Gaussian to run the {self.method}.\n'

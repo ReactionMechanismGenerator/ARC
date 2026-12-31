@@ -70,12 +70,20 @@ class TestLevel(unittest.TestCase):
                 self.assertEqual(level_irc.software, software_before)
                 level_irc.deduce_software(job_type='irc')
                 self.assertEqual(level_irc.software, software_before)
-        for software in ('molpro', 'orca'):
+        for software, software_after in (('molpro', 'gaussian'), ('orca', 'orca')):
             with self.subTest(software=software):
                 level_irc = Level(method='wb97x-d', basis='def2-tzvp', software=software)
                 self.assertEqual(level_irc.software, software)
                 level_irc.deduce_software(job_type='irc')
-                self.assertEqual(level_irc.software, 'gaussian')
+                self.assertEqual(level_irc.software, software_after)
+        for method, software, expected in [('wb97x-d3', 'orca', 'orca'),
+                                           ('b3lyp', 'gaussian', 'gaussian'),
+                                           ('b3lyp', None, 'gaussian'),
+                                           ('wb97xd', None, 'gaussian'),
+                                           ('cbs-qb3', 'orca', 'gaussian')]:
+            level = Level(method=method, basis=None if method == 'cbs-qb3' else 'def2-tzvp', software=software)
+            level.deduce_software(job_type='irc')
+            self.assertEqual(level.software, expected, msg=f'{method} with software {software}')
         self.assertEqual(Level(method='DLPNO-CCSD(T)', basis='def2-tzvp').software, 'orca')
         self.assertEqual(Level(method='PM6').software, 'gaussian')
         self.assertEqual(Level(method='HF').software, 'gaussian')
@@ -204,7 +212,7 @@ class TestLevel(unittest.TestCase):
 
     def test_a_software_set_by_the_job_type_stores_its_spelling(self):
         """Test that an IRC level moved to Gaussian stores the method in the Gaussian spelling"""
-        level = Level(method='wb97x-d', basis='def2tzvp', software='orca')
+        level = Level(method='wb97x-d', basis='def2tzvp', software='molpro')
         self.assertEqual(level.method, 'wb97x-d')
         level.deduce_software(job_type='irc')
         self.assertEqual(level.software, 'gaussian')
