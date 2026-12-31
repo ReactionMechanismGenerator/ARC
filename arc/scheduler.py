@@ -2251,7 +2251,7 @@ class Scheduler(object):
                      reactions=job.reactions,
                      queue=job.queue if job.queue is not None else None,
                      attempted_queues=job.attempted_queues if job.attempted_queues is not None else list(),
-                     trsh=job.args['trsh'] if 'trsh' in job.args else {},
+                     trsh=job.args_with_scan_res()['trsh'] if 'trsh' in job.args else {},
                      torsions=job.torsions,
                      times_rerun=job.times_rerun + int(rerun),
                      tsg=job.tsg,
@@ -7429,6 +7429,8 @@ class Scheduler(object):
         job.ess_trsh_methods = ess_trsh_methods
 
         if not couldnt_trsh:
+            scan_res = job.args_with_scan_res().get('trsh', dict()).get('scan_res')
+            trsh = {key: value for key, value in (('trsh', trsh_keyword), ('scan_res', scan_res)) if value}
             self.run_job(label=label,
                          xyz=xyz,
                          level_of_theory=level_of_theory,
@@ -7437,7 +7439,7 @@ class Scheduler(object):
                          job_type=job_type,
                          fine=fine,
                          ess_trsh_methods=ess_trsh_methods,
-                         trsh=trsh_keyword,
+                         trsh=trsh,
                          conformer=conformer,
                          torsions=job.torsions,
                          dihedrals=job.dihedrals,

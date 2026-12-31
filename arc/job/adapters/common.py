@@ -376,6 +376,7 @@ def _initialize_adapter(obj: JobAdapter,
         obj.scan_res = obj.args['trsh']['scan_res']
         # Remove it from the args dict
         obj.args['trsh'].pop('scan_res')
+        obj.scan_res_from_args = True
     else:
         obj.scan_res = rotor_scan_resolution
 
