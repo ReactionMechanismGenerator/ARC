@@ -8,6 +8,7 @@ To run ARC through its API, first make an instance of the ARC class, then call t
 Where ``spc0``, ``spc1``, and ``spc2`` in the above example are :ref:`ARCSpecies <species>` objects.
 """
 
+import copy
 import datetime
 import logging
 import os
@@ -33,7 +34,8 @@ from arc.common import (ARC_INPUT_SCHEMA_VERSION,
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
 from arc.level import Level, adaptive_levels_as_list, assign_frequency_scale_factor, get_freq_level_for_composite_method
-from arc.job.adapters.common import ts_adapters_used_by_the_map
+from arc.job.adapters.common import default_incore_adapters, ts_adapters_used_by_the_map
+from arc.job.adapters.orca import get_reserved_irc_settings, orca_can_follow_irc
 from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
@@ -430,6 +432,7 @@ class ARC(object):
 
         self.set_levels_of_theory()  # All level of theories should be Level types after this call.
         self._warn_year_on_non_arkane_levels()
+        self.check_irc_level()
         if self.thermo_adapter == 'arkane':
             self.check_arkane_level_of_theory()
             if self.compute_thermo:
@@ -1320,6 +1323,72 @@ class ARC(object):
             logger.info('\n')
             logger.warning('Not using a fine DFT grid for geometry optimization jobs')
             logger.info('\n')
+
+    def check_irc_level(self):
+        """
+        Check that the IRC jobs of a run with a reaction or a TS species can be run at every level of theory
+        they may use: ``irc_level``, unless ``adaptive_levels`` sets an IRC level for every atom range,
+        and each IRC level of ``adaptive_levels``. A level that resolves to an adapter which runs in-core
+        (see ``default_incore_adapters``) needs no server and no entry in ``ess_settings``.
+
+        Raises:
+            InputError: If a level resolves to an ESS that does not run in-core and is not in ``ess_settings``,
+                        or to ORCA with a method whose gradient ORCA lacks (see ``orca_can_follow_irc()``),
+                        or with ``%irc`` settings that only ARC may set.
+        """
+        if not self.job_types['irc'] or not (self.reactions or any(spc.is_ts for spc in self.species)):
+            return
+        levels, use_irc_level = list(), self.adaptive_levels is None
+        for range_levels in (self.adaptive_levels or dict()).values():
+            range_irc_levels = [level for job_types, level in range_levels.items() if 'irc' in job_types]
+            levels.extend(range_irc_levels[:1])
+            use_irc_level = use_irc_level or not range_irc_levels
+        if use_irc_level and self.irc_level is not None:
+            levels.append(self.irc_level)
+        example = 'irc_level: {method: wb97x-d3, basis: def2-tzvp, software: orca}'
+        for irc_level in levels:
+            level = Level(repr=irc_level)
+            level.deduce_software(job_type='irc')
+            if level.software is not None and level.software not in default_incore_adapters \
+                    and not self.ess_settings.get(level.software):
+                raise InputError(f'IRC jobs at the level of theory {irc_level} need {level.software}, which is not '
+                                 f'in ess_settings. Set irc_level (or the irc level in adaptive_levels) to a level '
+                                 f'of an available ESS, for example\n'
+                                 f'{example}\n'
+                                 f'or turn IRC off with job_types: {{irc: False}}.')
+            if level.software != 'orca':
+                continue
+            if not orca_can_follow_irc(level, restricted=not self._has_open_shell_ts()):
+                raise InputError(f'ORCA cannot follow an IRC path at the level of theory {irc_level}. Set irc_level '
+                                 f'(or the irc level in adaptive_levels) to HF, DFT, MP2 or restricted DLPNO-MP2, '
+                                 f'for example\n'
+                                 f'{example}\n'
+                                 f'or turn IRC off with job_types: {{irc: False}}.')
+            reserved = get_reserved_irc_settings(level.args)
+            if reserved:
+                raise InputError(f'ARC sets {" and ".join(reserved)} of the ORCA %irc block itself, remove '
+                                 f'{"them" if len(reserved) > 1 else "it"} from the args of the IRC level {irc_level}.')
+
+    def _has_open_shell_ts(self) -> bool:
+        """
+        Determine whether the input holds a TS species or a reaction whose TS is known to be open shell:
+        a multiplicity above 1, or a TS species with more than one radical.
+        The species of a reaction that are not attached to it yet are taken by label from the species of ARC.
+
+        Returns:
+            bool: Whether an open shell TS was found.
+        """
+        if any(spc.is_ts and ((spc.multiplicity or 1) > 1 or (spc.number_of_radicals or 0) > 1)
+               for spc in self.species):
+            return True
+        for rxn in self.reactions:
+            if not rxn.r_species or not rxn.p_species:
+                rxn = copy.copy(rxn)
+                rxn.r_species = [spc for spc in self.species if spc.label in rxn.reactants]
+                rxn.p_species = [spc for spc in self.species if spc.label in rxn.products]
+            if (rxn.multiplicity or 1) > 1:
+                return True
+        return False
 
     def process_level_of_theory(self):
         """
