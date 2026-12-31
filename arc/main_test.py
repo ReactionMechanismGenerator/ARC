@@ -25,6 +25,7 @@ from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
 from arc.parser.parser import parse_geometry
 from arc.plotter import save_thermo_lib
+from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
@@ -1264,6 +1265,93 @@ class TestTsAdapterFailureLines(unittest.TestCase):
     def test_no_failures_give_no_lines(self):
         """A run with no caught failure adds nothing to the summary."""
         self.assertEqual(ts_adapter_failure_lines([]), [])
+
+
+class TestOrcaIRCEarlyRefusal(unittest.TestCase):
+    """
+    Contains unit tests for refusing an IRC level of theory at start-up.
+    """
+
+    def _arc(self, irc=True, reaction=True, species=None, reactions=None, **kwargs):
+        """Build an ARC object for HCN, with or without a reaction, in a scratch project directory."""
+        directory = tempfile.mkdtemp(prefix='arc_test_irc_refusal_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        if species is None:
+            species = [ARCSpecies(label='HCN', smiles='C#N'), ARCSpecies(label='HNC', smiles='[C-]#[NH+]')]
+        if reactions is None:
+            reactions = [ARCReaction(label='HCN <=> HNC', r_species=species[:1], p_species=species[1:])] \
+                if reaction else list()
+        kwargs.setdefault('ess_settings', {'orca': ['local']})
+        return ARC(project='irc_refusal',
+                   project_directory=directory,
+                   species=species,
+                   reactions=reactions,
+                   job_types={'conf_opt': False, 'opt': True, 'freq': False, 'sp': False, 'rotors': False,
+                              'irc': irc},
+                   compute_thermo=False,
+                   opt_level='wb97x-d3/def2-tzvp',
+                   freq_scale_factor=1.0,
+                   **kwargs,
+                   )
+
+    def test_an_irc_level_of_an_unavailable_ess_is_refused(self):
+        """Test that ORCA only settings with the default IRC level stop ARC at start-up"""
+        with self.assertRaises(InputError) as context:
+            self._arc()
+        self.assertIn('irc_level', str(context.exception))
+        self.assertIn('gaussian', str(context.exception))
+
+    def test_an_irc_level_without_an_orca_gradient_is_refused(self):
+        """Test that a coupled cluster IRC level in ORCA stops ARC at start-up"""
+        with self.assertRaises(InputError) as context:
+            self._arc(irc_level={'method': 'dlpno-ccsd(t)', 'basis': 'def2-svp', 'auxiliary_basis': 'def2-svp/c',
+                                 'software': 'orca'})
+        self.assertIn('irc_level', str(context.exception))
+
+    def test_adaptive_irc_levels_are_checked(self):
+        """Test that every IRC level of adaptive_levels is checked"""
+        orca_level = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'orca'}
+        coupled_cluster = {'method': 'dlpno-ccsd(t)', 'basis': 'def2-svp', 'auxiliary_basis': 'def2-svp/c',
+                           'software': 'orca'}
+        gaussian_level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        for bad_level in [coupled_cluster, gaussian_level]:
+            all_ranges = [{'atom_range': [1, 'inf'], 'levels': {'irc': bad_level}}]
+            one_range = [{'atom_range': [1, 6], 'levels': {'irc': bad_level}},
+                         {'atom_range': [7, 'inf'], 'levels': {'sp': orca_level}}]
+            for adaptive_levels in [all_ranges, one_range]:
+                with self.subTest(level=bad_level['method'], ranges=len(adaptive_levels)):
+                    with self.assertRaises(InputError):
+                        self._arc(irc_level=orca_level, adaptive_levels=adaptive_levels)
+
+    def test_open_shell_dlpno_mp2_irc_levels_are_refused(self):
+        """Test that DLPNO-MP2 is refused for a label-only doublet reaction and for a singlet biradical TS"""
+        level = {'method': 'dlpno-mp2', 'basis': 'def2-svp', 'software': 'orca'}
+        doublet_species = [ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='H2', smiles='[H][H]'),
+                           ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='H', smiles='[H]')]
+        biradical_ts = [ARCSpecies(label='TS0', is_ts=True, multiplicity=1, number_of_radicals=2,
+                                   xyz='C 0.0 0.0 0.0\nC 0.0 0.0 1.4')]
+        for species, reactions in [(doublet_species, [ARCReaction(label='OH + H2 <=> H2O + H')]),
+                                   (biradical_ts, list())]:
+            with self.subTest(species=species[0].label):
+                with self.assertRaises(InputError):
+                    self._arc(irc_level=level, species=species, reactions=reactions)
+        self.assertEqual(self._arc(irc_level=level).irc_level.method, 'dlpno-mp2')
+
+    def test_an_irc_level_with_a_reserved_irc_setting_is_refused(self):
+        """Test that a %irc Direction in the IRC level stops ARC at start-up"""
+        with self.assertRaises(InputError) as context:
+            self._arc(irc_level={'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'orca',
+                                 'args': {'block': {'irc': '%irc\n Direction forward\nend'}}})
+        self.assertIn('Direction', str(context.exception))
+
+    def test_accepted_irc_settings(self):
+        """Test the inputs that start: an ORCA IRC level, no IRC requested, and no transition state"""
+        level = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'orca'}
+        self.assertEqual(self._arc(irc_level=level).irc_level.software, 'orca')
+        self.assertFalse(self._arc(irc=False).job_types['irc'])
+        self.assertEqual(self._arc(reaction=False).reactions, list())
+        adaptive_levels = [{'atom_range': [1, 'inf'], 'levels': {'irc': level}}]
+        self.assertIsNotNone(self._arc(adaptive_levels=adaptive_levels).adaptive_levels)
 
 
 if __name__ == '__main__':
