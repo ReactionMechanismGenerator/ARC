@@ -43,7 +43,8 @@ Pipeline (per reaction path / ``product_dict``)
 
 3. **Strategy pipeline** (:func:`_strategy_bespoke_family`,
     :func:`_strategy_ring_scission`, :func:`_strategy_direct_contraction`,
-    :func:`_strategy_ring_closure`, :func:`_strategy_zmat_interpolation`,
+    :func:`_strategy_ring_closure`, :func:`_strategy_4center_interchange`,
+    :func:`_strategy_zmat_interpolation`,
     :func:`_strategy_3center_shift`): attempted in order; a strategy that
     returns ``halt=True`` preempts the rest. The dominant strategy,
     :func:`_strategy_zmat_interpolation`, builds **two Z-matrix chimeras** per
@@ -3125,6 +3126,27 @@ def _strategy_ring_closure(ctx: _PathContext) -> _StrategyResult:
     return _StrategyResult(guesses=guesses, halt=used)
 
 
+def _strategy_4center_interchange(ctx: _PathContext) -> _StrategyResult:
+    """
+    Build the TS of a ``1,2_XY_interchange`` path from its 4-center topology.
+
+    Dominant for this family: halts the pipeline on success. Returns an empty
+    result for other families, or if no valid 4-center geometry can be built.
+    """
+    if ctx.family != '1,2_XY_interchange':
+        return _StrategyResult()
+    ts = build_4center_interchange_ts(r_xyz=ctx.r_xyz, r_mol=ctx.r_mol, bb=list(ctx.bb), fb=list(ctx.fb),
+                                      weight=ctx.weight, label=ctx.label)
+    if ts is None:
+        return _StrategyResult()
+    logger.debug(f'Linear ({ctx.label}): used 4-center interchange builder.')
+    return _StrategyResult(guesses=[GuessRecord(xyz=ts, bb=list(ctx.bb), fb=list(ctx.fb),
+                                                family=ctx.family, strategy='4center',
+                                                anchor_xyz=ctx.r_xyz, reactive_indices=ctx.reactive_xyz_indices,
+                                                path_spec=ctx.path_spec)],
+                           halt=True)
+
+
 def _strategy_zmat_interpolation(ctx: _PathContext) -> _StrategyResult:
     """
     Build TS by Z-matrix chimera interpolation (Type R and Type P).
@@ -3717,6 +3739,7 @@ def interpolate_isomerization(rxn: ARCReaction,
                          _strategy_ring_scission,
                          _strategy_direct_contraction,
                          _strategy_ring_closure,
+                         _strategy_4center_interchange,
                          _strategy_zmat_interpolation,
                          _strategy_3center_shift]:
             result = strategy(ctx)
