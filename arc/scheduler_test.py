@@ -7838,6 +7838,25 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                           if record.levelno == logging.WARNING and 'bonds of TS0' in record.getMessage()],
                          ['Could not perceive the bonds of TS0 from its geometry, so none of its rotors is scanned.'])
 
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_ts_with_no_guess_left_has_no_graph_and_no_rotors(self, mock_run_job, mock_run_scan_jobs):
+        """The graph and the rotors of the last guess are cleared by the switch that finds no other guess."""
+        xyz = str_to_xyz("""C      -0.69264500    0.00364500   -0.00100200
+                            C       0.79282000    0.00010800   -0.01657500
+                            H      -1.10630100    0.98728300   -0.26763500
+                            H      -1.11188000   -0.74282000   -0.69723900
+                            H       1.36549100    0.92877700    0.03677300
+                            H       1.34714600   -0.94047900    0.03497100
+                            H      -1.09551000   -0.25528200    0.99859400""")
+        sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
+        ts = sched.species_dict['TS0']
+        sched.switch_ts('TS0')
+        self.assertEqual(self.get_ts_pivots_after_opt(sched, xyz), [[1, 2]])
+        sched.switch_ts('TS0')
+        self.assertIsNone(ts.chosen_ts)
+        self.assertEqual((ts.mol, ts.mol_list, ts.rotors_dict, ts.number_of_rotors), (None, None, dict(), 0))
+
     @patch('arc.scheduler.Scheduler.run_job')
     def test_a_ts_switch_keeps_a_graph_that_is_to_be_kept(self, mock_run_job):
         """A species with keep_mol has the same graph after a TS switch."""
