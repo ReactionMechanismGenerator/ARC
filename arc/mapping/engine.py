@@ -18,7 +18,7 @@ from arc.exceptions import AtomTypeError, ConformerError, InputError, SpeciesErr
 from arc.molecule import Molecule
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.species import ARCSpecies
-from arc.species.conformers import determine_chirality
+from arc.species.conformers import determine_chirality, get_linear_atoms, walk_linear_chain
 from arc.species.converter import compare_confs, sort_xyz_using_indices, xyz_from_data
 from arc.species.vectors import (LINEAR_ANGLE_THRESHOLD, apply_rodrigues_rotation, calculate_dihedral_angle,
                                  get_angle, get_delta_angle, get_perpendicular_axes, get_vector,
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 RESERVED_FINGERPRINT_KEYS = ['self', 'chirality', 'label']
 RMSD_TIE_TOLERANCE = 1e-6
+SEGMENT_MIN_ANGLE = 150.0
 
 
 def map_two_species(spc_1: ARCSpecies | Molecule,
@@ -827,6 +828,84 @@ def _is_torsion_pair_linear(xyz_1: dict,
                for xyz, torsion in ((xyz_1, torsion_1), (xyz_2, torsion_2)))
 
 
+def _is_segment_rotatable(spc: ARCSpecies,
+                          first_bond: tuple[int, int],
+                          last_bond: tuple[int, int],
+                          ) -> bool:
+    """
+    Determine whether the two ends of a linear segment rotate freely about its axis: at least one of the two bonds
+    that connect the segment to its flanking atoms is a single bond in every resonance structure.
+    The ends of a cumulene (e.g., an allene, or a butatriene written as a biradical alkyne) do not.
+
+    Args:
+        spc (ARCSpecies): The species.
+        first_bond (tuple[int, int]): The 0-indexed atoms of the bond at one end of the segment.
+        last_bond (tuple[int, int]): The 0-indexed atoms of the bond at the other end of the segment.
+
+    Returns:
+        bool: Whether the ends rotate freely.
+    """
+    mols = [mol for mol in [spc.mol] + list(spc.mol_list or list()) if mol is not None]
+    return any(all(mol.get_bond(mol.atoms[i], mol.atoms[j]).is_single() for mol in mols)
+               for i, j in (first_bond, last_bond))
+
+
+def _build_segment_torsion_pairs(spc_1: ARCSpecies,
+                                 spc_2: ARCSpecies,
+                                 backbone_map: dict[int, int],
+                                 ) -> tuple[list[tuple[list[int], list[int]]], dict[tuple, tuple], dict[tuple, tuple]]:
+    """
+    Get the pairs of torsions a-b...c-d across the linear segments of two mapped species (e.g., C-C...C-C of C-C#C-C),
+    where b and c are the non-linear atoms that flank a segment of any length, and a and d are heavy atoms off it.
+    An atom belongs to a segment if it is linear in either species and its bond angle is above ``SEGMENT_MIN_ANGLE``
+    degrees in both.
+    A segment in a ring, a segment whose ends do not rotate freely, and a segment without a heavy atom beyond each of
+    its flanking atoms (e.g., a terminal alkyne or a nitrile) have no torsion pair.
+
+    Args:
+        spc_1 (ARCSpecies): Species 1.
+        spc_2 (ARCSpecies): Species 2.
+        backbone_map (dict[int, int]): The backbone map.
+
+    Returns:
+        tuple[list[tuple[list[int], list[int]]], dict[tuple, tuple], dict[tuple, tuple]]:
+            The torsion pairs, and the bond between the segment and c, about which the c side turns, for each (b, c)
+            in species 1 and in species 2.
+    """
+    pairs, axes_1, axes_2 = list(), dict(), dict()
+    if spc_1.mol is None or spc_2.mol is None:
+        return pairs, axes_1, axes_2
+    xyz_1, xyz_2 = spc_1.get_xyz(generate=False), spc_2.get_xyz(generate=False)
+    if xyz_1 is None or xyz_2 is None:
+        return pairs, axes_1, axes_2
+    adj_1, adj_2 = _build_adj(spc_1.mol), _build_adj(spc_2.mol)
+    neighbors_1, neighbors_2 = ({i: set(atoms) for i, atoms in enumerate(adj)} for adj in (adj_1, adj_2))
+    linear_1, linear_2 = get_linear_atoms(xyz_1['coords'], neighbors_1), get_linear_atoms(xyz_2['coords'], neighbors_2)
+    straight_1 = get_linear_atoms(xyz_1['coords'], neighbors_1, threshold=SEGMENT_MIN_ANGLE)
+    straight_2 = get_linear_atoms(xyz_2['coords'], neighbors_2, threshold=SEGMENT_MIN_ANGLE)
+    linear = {i for i, j in backbone_map.items()
+              if (i in linear_1 or j in linear_2) and i in straight_1 and j in straight_2}
+    for b in sorted(set(backbone_map) - linear):
+        for first in sorted(neighbors_1[b] & linear):
+            c, last = walk_linear_chain(neighbors_1, linear, first, b)
+            if c <= b or c not in backbone_map:
+                continue
+            b_2, first_2, last_2, c_2 = (backbone_map[i] for i in (b, first, last, c))
+            if not _downstream_atoms_adj(adj_1, last, c) or not _downstream_atoms_adj(adj_2, last_2, c_2) \
+                    or not _is_segment_rotatable(spc_1, (b, first), (last, c)) \
+                    or not _is_segment_rotatable(spc_2, (b_2, first_2), (last_2, c_2)):
+                continue
+            for a, d in product(sorted(neighbors_1[b] - {first}), sorted(neighbors_1[c] - {last})):
+                if a not in backbone_map or d not in backbone_map:
+                    continue
+                torsion_1, torsion_2 = [a, b, c, d], [backbone_map[a], b_2, c_2, backbone_map[d]]
+                if not _is_torsion_pair_linear(xyz_1, xyz_2, torsion_1, torsion_2):
+                    pairs.append((torsion_1, torsion_2))
+                    axes_1[(b, c)], axes_2[(b_2, c_2)] = (last, c), (last_2, c_2)
+                    break
+    return pairs, axes_1, axes_2
+
+
 def _dihedral_deviation(coords_1: list, coords_2: list,
                          torsion_pairs: list[tuple[list[int], list[int]]]) -> float:
     """Sum of absolute dihedral differences (degrees) over all torsion pairs."""
@@ -845,7 +924,9 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
                                       ) -> tuple[ARCSpecies, ARCSpecies]:
     """
     Fix the dihedral angles of two mapped species to align them.
-    Torsions that span a linear segment in either species are left as they are.
+    Torsions that run through a linear segment in either species are replaced by the torsion between the two
+    non-linear atoms that flank the segment (see ``_build_segment_torsion_pairs()``), which is changed by turning
+    one side about its bond to the segment.
 
     Args:
         spc_1 (ARCSpecies): Species 1.
@@ -860,7 +941,8 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
         spc_2.determine_rotors()
 
     torsion_pairs = _build_torsion_pairs(spc_1, spc_2, backbone_map)
-    if not torsion_pairs:
+    segment_pairs, axes_1, axes_2 = _build_segment_torsion_pairs(spc_1, spc_2, backbone_map)
+    if not torsion_pairs and not segment_pairs:
         # No backbone torsions to align — return cheap copies without the full ARCSpecies copy overhead.
         spc_1_copy, spc_2_copy = spc_1.copy(), spc_2.copy()
         return spc_1_copy, spc_2_copy
@@ -875,7 +957,7 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
         spc_1_copy, spc_2_copy = spc_1.copy(), spc_2.copy()
         return spc_1_copy, spc_2_copy
     torsion_pairs = [(torsion_1, torsion_2) for torsion_1, torsion_2 in torsion_pairs
-                     if not _is_torsion_pair_linear(xyz_1, xyz_2, torsion_1, torsion_2)]
+                     if not _is_torsion_pair_linear(xyz_1, xyz_2, torsion_1, torsion_2)] + segment_pairs
     if not torsion_pairs:
         spc_1_copy, spc_2_copy = spc_1.copy(), spc_2.copy()
         return spc_1_copy, spc_2_copy
@@ -903,7 +985,7 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
 
             # Rodrigues on coords_1
             delta = math.radians(half)
-            pi, pj = t1[1], t1[2]
+            pi, pj = axes_1.get((t1[1], t1[2]), (t1[1], t1[2]))
             key1 = (pi, pj)
             if key1 not in ds_cache_1:
                 ds_cache_1[key1] = _downstream_atoms_adj(adj_1, pi, pj)
@@ -916,7 +998,7 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
 
             # Rodrigues on coords_2 (meets coords_1 at the midpoint from the other side)
             delta2 = math.radians(-half)
-            pi2, pj2 = t2[1], t2[2]
+            pi2, pj2 = axes_2.get((t2[1], t2[2]), (t2[1], t2[2]))
             key2 = (pi2, pj2)
             if key2 not in ds_cache_2:
                 ds_cache_2[key2] = _downstream_atoms_adj(adj_2, pi2, pj2)

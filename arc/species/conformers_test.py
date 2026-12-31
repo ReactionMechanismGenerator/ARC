@@ -3581,6 +3581,17 @@ class TestTSGraphBonds(unittest.TestCase):
         ring = chain | {(0, 3)}
         self.assertEqual(conformers.get_top_from_bonds(bonds=ring, pivots=(1, 2)), {0, 1, 2, 3, 4})
 
+    def test_linear_chain(self):
+        """Test finding the linear atoms of 2-butyne, and walking along them to the methyl groups."""
+        coords = [(1.0, 0.0, -1.8), (0.0, 0.0, -1.46), (0.0, 0.0, 0.0), (0.0, 0.0, 1.21), (0.2, 0.0, 2.66)]
+        neighbors = {0: {1}, 1: {0, 2}, 2: {1, 3}, 3: {2, 4}, 4: {3}}
+        linear = conformers.get_linear_atoms(coords, neighbors)
+        self.assertEqual(linear, {2, 3})
+        self.assertEqual(conformers.get_linear_atoms(coords, neighbors, threshold=175.0), {2})
+        self.assertEqual(conformers.walk_linear_chain(neighbors, linear, start=2, back=1), (4, 3))
+        self.assertEqual(conformers.walk_linear_chain(neighbors, linear, start=3, back=4), (1, 2))
+        self.assertEqual(conformers.walk_linear_chain(neighbors, linear, start=1, back=0), (1, 0))
+
     def test_is_ts_graph_out_of_order(self):
         """Test that a TS graph in another atom order than its geometry (TS4) is detected, and only then"""
         mol, xyz, _, _ = load_ts_graph_case('TS4')

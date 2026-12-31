@@ -18,10 +18,93 @@ from arc.family import determine_possible_reaction_products_from_family
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
 from arc.species.converter import xyz_from_data
-from arc.species.vectors import calculate_dihedral_angle, get_delta_angle
+from arc.species.vectors import apply_rodrigues_rotation, calculate_dihedral_angle, get_delta_angle
 from arc.species.zmat import TOL_180
 
 from arc.molecule import Molecule
+
+
+METHYLHEXYNE_XYZ = """C 1.4313 0.0000 -0.5313
+                      C 0.0000 0.0000 0.0000
+                      C -0.7722 -1.2053 -0.5310
+                      C 0.0000 0.0000 1.4747
+                      C 0.0000 0.0000 2.6762
+                      C 0.0000 0.0000 4.1449
+                      C 0.1847 -1.4038 4.6955
+                      H 1.9799 -0.8922 -0.2080
+                      H 1.9830 0.8756 -0.1708
+                      H 1.4404 0.0252 -1.6262
+                      H -0.4986 0.9115 -0.3517
+                      H -0.7983 -1.1995 -1.6259
+                      H -0.3167 -2.1485 -0.2076
+                      H -1.8070 -1.1975 -0.1704
+                      H 0.8043 0.6450 4.5156
+                      H -0.9438 0.4151 4.5156
+                      H -0.6207 -2.0682 4.3637
+                      H 0.1824 -1.3866 5.7900
+                      H 1.1346 -1.8372 4.3638"""
+
+
+def rotate_ethyl(spc: ARCSpecies, angle: float, bend: float = 0.0) -> ARCSpecies:
+    """
+    Get a copy of 2-methyl-3-hexyne (``METHYLHEXYNE_XYZ``, whose C-C#C-C atoms lie on the z axis) with its
+    ethyl group turned about the C-C#C-C axis and then tilted about the x axis through the sp C atom next to it.
+
+    Args:
+        spc (ARCSpecies): The species.
+        angle (float): The rotation angle in degrees.
+        bend (float, optional): The deviation of the C#C-C angle from 180 degrees.
+
+    Returns:
+        ARCSpecies: The rotamer.
+    """
+    xyz, ethyl = spc.get_xyz(), [5, 6, 14, 15, 16, 17, 18]
+    coords = list(xyz['coords'])
+    apply_rodrigues_rotation(coords, coords[4], (0.0, 0.0, 1.0), np.radians(angle), ethyl)
+    apply_rodrigues_rotation(coords, coords[4], (1.0, 0.0, 0.0), np.radians(bend), ethyl)
+    rotamer = spc.copy()
+    rotamer.initial_xyz = rotamer.final_xyz = {**xyz, 'coords': tuple(coords)}
+    return rotamer
+
+
+def reorder_species(spc: ARCSpecies, order: list[int]) -> ARCSpecies:
+    """
+    Get a species with the same geometry in another atom order.
+
+    Args:
+        spc (ARCSpecies): The species.
+        order (list[int]): The atom indices of ``spc`` in the new order.
+
+    Returns:
+        ARCSpecies: The species in the new order.
+    """
+    xyz = spc.get_xyz()
+    return ARCSpecies(label=f'{spc.label}_reordered', smiles=spc.mol.to_smiles(),
+                      xyz=xyz_from_data(coords=[xyz['coords'][i] for i in order],
+                                        symbols=[xyz['symbols'][i] for i in order]))
+
+
+def get_inverted_centers(spc_1: ARCSpecies, spc_2: ARCSpecies, atom_map: list[int]) -> list[int]:
+    """
+    Get the four-coordinate atoms of species 1 whose neighbors an atom map arranges with the opposite handedness.
+
+    Args:
+        spc_1 (ARCSpecies): Species 1.
+        spc_2 (ARCSpecies): Species 2.
+        atom_map (list[int]): The atom map from species 1 to species 2.
+
+    Returns:
+        list[int]: The indices of the inverted centers in species 1.
+    """
+    coords_1, coords_2 = (np.array(spc.get_xyz()['coords']) for spc in (spc_1, spc_2))
+    inverted = list()
+    for i, neighbors in enumerate(engine._build_adj(spc_1.mol)):
+        if len(neighbors) == 4:
+            volumes = [np.linalg.det(coords[atoms[:3]] - coords[atoms[3]])
+                       for coords, atoms in ((coords_1, list(neighbors)), (coords_2, [atom_map[n] for n in neighbors]))]
+            if volumes[0] * volumes[1] < 0:
+                inverted.append(i)
+    return inverted
 
 
 class TestMappingEngine(unittest.TestCase):
@@ -1262,8 +1345,8 @@ class TestMappingEngine(unittest.TestCase):
         self.assertAlmostEqual(get_delta_angle(angle_b, 0.0), 0, places=3)
         self.assertAlmostEqual(get_delta_angle(angle_a, angle_b), 0, places=3)
 
-    def test_fix_dihedrals_by_backbone_mapping_leaves_a_linear_segment_alone(self):
-        """Test that a torsion spanning a near-linear segment does not rotate either species.
+    def test_fix_dihedrals_by_backbone_mapping_leaves_a_segment_beside_a_methyl_alone(self):
+        """Test that a near-linear segment with no heavy atom beyond one of its ends does not rotate either species.
 
         Two rotamers of 2-pentyne whose C#C-C angle is 178.5 degrees, bent in different directions.
         The dihedral angle of the only heavy-atom torsion, [1, 2, 3, 4], is set by the direction of the bend.
@@ -1349,6 +1432,87 @@ class TestMappingEngine(unittest.TestCase):
                                                                     backbone_map={i: i for i in range(6)})
         for spc in (fixed_1, fixed_2):
             self.assertAlmostEqual(calculate_dihedral_angle(coords=spc.get_xyz(), torsion=[2, 3, 4, 5]), 110, places=2)
+
+    def test_map_two_species_keeps_parity_beside_a_linear_segment(self):
+        """Test that the methyl groups of the isopropyl group of 2-methyl-3-hexyne are not exchanged by the map."""
+        spc_1 = ARCSpecies(label='methylhexyne', smiles='CC(C)C#CCC', xyz=METHYLHEXYNE_XYZ)
+        order = [6, 17, 2, 4, 10, 5, 14, 0, 8, 1, 13, 3, 15, 7, 18, 9, 12, 16, 11]
+        for bend in (0.0, 4.0):
+            for angle in (45, 100, 155, 210, 265, 320):
+                with self.subTest(bend=bend, angle=angle):
+                    spc_2 = reorder_species(rotate_ethyl(spc_1, angle=angle, bend=bend), order)
+                    atom_map = engine.map_two_species(spc_1, spc_2)
+                    self.assertEqual(get_inverted_centers(spc_1, spc_2, atom_map), [])
+
+    def test_fix_dihedrals_by_backbone_mapping_aligns_across_a_linear_segment(self):
+        """Test aligning the torsion across a linear or a bent segment, also without a rotors dictionary."""
+        spc_1 = ARCSpecies(label='methylhexyne', smiles='CC(C)C#CCC', xyz=METHYLHEXYNE_XYZ)
+        torsion, backbone_map = [0, 1, 5, 6], {i: i for i in range(7)}
+        for bend_1, bend_2, skip_rotors in ((0, 0, False), (0, 0, True), (3, 10, False), (0, 14, False), (0, 18, False)):
+            with self.subTest(bend_1=bend_1, bend_2=bend_2, skip_rotors=skip_rotors):
+                spc_a, spc_b = rotate_ethyl(spc_1, 0, bend_1), rotate_ethyl(spc_1, 130, bend_2)
+                if skip_rotors:
+                    spc_a.rotors_dict, spc_b.rotors_dict = None, None
+                angle_a, angle_b = (calculate_dihedral_angle(coords=spc.get_xyz(), torsion=torsion)
+                                    for spc in (spc_a, spc_b))
+                self.assertGreater(get_delta_angle(angle_a, angle_b), 90)
+                fixed_a, fixed_b = engine.fix_dihedrals_by_backbone_mapping(spc_a, spc_b, backbone_map)
+                angle_a, angle_b = (calculate_dihedral_angle(coords=spc.get_xyz(), torsion=torsion)
+                                    for spc in (fixed_a, fixed_b))
+                self.assertLess(abs(get_delta_angle(angle_a, angle_b)), 1.0)
+                for spc, fixed in ((spc_a, fixed_a), (spc_b, fixed_b)):
+                    for fragment in ([0, 1, 2, 3, 4, 5], [4, 5, 6, 14, 15, 16, 17, 18]):
+                        distances, fixed_distances = (
+                            [np.linalg.norm(np.subtract(s.get_xyz()['coords'][i], s.get_xyz()['coords'][j]))
+                             for i, j in itertools.combinations(fragment, 2)] for s in (spc, fixed))
+                        np.testing.assert_allclose(distances, fixed_distances, atol=1e-6)
+
+    def test_fix_dihedrals_by_backbone_mapping_leaves_a_strongly_bent_segment_alone(self):
+        """Test that a segment that is linear in one species and strongly bent in the other is not aligned."""
+        spc_1 = ARCSpecies(label='methylhexyne', smiles='CC(C)C#CCC', xyz=METHYLHEXYNE_XYZ)
+        spc_2 = rotate_ethyl(spc_1, angle=130, bend=50)
+        fixed_1, fixed_2 = engine.fix_dihedrals_by_backbone_mapping(spc_1, spc_2, {i: i for i in range(7)})
+        self.assertTrue(almost_equal_coords(fixed_1.get_xyz(), spc_1.get_xyz()))
+        self.assertTrue(almost_equal_coords(fixed_2.get_xyz(), spc_2.get_xyz()))
+
+    def test_build_segment_torsion_pairs(self):
+        """Test the torsions that are aligned across linear segments, and the bonds about which they turn."""
+        for smiles, expected in (('CC(C)C#CC#CCC', [[0, 1, 7, 8]]),
+                                 ('CCC#CC(C)C#CCC', [[0, 1, 4, 5], [3, 4, 8, 9]]),
+                                 ('C[CH]C#CC(C)C', [[0, 1, 4, 5]]),
+                                 ('CC(C)C#C', []),
+                                 ('CC(C)C#N', []),
+                                 ('CC#CC(C)C', []),
+                                 ('CC(C)N=C=O', []),
+                                 ('CC=C=CC', []),
+                                 ('CC=C=C=CC', []),
+                                 ('C[CH]C#C[CH]C', []),
+                                 ('CC(C)CC', []),
+                                 ):
+            with self.subTest(smiles=smiles):
+                spc = ARCSpecies(label='spc', smiles=smiles)
+                spc.get_xyz()
+                backbone_map = {i: i for i, atom in enumerate(spc.mol.atoms) if atom.is_non_hydrogen()}
+                pairs, axes_1, axes_2 = engine._build_segment_torsion_pairs(spc, spc, backbone_map)
+                self.assertEqual(pairs, [(torsion, torsion) for torsion in expected])
+                self.assertEqual(axes_1, axes_2)
+                self.assertEqual(axes_1, {(torsion[1], torsion[2]): (torsion[2] - 1, torsion[2])
+                                          for torsion in expected})
+
+    def test_fix_dihedrals_by_backbone_mapping_does_not_turn_a_ring_or_a_cumulene(self):
+        """Test that the ends of a linear segment in a ring (cyclododecyne) or of an allene are not turned."""
+        for smiles in ('C1CCCCCCCCCC#C1', 'CC=C=CC'):
+            with self.subTest(smiles=smiles):
+                spc_1 = ARCSpecies(label='spc_1', smiles=smiles)
+                xyz = spc_1.get_xyz()
+                neighbors = {i: set(atoms) for i, atoms in enumerate(engine._build_adj(spc_1.mol))}
+                self.assertTrue(engine.get_linear_atoms(xyz['coords'], neighbors))
+                spc_2 = spc_1.copy()
+                spc_2.final_xyz = {**xyz, 'coords': tuple((-x, y, z) for x, y, z in xyz['coords'])}
+                backbone_map = {i: i for i, atom in enumerate(spc_1.mol.atoms) if atom.is_non_hydrogen()}
+                fixed_1, fixed_2 = engine.fix_dihedrals_by_backbone_mapping(spc_1, spc_2, backbone_map)
+                self.assertTrue(almost_equal_coords(fixed_1.get_xyz(), spc_1.get_xyz()))
+                self.assertTrue(almost_equal_coords(fixed_2.get_xyz(), spc_2.get_xyz()))
 
     def test_is_torsion_pair_linear(self):
         """Test that a torsion pair is linear if the torsion of either species spans a linear segment."""

@@ -1961,6 +1961,45 @@ def get_reachable(neighbors: dict[int, set[int]], start: int, cut: tuple[int, in
     return reached
 
 
+def get_linear_atoms(coords: list,
+                     neighbors: dict[int, set[int]],
+                     threshold: float = vectors.LINEAR_ANGLE_THRESHOLD,
+                     ) -> set[int]:
+    """
+    Get the atoms in the middle of a linear chain: atoms with two neighbors and a bond angle above
+    ``threshold`` between them (e.g., the sp C atoms of C#C, or the central C of an allene).
+
+    Args:
+        coords (list): The coordinates.
+        neighbors (dict[int, set[int]]): The neighbors of each atom.
+        threshold (float, optional): The bond angle in degrees above which an atom is linear.
+
+    Returns:
+        set[int]: The linear atoms.
+    """
+    return {j for j, nbrs in neighbors.items() if len(nbrs) == 2
+            and vectors.calculate_angle(coords, [min(nbrs), j, max(nbrs)]) > threshold}
+
+
+def walk_linear_chain(neighbors: dict[int, set[int]], linear: set[int], start: int, back: int) -> tuple[int, int]:
+    """
+    Walk from a linear atom along its chain, away from one of its neighbors, to the first non-linear atom.
+
+    Args:
+        neighbors (dict[int, set[int]]): The neighbors of each atom.
+        linear (set[int]): The linear atoms (see ``get_linear_atoms``).
+        start (int): The linear atom to start from.
+        back (int): The neighbor of ``start`` to walk away from.
+
+    Returns:
+        tuple[int, int]: The first non-linear atom, and the chain atom just before it.
+    """
+    previous, current = back, start
+    while current in linear:
+        previous, current = current, next(iter(neighbors[current] - {previous}))
+    return current, previous
+
+
 def is_ts_graph_out_of_order(mol: Molecule | None, xyz: dict | None) -> bool:
     """
     Determine whether a TS 2D graph and the TS geometry are in different atom orders (different element sequences).
