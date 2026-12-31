@@ -11917,6 +11917,48 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
         self.assertNotIn(([], {'labels': [self.label]}), [(list(c.args), c.kwargs)
                                                           for c in self.run_conformer_jobs.call_args_list])
 
+    def test_a_ts_guess_job_that_was_not_submitted_gives_no_guess(self):
+        """The output file in the folder of such a job is not its own. The file of a job that has run is read."""
+        for status, reads in (('errored', 0), ('done', 1)):
+            with self.subTest(status=status):
+                job = self._job('tsg', 70, local_path_to_output_file='output.yml', job_status=[status, dict()],
+                                reactions=[MagicMock()])
+                self.sched.job_dict[self.label]['tsg'] = {0: job}
+                self.sched.running_jobs[self.label] = ['tsg0']
+                with patch.object(self.sched, 'end_job', side_effect=self._ending('tsg0')), \
+                        patch.object(self.sched, 'check_all_done'), patch.object(self.sched, 'save_restart_dict'):
+                    self.sched.schedule_jobs()
+                read = job.reactions[0].ts_species.process_completed_tsg_queue_jobs
+                self.assertEqual(read.call_count, reads)
+
+    def test_a_ts_guess_job_that_ran_is_read(self):
+        """A TS guess job is read once after it ran in core, and after it ran on a server and ended well."""
+        r_species, p_species = ARCSpecies(label='iC3H7', smiles='C[CH]C'), ARCSpecies(label='nC3H7', smiles='CC[CH2]')
+        for index, execution_type in enumerate(('incore', 'queue')):
+            with self.subTest(execution_type=execution_type):
+                with patch.object(JobAdapter, 'write_submit_script'):
+                    job = job_factory(job_adapter='gcn', project='tracked_work', job_type='tsg', tsg=index,
+                                      project_directory=self.sched.project_directory, server='server1',
+                                      reactions=[ARCReaction(r_species=[r_species], p_species=[p_species])],
+                                      execution_type=execution_type, testing=True)
+                with patch.object(type(job), 'execute_incore'), patch.object(type(job), 'execute_queue'), \
+                        patch('arc.job.adapter.borrow_ssh_client'):
+                    job.execute()
+                if execution_type == 'queue':
+                    job.job_status[0], job.job_id = 'running', '7'
+                with open(job.local_path_to_output_file, 'w') as f:
+                    f.write('[]')
+                job.reactions = [MagicMock()]
+                self.sched.job_dict[self.label]['tsg'] = {index: job}
+                self.sched.running_jobs[self.label] = [f'tsg{index}']
+                with patch.object(type(job), '_check_job_server_status', return_value='done'), \
+                        patch.object(type(job), '_check_job_ess_status', return_value=None), \
+                        patch.object(type(job), '_get_additional_job_info', return_value=None), \
+                        patch.object(self.sched, 'check_all_done'), patch.object(self.sched, 'save_restart_dict'):
+                    self.sched.schedule_jobs()
+                job.reactions[0].ts_species.process_completed_tsg_queue_jobs.assert_called_once_with(
+                    path=job.local_path_to_output_file)
+
     def test_check_all_done_does_not_converge_a_species_with_a_stranded_job(self):
         for job_type, spawned in self.JOB_TYPES.items():
             if spawned:
@@ -12039,6 +12081,8 @@ class _FakeCluster(object):
         """Answer one shell command as the cluster does."""
         if command.startswith(('cd -- ', 'LC_ALL=C ls -d -- ')):
             return REAL_EXECUTE_COMMAND(command, return_exit_status=True)
+        if command.startswith('[ -f '):
+            return REAL_EXECUTE_COMMAND(f'cd -- {shlex.quote(folder)}; {command}', return_exit_status=True)
         if 'sbatch' in command:
             return self.submit(folder=re.search(r'cd "(.+)";', command).group(1), script='submit.sl')
         if 'qsub' in command:
@@ -12481,13 +12525,15 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
                 self.assertNotIn(job.job_id, self.cluster.jobs)
 
     def test_an_answered_submission_sends_the_commands_it_always_sent(self):
-        for server, submit in (('local', 'sbatch'), ('server2', 'qsub')):
+        """One command submits the job. On a server, one command before it sets the old results aside."""
+        for server, parts in (('local', ['sbatch']), ('server2', ['all checked', 'qsub'])):
             with self.subTest(server=server):
                 self.new_cluster()
                 sched = self.scheduler(server=server)
                 self.run_kind(sched, 'opt')
-                self.assertEqual(len(self.cluster.commands), 1, self.cluster.commands)
-                self.assertIn(submit, self.cluster.commands[0])
+                self.assertEqual(len(self.cluster.commands), len(parts), self.cluster.commands)
+                for part, command in zip(parts, self.cluster.commands):
+                    self.assertIn(part, command)
 
     def _park(self, server, kind):
         """Submit a job whose answer is lost, to a queue that does not answer either."""

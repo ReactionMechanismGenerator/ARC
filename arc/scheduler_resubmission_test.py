@@ -97,7 +97,7 @@ class _Queue(object):
             return [f'JobId=1 JobName={job.server_name}', f'   WorkDir={job.folder}'], list(), 0
         if program not in ('[', 'mkdir', 'chmod', 'ls', 'LC_ALL=C', 'cd'):
             raise AssertionError(f'unexpected command: {command}')
-        done = subprocess.run(command, shell=True, capture_output=True, text=True)
+        done = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=folder)
         return done.stdout.splitlines(), done.stderr.splitlines(), done.returncode
 
     def submit(self, folder, script_name):
@@ -411,6 +411,35 @@ class TestWhatReachesTheLastBranch(_FakeQueueTestCase):
         self.assertEqual(self.resent_from(), [])
         self.assertEqual(list(self.scheduler.job_dict['N2H4']['opt'].values())[0].job_status[0], 'errored')
         self.assert_failed()
+
+
+class TestOldOutputOnTheServer(_FakeQueueTestCase):
+    """A project folder is new, and the server still has the files of an older project of the same name."""
+
+    def test_the_output_of_the_older_project_is_not_the_result(self):
+        """Right: the job that wrote no log is not done. ARC runs one more job, and reads the log of that one."""
+        self.new_run(plan={'N2H4': [('high', 1)]})
+        self.run_arc('server2')
+        self.assert_converged()
+        folder = self.queue.accepted[0].folder
+        self.project_directory = tempfile.mkdtemp(dir=self.root)
+        os.remove(self.ledger)
+        self.queue, self.passes = _Queue(plan={'N2H4': [('none', 1), ('good', 1)]}), 0
+        self.run_arc('server2')
+        self.assertEqual(self.queue.accepted[0].folder, folder)
+        self.assertGreater(len(self.queue.accepted), 1)
+        self.assert_converged()
+        self.assertAlmostEqual(parse_e_elect(self.scheduler.output['N2H4']['paths']['geo']),
+                               parse_e_elect(os.path.join(LOGS, 'N2H4_opt.out')))
+
+    def test_a_job_that_is_found_in_the_queue_keeps_its_files(self):
+        """Right: ARC gets no answer to the submission. A restart finds the job, renames no file and sends no copy."""
+        self.new_run(plan={'N2H4': [('good', 6)]}, lose_answer_of=1)
+        self.run_arc('server2')
+        self.restart_arc('server2')
+        self.assertEqual(len(self.queue.accepted), 1)
+        self.assertEqual([name for name in os.listdir(self.queue.accepted[0].folder) if name.startswith('old_')], [])
+        self.assert_converged()
 
 
 class TestOneRetry(_FakeQueueTestCase):

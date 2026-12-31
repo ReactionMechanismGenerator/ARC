@@ -7,12 +7,15 @@ This module contains unit tests of the arc.job.adapter module
 
 import datetime
 import glob
+import logging
 import math
 import os
+import subprocess
 import tempfile
 import time
 import shutil
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import paramiko
@@ -22,13 +25,16 @@ from arc.exceptions import QueueQueryError, ServerError
 from arc.imports import settings
 from arc.job.adapter import JobAdapter, JobEnum, JobTypeEnum, JobExecutionTypeEnum
 from arc.job.adapters.gaussian import GaussianAdapter
+from arc.job.adapters.orca import OrcaAdapter
 from arc.job.ssh_pool import (
     SSHConnectionPool,
     get_default_pool,
     reset_default_pool,
     set_default_pool,
 )
+from arc.job.ssh import SSHClient
 from arc.level import Level
+from arc.parser.parser import parse_e_elect
 from arc.species import ARCSpecies
 
 servers, submit_filenames = settings['servers'], settings['submit_filenames']
@@ -556,6 +562,9 @@ class _SSHClientStub:
     def change_mode(self, *, mode, file_name, remote_path):
         pass
 
+    def rename_files(self, *, remote_path, file_names, prefix):
+        return list()
+
     # Methods that the post-submit lifecycle paths exercise.
     def check_job_status(self, job_id):
         return 'running'
@@ -637,6 +646,7 @@ class _MinimalAdapter(JobAdapter):
             {'file_name': 'submit.sh', 'source': 'path',
              'local': '/local/submit.sh', 'remote': '/remote/submit.sh', 'make_x': True},
         ]
+        self.files_to_download = list()
         self.remote_path = '/remote'
         self.local_path = '/local'
         self.job_status = ['initializing', {'status': 'initializing'}]
@@ -965,7 +975,7 @@ class TestSSHConnectionPoolReuse(unittest.TestCase):
         connections into a single reused client.
         """
         adapter = _MinimalAdapter(server='server2', execution_type='queue')
-        adapter.files_to_download = [{'remote': '/r/o.log', 'local': '/l/o.log'}]
+        adapter.files_to_download = [{'file_name': 'o.log', 'remote': '/r/o.log', 'local': '/l/o.log'}]
         adapter.set_initial_and_final_times = lambda ssh=None: None
 
         adapter.execute()                  # upload + submit (1 borrow)
@@ -1056,6 +1066,201 @@ class TestSSHPoolFallback(unittest.TestCase):
             self.assertIsInstance(client, _SSHClientStub)
         self.assertEqual(pool.opens, 1)
         self.assertEqual(pool.borrows, 2)
+
+
+class _FolderServer(object):
+    """The part of ``SSHClient`` that a job uses, with the server's files in a local folder and a shell there."""
+
+    server = 'server2'
+    rename_files = getattr(SSHClient, 'rename_files', None)
+
+    def __init__(self, root):
+        self.root, self.submits, self.answers = root, 0, True
+
+    def path(self, remote_path):
+        return os.path.join(self.root, remote_path.lstrip('/'))
+
+    def upload_file(self, remote_file_path, local_file_path):
+        os.makedirs(os.path.dirname(self.path(remote_file_path)), exist_ok=True)
+        shutil.copyfile(local_file_path, self.path(remote_file_path))
+
+    def download_file(self, remote_file_path, local_file_path):
+        """A file that is missing on the server leaves an empty local file, as in ``SSHClient``."""
+        if os.path.isfile(self.path(remote_file_path)):
+            shutil.copyfile(self.path(remote_file_path), local_file_path)
+        else:
+            open(local_file_path, 'w').close()
+
+    def change_mode(self, mode, file_name, remote_path):
+        pass
+
+    def get_last_modified_time(self, remote_file_path_1, remote_file_path_2=None):
+        return None
+
+    def _send_command_to_server(self, command, remote_path=''):
+        if not self.answers:
+            return [''], ['ssh timed-out after two trials']
+        done = subprocess.run(['/bin/sh', '-c', command], cwd=self.path(remote_path), capture_output=True, text=True)
+        return done.stdout.splitlines(keepends=True), done.stderr.splitlines(keepends=True)
+
+
+class TestOldResultsInTheFolderOfAJob(unittest.TestCase):
+    """A job that writes no output is not judged by the output that an earlier job left in its folder."""
+
+    OLD, NEW = [os.path.join(ARC_TESTING_PATH, 'opt', name) for name in ('TS_nC3H7-iC3H7.out', 'iC3H7.out')]
+    TIME_LIMIT = 'slurmstepd: *** JOB 7 CANCELLED AT 2019-03-27T00:30:50 DUE TO TIME LIMIT on node096 ***'
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.client = _FolderServer(os.path.join(self.root, 'server'))
+        for patcher in (patch('arc.job.adapter.get_default_pool',
+                              return_value=SimpleNamespace(borrow=lambda server: self.lend())),
+                        patch('arc.job.adapter.borrow_ssh_client', side_effect=lambda server: self.lend()),
+                        patch('arc.job.adapter.check_job_status', return_value='done'),
+                        patch('arc.job.adapter.local_arc_path', self.root),
+                        patch('time.sleep')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client.check_job_status = lambda job_id: 'done'
+
+    def lend(self):
+        """A context manager that gives the stand-in of the server's client."""
+        lent = MagicMock()
+        lent.__enter__.return_value = self.client
+        return lent
+
+    def run_job(self, server, log=None, stderr=None, project_directory='run', checkfile=None):
+        """
+        Run ``conf_opt_0`` from its submission to its status.
+
+        Args:
+            server (str): The server.
+            log (str, optional): The output that the job writes. If ``None``, it writes none.
+            stderr (str, optional): The text that the queue writes into ``err.txt``.
+            project_directory (str, optional): The name of the local project folder.
+            checkfile (str, optional): The checkfile that the job reads.
+
+        Returns:
+            tuple[GaussianAdapter, str]: The job, and its folder on the server.
+        """
+        def submit_job(**kwargs):
+            self.client.submits += 1
+            if log is not None:
+                shutil.copyfile(log, os.path.join(folder, 'input.log'))
+            if stderr is not None:
+                with open(os.path.join(folder, 'err.txt'), 'w') as f:
+                    f.write(stderr)
+            return 'running', str(100 + self.client.submits)
+        self.client.submit_job = submit_job
+        job = GaussianAdapter(project='same_name', project_directory=os.path.join(self.root, project_directory),
+                              job_type='conf_opt', conformer=0, server=server, execution_type='queue',
+                              level=Level(method='wb97xd', basis='def2tzvp'), checkfile=checkfile,
+                              species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')], xyz='H 0.0 0.0 0.0')
+        folder = job.local_path if server == 'local' else self.client.path(job.remote_path)
+        with patch('arc.job.adapter.submit_job', side_effect=submit_job):
+            job.execute()
+        if job.job_status[0] != 'errored':
+            job.determine_job_status()
+        return job, folder
+
+    @staticmethod
+    def old_files(folder):
+        """The names that the old files had, sorted."""
+        return sorted(name.split('_', 4)[4] for name in os.listdir(folder) if name.startswith('old_'))
+
+    def assert_no_result(self, job):
+        """The job is not done, and no energy can be read from its output file."""
+        path = job.local_path_to_output_file
+        self.assertNotEqual(job.job_status[1]['status'], 'done')
+        self.assertFalse(os.path.isfile(path) and os.path.getsize(path))
+        if job.server != 'local':
+            self.assertEqual((job.job_status[1]['status'], job.job_status[1]['keywords']), ('errored', ['NoOutput']))
+
+    def test_a_job_with_no_output_does_not_get_the_output_of_an_earlier_job(self):
+        for server in ('server2', 'local'):
+            with self.subTest(server=server):
+                job, _ = self.run_job(server, log=self.OLD, project_directory=server)
+                self.assertEqual(job.job_status[1]['status'], 'done')
+                with self.assertLogs('arc', level='INFO') as logged:
+                    job, folder = self.run_job(server, project_directory=server)
+                self.assert_no_result(job)
+                self.assertEqual(self.old_files(folder), ['input.log'])
+                messages = [r.getMessage() for r in logged.records if 'held results' in r.getMessage()]
+                self.assertEqual(len(messages), 1)
+                self.assertIn('Renamed input.log to old_', messages[0])
+                job, folder = self.run_job(server, project_directory=server)
+                self.assert_no_result(job)
+                self.assertEqual(self.old_files(folder), ['input.log'])
+
+    def test_a_new_project_folder_does_not_get_the_output_of_an_older_project_of_the_same_name(self):
+        self.run_job('server2', log=self.OLD, project_directory='first')
+        job, folder = self.run_job('server2', project_directory='second')
+        self.assert_no_result(job)
+        self.assertEqual(self.old_files(folder), ['input.log'])
+
+    def test_a_job_that_writes_its_output_is_read_from_it(self):
+        for server in ('server2', 'local'):
+            with self.subTest(server=server):
+                self.run_job(server, log=self.OLD)
+                job, _ = self.run_job(server, log=self.NEW)
+                self.assertEqual(job.job_status[1]['status'], 'done')
+                self.assertAlmostEqual(parse_e_elect(job.local_path_to_output_file), parse_e_elect(self.NEW))
+
+    def test_nothing_is_renamed_in_an_empty_folder(self):
+        for server in ('server2', 'local'):
+            with self.subTest(server=server):
+                job, folder = self.run_job(server, project_directory=server)
+                self.assert_no_result(job)
+                self.assertEqual(self.old_files(folder), list())
+
+    def test_the_time_limit_of_an_earlier_job_does_not_end_a_good_job(self):
+        self.run_job('server2', stderr=self.TIME_LIMIT)
+        job, folder = self.run_job('server2', log=self.NEW)
+        self.assertEqual(job.job_status[1]['status'], 'done')
+        self.assertEqual(self.old_files(folder), ['err.txt'])
+
+    def test_a_checkfile_that_is_uploaded_for_the_job_stays(self):
+        guess = os.path.join(self.root, 'guess_check.chk')
+        with open(guess, 'w') as f:
+            f.write('orbitals')
+        _, folder = self.run_job('server2', checkfile=guess)
+        _, folder = self.run_job('server2', checkfile=guess)
+        self.assertEqual(self.old_files(folder), list())
+        self.assertTrue(os.path.isfile(os.path.join(folder, 'check.chk')))
+        _, folder = self.run_job('server2')
+        self.assertEqual(self.old_files(folder), ['check.chk'])
+
+    def test_a_local_file_that_the_job_is_started_from_stays(self):
+        """An ORCA job starts from a copy of the ``input.gbw`` in its own folder. A second start copies it again.
+
+        The path of the file is written in another way than the job writes it, as it can be after a restart.
+        """
+        spc = ARCSpecies(label='iC3H7', smiles='C[CH]C')
+        folder = os.path.join(self.root, 'run', 'calcs', 'Species', 'iC3H7', 'opt_a1')
+        os.makedirs(folder)
+        orbitals = os.path.join(folder, os.pardir, 'opt_a1', 'input.gbw')
+        with open(orbitals, 'w') as f:
+            f.write('orbitals')
+        with patch.object(OrcaAdapter, 'write_submit_script'), \
+                patch('arc.job.adapter.submit_job', return_value=('running', '101')):
+            job = OrcaAdapter(project='same_name', project_directory=os.path.join(self.root, 'run'), job_type='opt',
+                              job_name='opt_a1', job_num=1, server='local', execution_type='queue', checkfile=orbitals,
+                              level=Level(method='b3lyp', basis='def2tzvp'), species=[spc], xyz=spc.get_xyz())
+            for _ in range(2):
+                job.execute()
+                self.assertEqual(job.job_status[0], 'running')
+        self.assertEqual(self.old_files(folder), list())
+        self.assertTrue(os.path.isfile(os.path.join(folder, 'guess.gbw')))
+
+    def test_a_job_is_not_submitted_if_the_old_output_cannot_be_renamed(self):
+        self.run_job('server2', log=self.OLD)
+        self.client.answers = False
+        with self.assertLogs('arc', level='ERROR') as logged:
+            job, _ = self.run_job('server2')
+        self.assertEqual((job.job_status[0], job.job_id, self.client.submits), ('errored', 0, 1))
+        self.assertEqual([record.levelno for record in logged.records], [logging.ERROR])
+        self.assertIn('could not be set aside', logged.records[0].getMessage())
 
 
 class TestRemoteJobPaths(unittest.TestCase):

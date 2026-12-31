@@ -27,7 +27,7 @@ import numpy as np
 
 from arc.checks.common import get_conformer_job_name
 from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
-from arc.exceptions import JobError, QueueQueryError
+from arc.exceptions import JobError, QueueQueryError, ServerError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
                            check_job_status,
@@ -370,6 +370,46 @@ class JobAdapter(ABC):
             return nullcontext(shared)
         return borrow_ssh_client(self.server)
 
+    def set_aside_old_results(self) -> bool:
+        """
+        Rename the result files that an earlier job left in the folder of this job, just before the submission.
+        Else a job that writes no output is judged by the old file, and its energy and geometry are taken as new.
+
+        These are the files that ARC downloads, the output file, and the stdout, stderr and log files of the queue.
+        A file that was uploaded for this job (its input, a checkfile, ``data.hdf5``) stays, and so does a local file
+        that it was copied from, which a second start of the job copies again. Nothing is deleted: the new name is
+        ``old_<time>_<name>``. For a checkfile it still ends with ``.chk``, so that the clean-up finds it.
+        A job with no server has no folder to look in. Its queue method reports the missing server.
+
+        Returns:
+            bool: Whether no old result is left. If ``False``, the job must not be submitted.
+        """
+        if self.server is None:
+            return True
+        names = {dl_file['file_name'] for dl_file in self.files_to_download} | {'out.txt', 'err.txt', 'job.log'}
+        names |= {output_filenames[self.job_adapter]} if self.job_adapter in output_filenames else set()
+        names = sorted(names - {up_file['file_name'] for up_file in self.files_to_upload})
+        prefix = f'old_{datetime.datetime.now():%y%m%d_%H%M%S_%f}_'
+        folder = self.local_path if self.server == 'local' else self.remote_path
+        try:
+            if self.server == 'local':
+                sources = [os.path.realpath(up_file['local']) for up_file in self.files_to_upload]
+                moved = [name for name in names if os.path.isfile(os.path.join(folder, name))
+                         and os.path.realpath(os.path.join(folder, name)) not in sources]
+                for name in moved:
+                    os.rename(os.path.join(folder, name), os.path.join(folder, prefix + name))
+            else:
+                with self._open_or_borrow_ssh() as ssh:
+                    moved = ssh.rename_files(remote_path=folder, file_names=names, prefix=prefix)
+        except (OSError, ServerError) as e:
+            logger.error(f'Not submitting job {self.job_name} of {self.species_label}: an old result in {folder} on '
+                         f'{self.server} could not be set aside. Got: {e}')
+            return False
+        if moved:
+            logger.info(f'The folder {folder} of job {self.job_name} on {self.server} held results of an earlier job. '
+                        f'Renamed {", ".join(moved)} to {prefix}*.')
+        return True
+
     def _dispatch_execution(self, execution_type: JobExecutionTypeEnum) -> None:
         """Inner body of :meth:`execute`, factored out so the SSH-share
         wrapper around it stays small and readable."""
@@ -383,7 +423,10 @@ class JobAdapter(ABC):
             self.final_time = datetime.datetime.now()
             self.determine_run_time()
         elif execution_type == JobExecutionTypeEnum.queue:
-            self.execute_queue()
+            if self.submits_to_queue() and not self.set_aside_old_results():
+                self.job_status[0], self.job_id = 'errored', 0
+            else:
+                self.execute_queue()
         elif execution_type == JobExecutionTypeEnum.pipe:
             raise ValueError('Pipe execution is handled at the Scheduler level. '
                              'JobAdapters inside a pipe must be executed by the worker '
