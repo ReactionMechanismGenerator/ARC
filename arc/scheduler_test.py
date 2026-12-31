@@ -10752,6 +10752,25 @@ class TestSchedulerOrcaIRC(unittest.TestCase):
         self.assertNotIn('irc', self.sched.job_dict.get('TS0', dict()))
         self.assertIsNone(self.sched.species_dict['TS0'].ts_checks['IRC'])
 
+    def test_troubleshooting_an_irc_job_keeps_its_direction(self):
+        """Test that an ORCA IRC job that ran out of memory, as a piped one, is rerun in its direction"""
+        job = self._irc_job('orca_hcn_irc_b', 'reverse', 1602)
+        job.job_status[1] = {'status': 'errored', 'keywords': ['SCF', 'Memory'], 'line': '',
+                             'error': 'Orca suggests to increase per cpu core memory to 9000 MB.'}
+        with patch.object(self.sched, 'run_job') as run_job:
+            self.sched.troubleshoot_ess(label='TS0', job=job, level_of_theory=self.level)
+        self.assertEqual(run_job.call_args.kwargs['job_type'], 'irc')
+        self.assertEqual(run_job.call_args.kwargs['irc_direction'], 'reverse')
+        self.assertLess(run_job.call_args.kwargs['cpu_cores'], job.cpu_cores)
+
+    def test_an_exhausted_path_is_not_troubleshot(self):
+        """Test that troubleshooting an ORCA IRC stopped at its iteration limit reruns nothing and keeps the TS"""
+        job = self._irc_job('orca_hcn_irc_maxiter', 'forward', 1601)
+        with patch.object(self.sched, 'run_job') as run_job, patch.object(self.sched, 'switch_ts') as switch_ts:
+            self.sched.troubleshoot_ess(label='TS0', job=job, level_of_theory=self.level)
+        run_job.assert_not_called()
+        switch_ts.assert_not_called()
+
     def test_irc_direction_survives_a_restart(self):
         """Test that a restored ORCA IRC job keeps its direction"""
         job = self._irc_job('orca_hcn_irc_b', 'reverse', 1602)
@@ -17412,7 +17431,7 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
                                                   'error': 'e', 'line': 'l'}],
                                ess_trsh_methods=list(), fine=False, job_memory_gb=14, cpu_cores=8, checkfile=None,
                                torsions=None, dihedrals=None, directed_scan_type=None, rotor_index=None, args=dict(),
-                               constraints=None)
+                               constraints=None, irc_direction=None)
 
     def troubleshoot(self, job_type, couldnt_trsh, restart_xyz=None):
         results = ([], list(), False, Level(method='wb97xd', basis='def2tzvp'), 'gaussian', job_type, False, list(),

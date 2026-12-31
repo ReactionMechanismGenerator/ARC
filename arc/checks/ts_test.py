@@ -2871,6 +2871,22 @@ class TestIrcEndpointStartGeometry(unittest.TestCase):
         self.assertEqual(ts.get_irc_endpoint_start_xyz(self.complete), self.complete_last)
         self.assertEqual(ts.get_irc_endpoint_start_xyz(self.complete, ended_normally=True), self.complete_last)
 
+    def test_the_chain_holds_for_orca_irc_logs(self):
+        """Test the start and the endpoint of ORCA IRC logs, whose path is in the trajectory file next to the log"""
+        for name in ('orca_hcn_irc_f', 'orca_hcn_irc_b', 'orca_hcn_irc_maxiter'):
+            with self.subTest(name=name):
+                log = os.path.join(ARC_TESTING_PATH, 'irc', name, 'input.log')
+                path = parse_irc_traj(log_file_path=log)
+                self.assertIsNone(ts.get_irc_start_geometry_reason(path[0], [log, log]))
+                self.assertEqual(ts.get_irc_start_geometry_reason(path[-1], [log, log]), 'irc_start_geometry_differs')
+                self.assertEqual(ts.get_irc_endpoint_start_xyz(log), path[-1])
+                self.assertIsNone(self._chain_reason(log, started_from=path[-1]))
+                self.assertEqual(self._chain_reason(log, started_from=path[0]), 'irc_endpoint_geometry_differs')
+        shutil.copy(log, os.path.join(self.scratch, 'orca_without_trajectory.log'))
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertEqual(self._chain_reason(os.path.join(self.scratch, 'orca_without_trajectory.log'),
+                                                started_from=path[-1]), 'irc_start_geometry_unavailable')
+
     def test_the_start_geometry_of_a_cut_irc_is_its_last_converged_point_and_not_the_predictor_step(self):
         """Test that a log cut after the predictor step of point 37 gives converged point 36"""
         self.assertEqual(ts.get_irc_endpoint_start_xyz(self.cut), self.last_point)

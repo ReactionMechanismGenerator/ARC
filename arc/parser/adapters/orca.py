@@ -999,6 +999,21 @@ class OrcaParser(ESSAdapter, ABC):
         frames = self._read_irc_frames(lines)
         return [self._parse_last_geometry(lines), *frames]
 
+    def parse_irc_start_geometry(self) -> dict[str, tuple] | None:
+        """
+        Parse the first geometry the job printed (the TS for an IRC log, the starting geometry for an optimization
+        log): the first ``CARTESIAN COORDINATES (ANGSTROEM)`` table, in the atom order of the job's input.
+
+        Returns: dict[str, tuple] | None
+            The Cartesian coordinates, or ``None`` when the log has no such table.
+        """
+        lines = _get_lines_from_file(self.log_file_path)
+        start = next((i for i, line in enumerate(lines) if 'CARTESIAN COORDINATES (ANGSTROEM)' in line), None)
+        if start is None:
+            return None
+        end = next((i for i in range(start + 2, len(lines)) if not lines[i].strip()), len(lines))
+        return self._parse_last_geometry(lines[start:end])
+
     def parse_irc_path(self) -> list[dict] | None:
         """
         Parse the IRC path with per-point structured data.

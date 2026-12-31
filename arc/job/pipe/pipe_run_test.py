@@ -1371,9 +1371,9 @@ class TestIngestIrc(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
         self.complete = os.path.join(ARC_TESTING_PATH, 'irc', 'QChem_rpath', 'irc_m1.out')
 
-    def ingest(self, log_path: str, task_id: str) -> dict:
+    def ingest(self, log_path: str, task_id: str, engine: str = 'qchem') -> dict:
         """Run _ingest_irc() against an attempt directory whose result.json names ``log_path``."""
-        spec = _make_spec(task_id, label='TS_pipe', task_family='irc', engine='qchem')
+        spec = _make_spec(task_id, label='TS_pipe', task_family='irc', engine=engine)
         state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
         attempt_dir = get_task_attempt_dir(self.pipe_root, task_id, state.attempt_index)
         os.makedirs(attempt_dir, exist_ok=True)
@@ -1386,6 +1386,13 @@ class TestIngestIrc(unittest.TestCase):
     def test_a_complete_qchem_irc_output_is_ingested(self):
         """Test that the output of a Q-Chem IRC job, which has no OPTIMIZATION CONVERGED line, is ingested."""
         self.assertEqual(self.ingest(self.complete, 't_irc_complete')['TS_pipe']['paths']['irc'], [self.complete])
+
+    def test_only_a_complete_orca_irc_output_is_ingested(self):
+        """Test that an ORCA IRC output is ingested, and one stopped at its iteration limit is not."""
+        log = os.path.join(ARC_TESTING_PATH, 'irc', 'orca_hcn_irc_b', 'input.log')
+        self.assertEqual(self.ingest(log, 't_irc_orca', engine='orca')['TS_pipe']['paths']['irc'], [log])
+        log = os.path.join(ARC_TESTING_PATH, 'irc', 'orca_hcn_irc_maxiter', 'input.log')
+        self.assertEqual(self.ingest(log, 't_irc_orca_maxiter', engine='orca'), dict())
 
     def test_a_truncated_qchem_irc_output_is_not_ingested(self):
         """Test that a Q-Chem IRC output that ends after its first job, or in its second, is not ingested."""

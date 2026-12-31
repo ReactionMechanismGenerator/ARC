@@ -7436,6 +7436,7 @@ class Scheduler(object):
                          dihedrals=job.dihedrals,
                          directed_scan_type=job.directed_scan_type,
                          rotor_index=job.rotor_index,
+                         irc_direction=job.irc_direction,
                          cpu_cores=cpu_cores,
                          shift=shift,
                          scan_res=job.scan_res if job_type == 'scan' else None,

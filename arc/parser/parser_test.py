@@ -3592,6 +3592,26 @@ class TestOrcaIRCParsing(unittest.TestCase):
             parser.parse_geometry(log)
         self.assertIsNone(parser.parse_irc_path(log))
 
+    def test_parse_orca_start_geometry(self):
+        """Test that the starting geometry of an ORCA log is its first geometry, for an IRC and an optimization"""
+        for name in self.CASES:
+            with self.subTest(name=name):
+                log = self._log(name)
+                self.assertEqual(parser.parse_irc_start_geometry(log), parser.parse_irc_traj(log)[0])
+        opt_log = os.path.join(ARC_TESTING_PATH, 'orca_example_opt.log')
+        with open(opt_log, 'r') as f:
+            lines = f.readlines()
+        header = next(i for i, line in enumerate(lines) if 'CARTESIAN COORDINATES (ANGSTROEM)' in line)
+        start = parser.parse_irc_start_geometry(opt_log)
+        for symbol, coords, line in zip(start['symbols'], start['coords'], lines[header + 2:]):
+            self.assertEqual([symbol, *coords], [line.split()[0], *map(float, line.split()[1:])])
+        self.assertEqual(start['symbols'], parser.parse_geometry(opt_log)['symbols'])
+        self.assertFalse(almost_equal_coords(start, parser.parse_geometry(opt_log)))
+        log, _ = self._copy()
+        with open(log, 'w') as f:
+            f.write('O   R   C   A\n')
+        self.assertIsNone(parser.parse_irc_start_geometry(log))
+
     def test_parse_orca_irc_log_is_not_a_scan(self):
         """Test that an ORCA IRC log is read as an IRC trajectory and not as a rotor scan"""
         log = self._log('orca_hcn_irc_f')
