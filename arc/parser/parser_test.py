@@ -1143,6 +1143,23 @@ H      -1.69381305    0.40788834    0.90078104"""
         points = parser.parse_irc_path(log_file_path=path)
         self.assertIsNone(points)
 
+    def test_a_scan_has_one_geometry_for_each_energy(self):
+        """Both readers of a scan take the same points, also if some end on negligible forces or are repeated."""
+        folder = os.path.join(ARC_TESTING_PATH, 'rotor_scans')
+        for name, n_points in (('CH2OOH.out', 91), ('CH3C(O)O_FreeRotor.out', 73), ('COCCOO.out', 46),
+                               ('H2O2.out', 37), ('N2O3.out', 46), ('OOC1CCOCO1.out', 36), ('sBuOH.out', 46),
+                               (os.path.join('xtb_1', 'output.out'), 44)):
+            with self.subTest(name=name):
+                path = os.path.join(folder, name)
+                energies, _ = parser.parse_1d_scan_energies(path)
+                self.assertEqual((len(energies), len(parser.parse_1d_scan_coords(path))), (n_points, n_points))
+        with open(os.path.join(folder, 'H2O2.out')) as f, tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'scan_with_freq.out')
+            with open(path, 'w') as g:
+                g.write(f.read() + ' #N Geom=AllCheck Guess=TCheck Freq\n')
+            energies, _ = parser.parse_1d_scan_energies(path)
+            self.assertEqual((len(energies), len(parser.parse_1d_scan_coords(path))), (36, 36))
+
     def test_parse_1d_scan_coords(self):
         """Test parsing the optimized coordinates of a torsion scan at each optimization point"""
         path_1 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'H2O2.out')
@@ -1162,12 +1179,12 @@ H      -1.69381305    0.40788834    0.90078104"""
 
         path_3 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'xtb_1', 'output.out')
         traj_3 = parser.parse_1d_scan_coords(path_3)
-        self.assertEqual(len(traj_3), 45)
+        self.assertEqual(len(traj_3), 44)
         self.assertEqual(traj_3[0]['symbols'], ('C', 'C', 'O', 'H', 'H', 'H', 'H', 'H', 'H'))
 
         path_4 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'TS_scan.out')
         traj_4 = parser.parse_1d_scan_coords(path_4)
-        self.assertEqual(len(traj_4), 3)  # output file trimmed
+        self.assertEqual(len(traj_4), 10)  # output file trimmed
         self.assertEqual(traj_4[0]['symbols'], ('C', 'C', 'H', 'H', 'H', 'H', 'H', 'C', 'C', 'C', 'C', 'C', 'C', 'C',
                                                 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H',
                                                 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'))

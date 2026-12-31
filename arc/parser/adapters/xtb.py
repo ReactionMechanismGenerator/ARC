@@ -22,6 +22,42 @@ LOST_IMAGINARY_MODE_LIMIT = -20.0
 LINEAR_GEOMETRY_TOLERANCE = 1e-3
 
 
+def _read_scan_energies(lines: list[str]) -> list[float]:
+    """
+    Read the energies of all structures of an xTB scan log file.
+
+    Args:
+        lines (list[str]): The lines of the scan log file.
+
+    Returns:
+        list[float]: The energies in kJ/mol.
+    """
+    energies = list()
+    for line in lines:
+        parts = line.lower().split()
+        if 'energy:' in parts:
+            try:
+                energies.append(float(parts[parts.index('energy:') + 1]) * 2625.49962)
+            except (ValueError, IndexError):
+                continue
+    return energies
+
+
+def _get_distinct_scan_points(energies: list[float]) -> list[int]:
+    """
+    Get the indices of the points of a scan without those that repeat the energy of the point before.
+    xTB writes the starting point twice.
+
+    Args:
+        energies (list[float]): The energies of all structures of the scan log file in kJ/mol.
+
+    Returns:
+        list[int]: The indices.
+    """
+    return [i for i, energy in enumerate(energies)
+            if not i or not math.isclose(energy, energies[i - 1], abs_tol=1e-7)]
+
+
 class XTBParser(ESSAdapter, ABC):
     """
     A class for parsing xTB log files.
@@ -475,30 +511,12 @@ class XTBParser(ESSAdapter, ABC):
             logger.warning(f'xTB scan log file {scan_path} not found.')
             return None, None
 
-        lines = _get_lines_from_file(scan_path)
-        energies = []
-
-        for line in lines:
-            if 'energy:' in line.lower():
-                try:
-                    parts = line.lower().split()
-                    idx = parts.index('energy:')
-                    energy = float(parts[idx + 1])
-                    energies.append(energy * 2625.49962)  # Convert Hartree to kJ/mol
-                except (ValueError, IndexError):
-                    continue
-
+        energies = _read_scan_energies(_get_lines_from_file(scan_path))
         if not energies:
             logger.warning(f'No energies found in xTB scan log file {scan_path}.')
             return None, None
 
-        # Remove duplicate energies due to format (if any)
-        deduped = []
-        for i, e in enumerate(energies):
-            if i == 0 or not math.isclose(e, energies[i - 1], abs_tol=1e-7):
-                deduped.append(e)
-
-        energies = deduped
+        energies = [energies[i] for i in _get_distinct_scan_points(energies)]
         min_e = min(energies)
         rel_energies = [e - min_e for e in energies]
 
@@ -519,6 +537,7 @@ class XTBParser(ESSAdapter, ABC):
     def parse_1d_scan_coords(self) -> list[dict[str, tuple]] | None:
         """
         Parse the 1D torsion scan coordinates from an xTB scan log file.
+        The points are those of :meth:`parse_1d_scan_energies`, so both lists have one entry per point.
 
         Returns: list[dict[str, tuple]] | None
             The Cartesian coordinates for each scan point.
@@ -577,6 +596,9 @@ class XTBParser(ESSAdapter, ABC):
         if xyz_str:
             traj.append(str_to_xyz(xyz_str))
 
+        energies = _read_scan_energies(lines)
+        if len(energies) == len(traj):
+            traj = [traj[i] for i in _get_distinct_scan_points(energies)]
         return traj if traj else None
 
     def parse_irc_traj(self) -> list[dict[str, tuple]] | None:
