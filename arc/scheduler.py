@@ -31,6 +31,7 @@ from arc.checks.ts import (check_imaginary_frequencies,
                            check_ts,
                            get_irc_endpoint_start_xyz)
 from arc.common import (ARC_PATH,
+                        almost_equal_coords,
                         extremum_list,
                         format_duration,
                         format_table,
@@ -470,6 +471,34 @@ def describe_irc_path_progress(progress: tuple[float, str] | None) -> str:
     if unit == 'kJ/mol':
         return f'got {value:.2f} kJ/mol below the TS'
     return f'changed the distance of a TS-bonded atom pair by {value:.3f} Angstrom'
+
+
+def irc_paths_leave_ts_on_the_same_side(log_path_1: str, log_path_2: str) -> bool:
+    """
+    Determine whether two IRC paths from one TS start out towards the same side of it.
+
+    The first displacement of each path from the TS is compared in Cartesian coordinates.
+
+    Args:
+        log_path_1 (str): The path to the log of the first IRC job.
+        log_path_2 (str): The path to the log of the second IRC job.
+
+    Raises:
+        ValueError: If either log belongs to an IRC job whose path cannot be read.
+
+    Returns:
+        bool: Whether the angle between the two first displacements is at most 90 degrees.
+              ``False`` if the two paths cannot be compared, e.g., they start from different TS geometries.
+    """
+    trajectories = [parser.parse_irc_traj(log_file_path=log_path) for log_path in [log_path_1, log_path_2]]
+    if any(trajectory is None or len(trajectory) < 2 for trajectory in trajectories):
+        return False
+    ts_1, ts_2 = trajectories[0][0], trajectories[1][0]
+    if ts_1['symbols'] != ts_2['symbols'] or not almost_equal_coords(ts_1, ts_2):
+        return False
+    displacements = [(np.array(trajectory[1]['coords']) - np.array(trajectory[0]['coords'])).ravel()
+                     for trajectory in trajectories]
+    return get_angle(displacements[0], displacements[1]) <= np.pi / 2
 
 
 def irc_ended_usably(server_status: str | None,
@@ -3053,18 +3082,23 @@ class Scheduler(object):
 
     def run_irc_job(self, label, irc_direction='forward'):
         """
-        Spawn an IRC job.
+        Spawn an IRC job. A job refused with an ``InputError`` when it is created is recorded as a failed IRC
+        (see ``record_failed_irc()``).
 
         Args:
             label (str): The species label.
             irc_direction (str): The IRC job direction, either 'forward' or 'reverse'.
         """
-        self.run_job(label=label,
-                     xyz=self.species_dict[label].get_xyz(generate=False),
-                     level_of_theory=self.irc_level,
-                     job_type='irc',
-                     irc_direction=irc_direction,
-                     )
+        try:
+            self.run_job(label=label,
+                         xyz=self.species_dict[label].get_xyz(generate=False),
+                         level_of_theory=self.irc_level,
+                         job_type='irc',
+                         irc_direction=irc_direction,
+                         )
+        except InputError as e:
+            self.record_failed_irc(label=label, job=None, ess_status=dict(error=str(e)),
+                                   irc_direction=irc_direction)
 
     def run_orbitals_job(self, label):
         """
@@ -5767,7 +5801,9 @@ class Scheduler(object):
         is ``done`` or its converged path got far enough from the TS (see ``irc_path_got_far_enough()``).
         Any other job, e.g., one the server errored, or one that stopped near the TS on whatever ESS error,
         is recorded as a failed IRC (see ``record_failed_irc()``), with how far its path got, and nothing
-        is spawned.
+        is spawned. The path of an ORCA job that did not end normally is used only if ORCA stopped it at its
+        iteration limit. The second ORCA IRC job of a TS is also recorded as a failed IRC if its path leaves
+        the TS on the same side as that of the first (see ``irc_paths_leave_ts_on_the_same_side()``).
         So is an output that holds no complete geometry, or one whose parsing raises ``IndexError`` or ``ValueError``.
 
         Args:
@@ -5779,7 +5815,10 @@ class Scheduler(object):
         server_status = job_status[0] if job_status else None
         ended_normally = ess_status.get('status') == 'done'
         ts_xyz = getattr(job, 'xyz', None) or self.species_dict[label].get_xyz(generate=False)
-        judge_path = server_status == 'done' and not ended_normally
+        is_orca = getattr(job, 'job_adapter', None) == 'orca'
+        unfinished_orca_path = is_orca and not ended_normally \
+            and 'MaxIter' not in (ess_status.get('keywords') or list())
+        judge_path = server_status == 'done' and not ended_normally and not unfinished_orca_path
         try:
             irc_points = parser.parse_irc_path(log_file_path=job.local_path_to_output_file) if judge_path else None
             ts_energy = parser.parse_irc_ts_energy(log_file_path=job.local_path_to_output_file) \
@@ -5788,6 +5827,9 @@ class Scheduler(object):
                                       ts_xyz=ts_xyz, irc_points=irc_points, ts_energy=ts_energy)
             xyz = get_irc_endpoint_start_xyz(job.local_path_to_output_file, ended_normally=ended_normally) \
                 if usable else None
+            previous_logs = self.output[label]['paths']['irc']
+            same_side = usable and is_orca and len(previous_logs) == 1 and os.path.isfile(previous_logs[0]) \
+                and irc_paths_leave_ts_on_the_same_side(previous_logs[0], job.local_path_to_output_file)
         except (IndexError, ValueError) as e:
             self.record_failed_irc(label=label, job=job, ess_status=ess_status,
                                    parse_error=f'{type(e).__name__}: {e}')
@@ -5797,11 +5839,18 @@ class Scheduler(object):
             get_irc_path_progress(irc_points=irc_points, ts_energy=ts_energy, ts_xyz=ts_xyz))
         if not usable:
             path_note = None
-            if judge_path:
+            if unfinished_orca_path:
+                path_note = 'ORCA did not finish the IRC path'
+            elif judge_path:
                 path_note = f'its {n_points} converged IRC point{"s" if n_points != 1 else ""} {progress}, ' \
                             f'too near the TS for an endpoint' if n_points else 'no IRC point converged'
             self.record_failed_irc(label=label, job=job, ess_status=ess_status, server_status=server_status,
                                    path_note=path_note)
+            return
+        if same_side:
+            self.record_failed_irc(label=label, job=job, ess_status=ess_status,
+                                   path_note='its path leaves the TS on the same side as that of the other '
+                                             'IRC job')
             return
         if not ended_normally:
             logger.warning(f'IRC job {job.job_name} of {label} did not end normally (ESS keywords: '
@@ -5869,11 +5918,12 @@ class Scheduler(object):
 
     def record_failed_irc(self,
                           label: str,
-                          job: JobAdapter,
+                          job: JobAdapter | None,
                           ess_status: dict,
                           parse_error: str | None = None,
                           server_status: str | None = None,
                           path_note: str | None = None,
+                          irc_direction: str | None = None,
                           ) -> None:
         """
         Record an IRC job that gave no usable endpoint as a failed IRC of its TS.
@@ -5884,11 +5934,12 @@ class Scheduler(object):
 
         Args:
             label (str): The TS species label.
-            job (JobAdapter): The failed IRC job object.
+            job (JobAdapter | None): The failed IRC job object, ``None`` if the job could not be created.
             ess_status (dict): The ESS status of the job, with optional ``error`` and ``keywords`` entries.
             parse_error (str, optional): The error the geometry parser raised, if it raised one.
             server_status (str, optional): The server status of the job.
             path_note (str, optional): How far the converged IRC points got from the TS.
+            irc_direction (str, optional): The direction of an IRC job that could not be created.
         """
         error = ess_status.get('error')
         if server_status not in (None, 'done'):
@@ -5900,10 +5951,14 @@ class Scheduler(object):
             reason += f'; {path_note}'
         if parse_error:
             reason += f'; parsing raised {parse_error}'
-        direction = getattr(job, 'irc_direction', None)
-        job_description = f'IRC job {job.job_name} ({direction})' if direction else f'IRC job {job.job_name}'
-        logger.error(f'{job_description} of TS {label} gave no usable endpoint in '
-                     f'{job.local_path_to_output_file}: {reason}. The IRC of {label} is not verified; '
+        if job is None:
+            job_description = f'The {irc_direction} IRC job'
+            outcome = 'was not created'
+        else:
+            direction = getattr(job, 'irc_direction', None)
+            job_description = f'IRC job {job.job_name} ({direction})' if direction else f'IRC job {job.job_name}'
+            outcome = f'gave no usable endpoint in {job.local_path_to_output_file}'
+        logger.error(f'{job_description} of TS {label} {outcome}: {reason}. The IRC of {label} is not verified; '
                      f'continuing with the other jobs.')
         self.output[label]['errors'] += f'Error: {job_description} failed: {reason}; '
         ts_species = self.species_dict[label]

@@ -5143,13 +5143,14 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                            level=Level(repr={'method': 'wb97xd', 'basis': 'def2svp'}),
                            project_directory=sched.project_directory, job_num=1588)
 
-    def test_the_irc_job_adapter_is_qchem_for_a_qchem_level_and_gaussian_for_any_other(self):
+    def test_the_irc_job_adapter_is_that_of_a_qchem_or_orca_level_and_gaussian_for_any_other(self):
         """Test that Scheduler.deduce_job_adapter() gives an IRC of a level whose software is Q-Chem, named or
-        deduced, to Q-Chem, and the IRC of any other level to Gaussian"""
+        deduced, or ORCA to that program, and the IRC of any other level to Gaussian"""
         for kwargs, expected in ((dict(method='wb97x-d', basis='def2-tzvp', software='qchem'), 'qchem'),
                                  (dict(method='m06-2x', basis='def2-tzvp'), 'qchem'),
                                  (dict(method='b3lyp', basis='6-311g+(d,f)'), 'gaussian'),
-                                 (dict(method='wb97x-d', basis='def2-tzvp', software='orca'), 'gaussian')):
+                                 (dict(method='wb97x-d', basis='def2-tzvp', software='orca'), 'orca'),
+                                 (dict(method='wb97x-d', basis='def2-tzvp', software='molpro'), 'gaussian')):
             with self.subTest(kwargs=kwargs):
                 self.assertEqual(self.sched1.deduce_job_adapter(level=Level(**kwargs), job_type='irc'), expected)
 
@@ -10583,6 +10584,184 @@ class RestartableStubJob(StubJob):
         """Execute the job, raising SimulatedKill if ARC is to be killed while it runs."""
         if self.killed:
             raise SimulatedKill(f'ARC was killed while the {self.job_adapter} adapter ran.')
+
+
+class TestSchedulerOrcaIRC(unittest.TestCase):
+    """
+    Contains unit tests for how the Scheduler handles ORCA IRC jobs.
+    """
+
+    ts_xyz = """C       0.01267712997299      0.00530120644468      0.00000000000000
+                N       1.18975101856661     -0.01455769160331      0.00000000000000
+                H       0.35557185146040      1.13025648515864      0.00000000000000"""
+
+    def setUp(self):
+        """Build a testing Scheduler holding an HCN isomerization TS."""
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_orca_irc_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.ess_settings = {'orca': ['local'], 'gaussian': ['local']}
+        self.level = Level(method='wb97x-d3', basis='def2-tzvp', software='orca')
+        self.ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.ts_xyz, multiplicity=1, charge=0)
+        job_types = {'conf_opt': False, 'opt': True, 'fine': False, 'freq': False, 'sp': False, 'rotors': False,
+                     'orbitals': False, 'irc': True}
+        self.sched = Scheduler(project='project_test_orca_irc', ess_settings=self.ess_settings,
+                               species_list=[self.ts], composite_method=None, opt_level=self.level,
+                               freq_level=self.level, sp_level=self.level, irc_level=self.level,
+                               conformer_opt_level=self.level, scan_level=self.level,
+                               ts_guess_level=self.level, orbitals_level=self.level,
+                               project_directory=self.project_directory, testing=True, job_types=job_types,
+                               adaptive_levels=None)
+        self.sched.output['TS0']['paths']['irc'] = list()
+
+    def _irc_job(self, fixture, direction, job_num, log_lines=None, trj_lines=None):
+        """
+        Build an ORCA IRC job holding the output files of a fixture, with the status ARC determines from them.
+
+        Args:
+            fixture (str): The directory in arc/testing/irc.
+            direction (str): The job's IRC direction.
+            job_num (int): The job number.
+            log_lines (int, optional): The number of log lines to keep, to build a cut output.
+            trj_lines (int, optional): The number of trajectory lines to keep.
+
+        Returns:
+            JobAdapter: The job.
+        """
+        job = job_factory(job_adapter='orca', project='project_test_orca_irc', ess_settings=self.ess_settings,
+                          species=[self.ts], xyz=self.ts.get_xyz(), job_type='irc', irc_direction=direction,
+                          level=self.level, project_directory=self.project_directory, job_num=job_num,
+                          job_name=f'irc_a{job_num}')
+        source = os.path.join(ARC_TESTING_PATH, 'irc', fixture)
+        os.makedirs(os.path.dirname(job.local_path_to_output_file), exist_ok=True)
+        for file_name in os.listdir(source):
+            keep = log_lines if file_name == 'input.log' else trj_lines
+            target = job.local_path_to_output_file if file_name == 'input.log' \
+                else os.path.join(os.path.dirname(job.local_path_to_output_file), file_name)
+            with open(os.path.join(source, file_name), 'r') as f:
+                lines = f.readlines()
+            with open(target, 'w') as f:
+                f.writelines(lines[:keep])
+        status, keywords, error, line = determine_ess_status(output_path=job.local_path_to_output_file,
+                                                             species_label='TS0', job_type='irc', software='orca')
+        job.job_status = ['done', {'status': status, 'keywords': keywords, 'error': error, 'line': line}]
+        return job
+
+    def _end(self, job):
+        """Pass an ended IRC job to the Scheduler and return the mocked run_job."""
+        with patch.object(self.sched, 'run_job') as run_job:
+            self.sched.spawn_post_irc_jobs(label='TS0', job=job)
+        return run_job
+
+    def _assert_failed(self, job, run_job):
+        """Assert that an IRC job was recorded as failed and spawned nothing."""
+        self.assertFalse(run_job.called)
+        self.assertNotIn(job.local_path_to_output_file, self.sched.output['TS0']['paths']['irc'])
+        self.assertIn(job.job_name, self.sched.output['TS0']['errors'])
+        self.assertFalse(self.sched.output['TS0']['job_types'].get('irc'))
+        self.assertIsNone(self.sched.species_dict['TS0'].ts_checks['IRC'])
+
+    def _assert_irc_records(self, directions):
+        """Assert that the TS has one recorded log, level, direction and set of input options per given direction."""
+        paths = self.sched.output['TS0']['paths']
+        self.assertEqual(len(paths['irc']), len(directions))
+        self.assertEqual(paths.get('irc_directions', list()), directions)
+        self.assertEqual([level['method'] for level in paths.get('irc_levels', list())],
+                         ['wb97x-d3'] * len(directions))
+        input_options = paths.get('irc_input_options', list())
+        self.assertEqual(len(input_options), len(directions))
+        for direction, options in zip(directions, input_options):
+            self.assertIn(f'Direction {"forward" if direction == "forward" else "backward"}', options)
+
+    def test_a_path_stopped_at_the_iteration_limit_is_used(self):
+        """Test that a MaxIter stopped path that went downhill spawns its last point"""
+        job = self._irc_job('orca_hcn_irc_maxiter', 'forward', 1601)
+        run_job = self._end(job)
+        self.assertTrue(run_job.called)
+        endpoint = self.sched.species_dict[self.sched.species_dict['TS0'].irc_label].get_xyz()
+        trj = os.path.join(os.path.dirname(job.local_path_to_output_file), 'input_IRC_F_trj.xyz')
+        self.assertTrue(almost_equal_coords_lists(endpoint, parser.parse_trajectory(trj)[-1]))
+
+    def test_a_path_stopped_at_the_iteration_limit_near_the_ts_is_a_failed_irc(self):
+        """Test that a MaxIter stopped path that drops less than the minimum is a failed IRC"""
+        job = self._irc_job('orca_hcn_irc_maxiter', 'forward', 1601)
+        with patch('arc.scheduler.IRC_MIN_ENERGY_DROP', 1000.0):
+            run_job = self._end(job)
+        self._assert_failed(job, run_job)
+        self.assertIn('MaxIter', self.sched.output['TS0']['errors'])
+
+    def test_a_path_orca_did_not_finish_is_a_failed_irc(self):
+        """Test that an ORCA run that ended with an error after a few path points is not used"""
+        with open(os.path.join(ARC_TESTING_PATH, 'irc', 'orca_hcn_irc_maxiter', 'input.log'), 'r') as f:
+            lines = f.readlines()
+        first_row = next(i for i, line in enumerate(lines) if line.startswith('    0  '))
+        for points in [1, 2]:
+            with self.subTest(points=points):
+                self.setUp()
+                job = self._irc_job('orca_hcn_irc_maxiter', 'forward', 1601 + points,
+                                    log_lines=first_row + points, trj_lines=5 * points)
+                self.assertEqual(job.job_status[1]['status'], 'errored')
+                log = job.local_path_to_output_file
+                self.assertEqual(len(parser.parse_irc_path(log_file_path=log)), points)
+                drop = parser.parse_irc_ts_energy(log) - parser.parse_irc_path(log)[-1]['electronic_energy_hartree']
+                self.assertGreater(drop * E_h_kJmol, 5.0)
+                self._assert_failed(job, self._end(job))
+
+    def test_an_scf_failure_at_the_first_path_step_is_a_failed_irc(self):
+        """Test that an ORCA SCF failure at the first path step is a failed IRC"""
+        job = self._irc_job('orca_hcn_irc_scf_failed', 'forward', 1601)
+        self._assert_failed(job, self._end(job))
+
+    def test_paths_on_the_same_side_of_the_ts_are_not_verified(self):
+        """Test that two ORCA paths leaving the TS on the same side give no IRC verdict"""
+        self.assertTrue(self._end(self._irc_job('orca_hcn_irc_f', 'forward', 1601)).called)
+        second = self._irc_job('orca_hcn_irc_f', 'reverse', 1602)
+        run_job = self._end(second)
+        self.assertFalse(run_job.called)
+        self.assertEqual(len(self.sched.output['TS0']['paths']['irc']), 1)
+        self._assert_irc_records(['forward'])
+        self.assertIn('same side', self.sched.output['TS0']['errors'])
+        self.assertIn('same side', self.sched.species_dict['TS0'].ts_checks['warnings'])
+        self.assertFalse(self.sched.output['TS0']['job_types'].get('irc'))
+        self.assertIsNone(self.sched.species_dict['TS0'].ts_checks['IRC'])
+
+    def test_paths_on_opposite_sides_of_the_ts_are_accepted(self):
+        """Test that two ORCA paths leaving the TS on opposite sides are both used"""
+        os.makedirs(os.path.join(self.project_directory, 'output', 'rxns', 'TS0'), exist_ok=True)
+        self.assertTrue(self._end(self._irc_job('orca_hcn_irc_f', 'forward', 1601)).called)
+        self.assertTrue(self._end(self._irc_job('orca_hcn_irc_b', 'reverse', 1602)).called)
+        self._assert_irc_records(['forward', 'reverse'])
+        self.assertTrue(self.sched.output['TS0']['job_types']['irc'])
+
+    def test_a_failed_first_path_leaves_the_records_of_the_second_in_lockstep(self):
+        """Test that the records of the reverse path are aligned with its log when the forward path failed"""
+        failed = self._irc_job('orca_hcn_irc_scf_failed', 'forward', 1601)
+        self._assert_failed(failed, self._end(failed))
+        self._assert_irc_records(list())
+        self.assertTrue(self._end(self._irc_job('orca_hcn_irc_b', 'reverse', 1602)).called)
+        self._assert_irc_records(['reverse'])
+
+    def test_an_irc_job_refused_at_creation_is_a_failed_irc(self):
+        """Test that an IRC level the adapter refuses is recorded as a failed IRC and does not raise"""
+        self.sched.irc_level = Level(method='dlpno-ccsd(t)', basis='def2-svp', auxiliary_basis='def2-svp/c',
+                                     software='orca')
+        for direction in ['forward', 'reverse']:
+            self.sched.run_irc_job(label='TS0', irc_direction=direction)
+            self.assertIn(f'The {direction} IRC job failed', self.sched.output['TS0']['errors'])
+            self.assertIn(f'The {direction} IRC job failed', self.sched.species_dict['TS0'].ts_checks['warnings'])
+        self._assert_irc_records(list())
+        self.assertNotIn('irc', self.sched.job_dict.get('TS0', dict()))
+        self.assertIsNone(self.sched.species_dict['TS0'].ts_checks['IRC'])
+
+    def test_irc_direction_survives_a_restart(self):
+        """Test that a restored ORCA IRC job keeps its direction"""
+        job = self._irc_job('orca_hcn_irc_b', 'reverse', 1602)
+        description = job.as_dict()
+        self.assertEqual(description['irc_direction'], 'reverse')
+        self.sched.restart_dict = {'running_jobs': {'TS0': [description]}}
+        self.sched.restore_running_jobs()
+        restored = self.sched.job_dict['TS0']['irc'][job.job_name]
+        self.assertEqual(restored.irc_direction, 'reverse')
+        self.assertIn('input_IRC_B_trj.xyz', [file_['file_name'] for file_ in restored.files_to_download])
 
 
 class TestSpawnTsJobsAdmission(unittest.TestCase):
