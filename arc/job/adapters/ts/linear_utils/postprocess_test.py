@@ -43,6 +43,7 @@ from arc.job.adapters.ts.linear_utils.postprocess import (
     validate_ts_guess,
 )
 from arc.species import ARCSpecies
+from arc.species.vectors import calculate_angle
 
 
 def _ethanol_species():
@@ -535,12 +536,64 @@ class TestGeometryFixers(unittest.TestCase):
         d_h2_h3 = np.linalg.norm(coords_new[2] - coords_new[3])
         self.assertGreater(d_h2_h3, 1.0)
 
+    def test_fix_crowded_h_atoms_tetrahedral_angle(self):
+        """Redistributed methyl H atoms make tetrahedral angles with the C-C bond."""
+        coords = list(self.ethane_xyz['coords'])
+        coords[3] = (-0.39, 0.98, 0.35)
+        crowded_xyz = dict(self.ethane_xyz, coords=tuple(coords))
+        result = fix_crowded_h_atoms(crowded_xyz, self.ethane_mol)
+        coords_new = np.array(result['coords'])
+        for h_idx in (2, 3, 4):
+            self.assertAlmostEqual(calculate_angle(result, [1, 0, h_idx]), 109.47, places=1)
+            self.assertAlmostEqual(np.linalg.norm(coords_new[h_idx] - coords_new[0]), 1.09, places=4)
+        for i, j in ((2, 3), (2, 4), (3, 4)):
+            self.assertGreater(np.linalg.norm(coords_new[i] - coords_new[j]), 1.5)
+
     def test_fix_h_nonbonded_clashes_no_clash(self):
         """Normal geometry has no clashes."""
         result = fix_h_nonbonded_clashes(self.ethane_xyz, self.ethane_mol)
         coords_orig = np.array(self.ethane_xyz['coords'])
         coords_new = np.array(result['coords'])
         np.testing.assert_allclose(coords_new, coords_orig, atol=0.01)
+
+    def test_fix_h_nonbonded_clashes_tetrahedral_angle_and_free_site(self):
+        """A clashing methyl H is moved to the unoccupied tetrahedral site."""
+        for clashing_h in ((0.9, -0.3, 0.0), (0.9, 0.3, 0.0)):
+            with self.subTest(clashing_h=clashing_h):
+                coords = list(self.ethane_xyz['coords'])
+                coords[2] = clashing_h
+                clashing_xyz = dict(self.ethane_xyz, coords=tuple(coords))
+                result = fix_h_nonbonded_clashes(clashing_xyz, self.ethane_mol)
+                coords_new = np.array(result['coords'])
+                self.assertAlmostEqual(calculate_angle(result, [1, 0, 2]), 109.47, places=1)
+                self.assertAlmostEqual(np.linalg.norm(coords_new[2] - coords_new[0]), 1.09, places=4)
+                self.assertGreater(np.linalg.norm(coords_new[2] - coords_new[1]), 1.10)
+                for sibling in (3, 4):
+                    self.assertGreater(np.linalg.norm(coords_new[2] - coords_new[sibling]), 1.5)
+
+    def test_fix_h_nonbonded_clashes_with_a_distant_heavy_atom(self):
+        """An H atom clashing with a non-neighbouring carbon is moved clear of it and of its sibling H atoms."""
+        propane_mol = Molecule().from_smiles('CCC')
+        coords = ((-1.26, -0.26, 0.0),
+                  (0.0, 0.60, 0.0),
+                  (1.26, -0.26, 0.0),
+                  (0.3, -0.6, 0.0),
+                  (-1.30, -0.90, 0.89),
+                  (-1.30, -0.90, -0.89),
+                  (0.0, 1.25, 0.88),
+                  (0.0, 1.25, -0.88),
+                  (2.16, 0.36, 0.0),
+                  (1.30, -0.90, 0.89),
+                  (1.30, -0.90, -0.89))
+        clashing_xyz = {'symbols': ('C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
+                        'isotopes': (12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1),
+                        'coords': coords}
+        result = fix_h_nonbonded_clashes(clashing_xyz, propane_mol)
+        coords_new = np.array(result['coords'])
+        self.assertAlmostEqual(calculate_angle(result, [1, 0, 3]), 109.47, places=1)
+        self.assertGreater(np.linalg.norm(coords_new[3] - coords_new[2]), 1.10)
+        for sibling in (4, 5):
+            self.assertGreater(np.linalg.norm(coords_new[3] - coords_new[sibling]), 1.5)
 
     def test_orient_h_on_internal_reactive_center(self):
         """
