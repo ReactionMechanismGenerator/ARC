@@ -62,6 +62,11 @@ including submitted jobs. To restart, run ARC with the restart file:
 In restart mode, ARC can collect finished jobs, keep waiting for jobs that are
 still running, and continue work that was not completed.
 
+ARC records the level of each sp energy. A restart at another level runs the sp
+again. If the level of a stored sp energy is not known, ARC keeps the energy with
+a warning: "If it is at another level, write that level as ``sp_level`` of the
+species in the restart file, and ARC will run the sp again."
+
 Run from Python
 ---------------
 
