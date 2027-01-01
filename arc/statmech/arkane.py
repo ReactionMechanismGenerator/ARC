@@ -875,9 +875,11 @@ def get_arkane_scan_log(species,
     """
     Get the Arkane input expression that points a hindered rotor at its scan.
 
-    For a Q-Chem scan, write the scan that ARC parses from it, which starts at the grid point nearest to the optimized
-    conformer and ends at a copy of that point, as a ``ScanLog`` text file in ``directory``, and return the expression
-    for that file. For any other scan log, return the expression for the log itself.
+    For a Q-Chem or an ORCA scan, write the scan that ARC parses from it as a ``ScanLog`` text file in ``directory``,
+    and return the expression for that file. The parsed Q-Chem scan starts at the grid point nearest to the optimized
+    conformer and ends at a copy of that point. The parsed ORCA scan keeps the point order of the log; Arkane does not
+    read a scan from an ORCA log. For any other scan log, and for a scan that cannot be parsed, return the expression
+    for the log itself.
 
     Args:
         species (ARCSpecies): The species the rotor belongs to.
@@ -886,10 +888,12 @@ def get_arkane_scan_log(species,
         directory (str): The directory to write the ``ScanLog`` file in.
 
     Returns:
-        str: ``Log('<scan log>')``, or ``ScanLog('<scan file>')`` for a Q-Chem scan.
+        str: ``Log('<scan log>')``, or ``ScanLog('<scan file>')`` for a Q-Chem or an ORCA scan.
     """
     scan_path = rotor['scan_path']
-    if os.path.isfile(scan_path) and determine_ess(log_file_path=scan_path, raise_error=False) == 'qchem':
+    ess = determine_ess(log_file_path=scan_path, raise_error=False) \
+        if scan_path and os.path.isfile(scan_path) else None
+    if ess == 'qchem':
         energies, angles = parse_1d_scan_energies(log_file_path=scan_path)
         if energies is not None and angles is not None and len(energies):
             scan_file = os.path.join(directory, f'{species.label}_rotor_{rotor_index}_scan.txt')
@@ -897,6 +901,16 @@ def get_arkane_scan_log(species,
             return f"ScanLog('{scan_file}')"
         logger.warning(f'Could not parse the Q-Chem scan {scan_path} of rotor {rotor_index} of {species.label}, '
                        f'giving Arkane the raw log, which starts at the first grid point.')
+    elif ess == 'orca':
+        try:
+            energies, angles = parse_1d_scan_energies(log_file_path=scan_path)
+        except ValueError as e:
+            logger.warning(f'Could not parse the ORCA scan {scan_path} of rotor {rotor_index} of {species.label}, '
+                           f'giving Arkane the raw log, which it cannot read a scan from: {e}')
+        else:
+            scan_file = os.path.join(directory, f'{species.label}_rotor_{rotor_index}_scan.txt')
+            plotter.save_rotor_text_file(angles=angles, energies=energies, path=scan_file)
+            return f"ScanLog('{scan_file}')"
     return f"Log('{scan_path}')"
 
 

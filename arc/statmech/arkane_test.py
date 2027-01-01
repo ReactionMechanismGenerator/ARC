@@ -2314,6 +2314,43 @@ class TestArkaneScanLog(unittest.TestCase):
         self.assertIn(f"scanLog=Log('{self.qchem_scan}'),", content)
         self.assertTrue(any('Could not parse the Q-Chem scan' in line for line in cm.output))
 
+    def test_an_orca_rotor_is_given_to_arkane_as_a_scan_file(self):
+        """An ORCA scan is handed to Arkane as a text file that holds the scan ARC parsed, in degrees and kJ/mol."""
+        orca_scan = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'dft.txt')
+        scan_file = os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')
+        content = self.render(orca_scan)
+        self.assertIn(f"scanLog=ScanLog('{scan_file}'),", content)
+        self.assertNotIn('dft.txt', content)
+        with open(scan_file, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[0].split(), ['Angle', '(degrees)', 'Energy', '(kJ/mol)'])
+        rows = [[float(token) for token in line.split()] for line in lines[1:]]
+        energies, angles = parser.parse_1d_scan_energies(log_file_path=orca_scan)
+        self.assertEqual(len(rows), 40)
+        self.assertEqual(rows[0][0], 0.0)
+        self.assertEqual(rows[-1][0], 360.0)
+        self.assertAlmostEqual(rows[1][1] - rows[0][1], (-205.56304415 + 205.56412863) * E_h_kJmol, places=2)
+        for row, angle, energy in zip(rows, angles, energies):
+            self.assertAlmostEqual(row[0], angle, delta=0.0051)
+            self.assertAlmostEqual(row[1], energy, delta=0.00051)
+
+    def test_an_orca_log_without_a_scan_surface_falls_back_to_the_log_with_a_warning(self):
+        """An ORCA log that holds no scan surface is given to Arkane as its log, and the fallback is logged."""
+        scan_file = os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')
+        path = os.path.join(self.tmpdir, 'input.log')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('                                 * O   R   C   A *\n\n.... aborting the run\n')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            content = self.render(path)
+        self.assertIn(f"scanLog=Log('{path}'),", content)
+        self.assertFalse(os.path.isfile(scan_file))
+        self.assertTrue(any('Could not parse the ORCA scan' in line for line in cm.output))
+
+    def test_a_missing_scan_file_is_given_to_arkane_as_its_path(self):
+        """The path of a scan log that does not exist is written as it is."""
+        path = os.path.join(self.tmpdir, 'missing.log')
+        self.assertIn(f"scanLog=Log('{path}'),", self.render(path))
+
 
 class TestArkaneFreqLog(unittest.TestCase):
     """Tests for the log Arkane reads the geometry and the force constants of a species with rotors from."""
