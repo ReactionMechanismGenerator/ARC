@@ -3071,6 +3071,8 @@ SYMMETRY_SECOND_CRITERION_MIN_BARRIER = 2.0  # kJ/mol
 #: methyl rotor comes out with a symmetry number of 1.
 SYMMETRY_MIN_PROMINENCE_FRACTION = 0.1
 
+SYMMETRY_MIN_RESOLUTION = 0.2
+
 
 def determine_rotor_symmetry(label: str,
                              pivots: list[int] | str,
@@ -3083,7 +3085,9 @@ def determine_rotor_symmetry(label: str,
     Determine the rotor symmetry number from a potential energy scan.
     The *worst* resolution for each peak and valley is determined.
     The first criterion for a symmetric rotor is that the highest peak and the lowest peak must be within the
-    worst peak resolution (and the same is checked for valleys).
+    worst peak resolution (and the same is checked for valleys). Both resolutions are taken to be at least
+    ``SYMMETRY_MIN_RESOLUTION`` (in kJ/mol), or ``SYMMETRY_MIN_PROMINENCE_FRACTION`` of the scan's energy range if that
+    is smaller, so peaks (or valleys) that differ by no more than this are equivalent even where the scan is flat.
     A second criterion for a symmetric rotor is that the highest and lowest peaks must be within 10% of
     the highest peak value. This is only applied if the highest peak is above 2 kJ/mol.
     Only peaks and valleys whose topographic prominence (on the cyclic scan) is at least
@@ -3154,10 +3158,13 @@ def determine_rotor_symmetry(label: str,
     valley_indices = [i for i in valley_indices if cyclic_prominence(negated, i) >= min_prominence]
     peaks = [energies[i] for i in peak_indices]  # the peaks and valleys of the scan
     valleys = [energies[i] for i in valley_indices]
+    min_resolution = min(SYMMETRY_MIN_RESOLUTION, min_prominence)
     worst_peak_resolution = max([max(energies[i] - neighbors[i][0], energies[i] - neighbors[i][1])
                                  for i in peak_indices], default=0)
+    worst_peak_resolution = max(worst_peak_resolution, min_resolution)
     worst_valley_resolution = max([max(neighbors[i][0] - energies[i], neighbors[i][1] - energies[i])
                                    for i in valley_indices], default=0)
+    worst_valley_resolution = max(worst_valley_resolution, min_resolution)
     # The number of peaks and valley must always be the same (what goes up must come down), if it isn't then there's
     # something seriously wrong with the scan
     if len(peaks) != len(valleys):
