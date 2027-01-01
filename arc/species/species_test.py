@@ -5077,6 +5077,15 @@ class TestKeysOfASpeciesDictionary(unittest.TestCase):
         self.assertEqual([atom.element.symbol for atom in spc.mol.atoms], list('HCCHHOHHH'))
         self.assertTrue(spc.keep_mol)
 
+    def test_a_kept_graph_of_the_constructor(self):
+        """A kept graph has the order of the coordinates in the constructor too, and a given Molecule is not touched."""
+        spc = ARCSpecies(label='ether_a', smiles='COC', xyz=self.ether_xyz, keep_mol=True)
+        spc.determine_rotors()
+        self.assertEqual([rotor['pivots'] for rotor in spc.rotors_dict.values()], [[2, 6], [3, 6]])
+        self.assertEqual([atom.element.symbol for atom in spc.mol.atoms], list('HCCHHOHHH'))
+        mol = spc.mol.copy(deep=True)
+        self.assertIs(ARCSpecies(label='ether_b', mol=mol, xyz=self.ether_xyz, keep_mol=True).mol, mol)
+
     def test_the_key_of_a_ts(self):
         """The key of a TS is read and written if a graph is given, and has no effect if none is given."""
         for given in ({'smiles': 'C=O'}, {}):

@@ -4568,7 +4568,7 @@ class Scheduler(object):
         """
         Determine the most likely TS conformer.
         Save the resulting xyz as the ``.initial_xyz`` attribute of the TS Species.
-        Its graph and its rotors are cleared (see ``clear_ts_graph()``).
+        Its graph and its rotors are cleared (see ``clear_ts_graph()``). A graph that is kept must fit the chosen guess.
 
         A successful guess credits its method and every method listed in its ``method_sources``
         to the species' ``successful_methods``, deduplicated case-insensitively. A guess's method
@@ -4647,6 +4647,8 @@ class Scheduler(object):
                     self.species_dict[label].initial_xyz = tsg.opt_xyz
                     self.species_dict[label].final_xyz = None
                     self.clear_ts_graph(label)
+                    if self.species_dict[label].mol is not None:
+                        self.species_dict[label].mol_from_xyz(xyz=tsg.opt_xyz)
                     self.species_dict[label].ts_guesses_exhausted = False
                     paths_key, log_path = _ts_guess_path_provenance(tsg)
                     if paths_key and log_path:

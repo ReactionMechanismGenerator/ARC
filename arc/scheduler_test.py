@@ -7871,6 +7871,26 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertIs(sched.species_dict['TS0'].mol, mol)
 
     @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_kept_graph_of_a_ts_must_fit_the_chosen_guess(self, mock_run_job):
+        """A TS with keep_mol and a SMILES stops ARC if the elements of its graph are not in the order of the guess."""
+        ordered = str_to_xyz('C -0.60 -0.31 0.16\nC 0.56 0.28 -0.15\nO 1.73 -0.19 -0.22\n'
+                             'H -0.62 -1.37 0.41\nH -1.52 0.25 0.17\nH 0.45 1.34 -0.38')
+        order = [2, 0, 1, 3, 4, 5]
+        reordered = {key: tuple(ordered[key][i] for i in order) for key in ('symbols', 'isotopes', 'coords')}
+        for xyz, fits in ((ordered, True), (reordered, False)):
+            with self.subTest(fits=fits):
+                sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
+                ts = sched.species_dict['TS0']
+                ts.mol, ts.keep_mol = ARCSpecies(label='vinoxy', smiles='[CH2]C=O').mol, True
+                mol = ts.mol
+                if fits:
+                    sched.determine_most_likely_ts_conformer('TS0')
+                    self.assertIs(ts.mol, mol)
+                else:
+                    with self.assertRaisesRegex(SpeciesError, 'kept 2D graph of TS0 do not fit'):
+                        sched.determine_most_likely_ts_conformer('TS0')
+
+    @patch('arc.scheduler.Scheduler.run_job')
     def test_a_ts_switch_after_a_restart_keeps_a_graph_that_is_to_be_kept(self, mock_run_job):
         """A species with keep_mol has the same graph after a restart and a TS switch."""
         xyz = str_to_xyz(TS0_XYZ) if isinstance(TS0_XYZ, str) else TS0_XYZ

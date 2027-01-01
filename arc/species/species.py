@@ -605,7 +605,7 @@ class ARCSpecies(object):
                     if multiplicity is not None and number_of_radicals is None and not adjlist \
                             and self.mol.multiplicity != multiplicity:
                         self.reconcile_mol_multiplicity()
-            if regen_mol and not (self.mol is not None and self.keep_mol):
+            if regen_mol and not (mol is not None and self.keep_mol):
                 # Perceive molecule from xyz coordinates. This also populates the .mol attribute of the Species.
                 # It overrides self.mol generated from adjlist or smiles so xyz and mol will have the same atom order.
                 if self.final_xyz or self.initial_xyz or self.most_stable_conformer or self.conformers or self.ts_guesses:
