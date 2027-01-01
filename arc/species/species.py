@@ -15,6 +15,7 @@ from arc.common import (almost_equal_coords,
                         convert_list_index_0_to_1,
                         count_electrons,
                         dfs,
+                        get_atom_radius,
                         get_logger,
                         get_single_bond_length,
                         is_angle_linear,
@@ -54,6 +55,7 @@ from arc.species.converter import (check_isomorphism,
                                    str_to_xyz,
                                    translate_to_center_of_mass,
                                    xyz_from_data,
+                                   xyz_to_dmat,
                                    xyz_to_str,
                                    kabsch,
                                    )
@@ -3961,6 +3963,10 @@ SYMMETRY_MIN_PROMINENCE_FRACTION = 0.1
 
 SYMMETRY_MIN_RESOLUTION = 0.2
 
+XH3_MAX_BOND_LENGTH_SPREAD = 0.02
+XH3_MIN_PIVOT_MARGIN = 0.9
+XH3_MIN_CONTACT_MARGIN = 1.35
+
 
 def determine_rotor_symmetry(label: str,
                              pivots: list[int] | str,
@@ -3968,6 +3974,7 @@ def determine_rotor_symmetry(label: str,
                              energies: list | np.ndarray | None = None,
                              return_num_wells: bool = False,
                              log: bool = True,
+                             species: ARCSpecies | None = None,
                              ) -> tuple[int, float, int | None]:
     """
     Determine the rotor symmetry number from a potential energy scan.
@@ -3981,6 +3988,9 @@ def determine_rotor_symmetry(label: str,
     Only peaks and valleys whose topographic prominence (on the cyclic scan) is at least
     ``SYMMETRY_MIN_PROMINENCE_FRACTION`` of the scan's energy range are counted, so ripples of a relaxed scan
     do not count as peaks or valleys.
+    If ``species`` is given and one of the pivots is the heavy atom of an XH3 group with equivalent hydrogen atoms (see
+    ``has_equivalent_xh3_top()``), the value determined from the scan is constrained by ``constrain_xh3_symmetry()``.
+    The barrier and the number of wells are always those of the scan.
 
     Args:
         label (str): The species label (used for error messages).
@@ -3990,6 +4000,7 @@ def determine_rotor_symmetry(label: str,
         return_num_wells (bool, optional): Whether to also return the number of wells, ``True`` to return,
                                            default is ``False``.
         log (bool, optional): Whether to log info, error, and warning messages.
+        species (ARCSpecies, optional): The species the rotor belongs to. If not given, only the scan is considered.
 
     Raises:
         InputError: If both or none of the rotor_path and energy arguments are given,
@@ -4012,6 +4023,7 @@ def determine_rotor_symmetry(label: str,
         energies = parse_1d_scan_energies(log_file_path=rotor_path)[0]
 
     symmetry = None
+    is_xh3 = species is not None and has_equivalent_xh3_top(species=species, pivots=pivots)
     max_e = max(energies)
     if max_e > SYMMETRY_SECOND_CRITERION_MIN_BARRIER:
         tol = 0.10 * max_e  # tolerance for the second criterion
@@ -4057,10 +4069,13 @@ def determine_rotor_symmetry(label: str,
         if log:
             logger.error(f'Rotor of species {label} in pivots {pivots} does not have the same number '
                          f'of peaks ({len(peaks)}) and valleys ({len(valleys)}).')
+        symmetry = len(peaks)
+        if is_xh3:
+            symmetry = constrain_xh3_symmetry(symmetry, label=label, pivots=pivots, is_ts=species.is_ts, log=log)
         if return_num_wells:
-            return len(peaks), max_e, len(peaks)  # this works for CC(=O)[O]
+            return symmetry, max_e, len(peaks)
         else:
-            return len(peaks), max_e, None  # this works for CC(=O)[O]
+            return symmetry, max_e, None
     min_peak = min(peaks)
     max_peak = max(peaks)
     min_valley = min(valleys)
@@ -4083,7 +4098,10 @@ def determine_rotor_symmetry(label: str,
         # We declare this rotor as symmetric, and the symmetry number is the number of peaks (and valleys)
         symmetry = len(peaks)
         reason = 'number of peaks and valleys, all within the determined resolution criteria'
-    if log:
+    scan_symmetry = symmetry
+    if is_xh3:
+        symmetry = constrain_xh3_symmetry(symmetry, label=label, pivots=pivots, is_ts=species.is_ts, log=log)
+    if log and symmetry == scan_symmetry:
         if symmetry not in [1, 2, 3]:
             logger.info(f'Determined symmetry number {symmetry} for rotor of species {label} in pivots {pivots}; '
                         f'you should make sure this makes sense.')
@@ -4094,6 +4112,108 @@ def determine_rotor_symmetry(label: str,
         return symmetry, max_e, len(peaks)
     else:
         return symmetry, max_e, None
+
+
+def constrain_xh3_symmetry(scan_symmetry: int,
+                           label: str,
+                           pivots: list[int] | str,
+                           is_ts: bool = False,
+                           log: bool = True,
+                           ) -> int:
+    """
+    Constrain the symmetry number determined from a scan to the values possible for a rotating XH3 group with equivalent
+    hydrogen atoms: 3, or a multiple of 6 if the other side of the rotor is symmetric as well. Other values give 3.
+
+    Args:
+        scan_symmetry (int): The symmetry number determined from the scan.
+        label (str): The species label (used for logging).
+        pivots (list): The two atom indices representing the pivots (used for logging).
+        is_ts (bool, optional): Whether the species is a TS, for which replacing the value of the scan is a warning.
+        log (bool, optional): Whether to log that the value of the scan was replaced.
+
+    Returns:
+        int: The symmetry number.
+    """
+    if scan_symmetry == 3 or scan_symmetry > 0 and scan_symmetry % 6 == 0:
+        return scan_symmetry
+    if log:
+        log_function = logger.warning if is_ts else logger.info
+        log_function(f'Using a symmetry number of 3 for the rotor of {"TS" if is_ts else "species"} {label} in pivots '
+                     f'{pivots}, based on the three equivalent hydrogen atoms of its XH3 group. '
+                     f'The scan alone gives {scan_symmetry}.')
+    return 3
+
+
+def has_equivalent_xh3_top(species: ARCSpecies,
+                           pivots: list[int] | str,
+                           ) -> bool:
+    """
+    Determine whether one of the pivots of a rotor is the heavy atom of an XH3 group with equivalent hydrogen atoms.
+    Other than the second pivot, the heavy atom must be bonded to exactly three hydrogen atoms of the same isotope, and
+    none of them may be bonded to another atom.
+
+    In a TS, a hydrogen atom of the group might be reacting, so the geometry must also show that none is. The three X-H
+    bond lengths must be within ``XH3_MAX_BOND_LENGTH_SPREAD`` of each other, and the distance of each of the hydrogen
+    atoms from any atom outside the group must exceed the sum of their covalent radii by more than
+    ``XH3_MIN_PIVOT_MARGIN`` for the second pivot, and by more than ``XH3_MIN_CONTACT_MARGIN`` for all other atoms
+    (all in Angstrom).
+
+    Args:
+        species (ARCSpecies): The species the rotor belongs to.
+        pivots (list): The two atom indices representing the pivots, 1-indexed.
+
+    Returns:
+        bool: Whether there is such a group. ``False`` if it cannot be determined, e.g., if the 2D graph is missing,
+              if the geometry of a TS is missing, or if the geometry is incomplete.
+    """
+    mol, xyz = species.mol, species.final_xyz or species.initial_xyz
+    if mol is None or len(pivots) != 2 \
+            or not all(isinstance(pivot, (int, np.integer)) and 0 < pivot <= len(mol.atoms) for pivot in pivots):
+        return False
+    if xyz is None and species.is_ts or xyz is not None and not is_xyz_complete(xyz, len(mol.atoms)):
+        return False
+    dmat = xyz_to_dmat(xyz) if species.is_ts else None
+    for x_index, other_index in [(pivots[0] - 1, pivots[1] - 1), (pivots[1] - 1, pivots[0] - 1)]:
+        x_atom, other_atom = mol.atoms[x_index], mol.atoms[other_index]
+        top_atoms = [atom for atom in x_atom.edges if atom is not other_atom]
+        if other_atom not in x_atom.edges or x_atom.is_hydrogen() or len(top_atoms) != 3 \
+                or not all(atom.is_hydrogen() and len(atom.edges) == 1 for atom in top_atoms):
+            continue
+        h_indices = [mol.atoms.index(atom) for atom in top_atoms]
+        if len({atom.element.isotope for atom in top_atoms}) > 1 \
+                or xyz is not None and len({xyz['isotopes'][h_index] for h_index in h_indices}) > 1:
+            continue
+        if dmat is None:
+            return True
+        bond_lengths = [dmat[x_index][h_index] for h_index in h_indices]
+        if max(bond_lengths) - min(bond_lengths) > XH3_MAX_BOND_LENGTH_SPREAD:
+            continue
+        radii = [get_atom_radius(symbol) for symbol in xyz['symbols']]
+        margins = {i: XH3_MIN_PIVOT_MARGIN if i == other_index else XH3_MIN_CONTACT_MARGIN
+                   for i in range(len(mol.atoms)) if i not in h_indices + [x_index]}
+        if all(radii[i] is not None and dmat[h_index][i] > radii[h_index] + radii[i] + margin
+               for h_index in h_indices for i, margin in margins.items()):
+            return True
+    return False
+
+
+def is_xyz_complete(xyz: dict,
+                    number_of_atoms: int,
+                    ) -> bool:
+    """
+    Check that an xyz dictionary has a symbol, an isotope, and three coordinates for each atom.
+
+    Args:
+        xyz (dict): The coordinates.
+        number_of_atoms (int): The expected number of atoms.
+
+    Returns:
+        bool: Whether the xyz dictionary is complete.
+    """
+    return isinstance(xyz, dict) \
+        and all(isinstance(xyz.get(key), (list, tuple)) and len(xyz[key]) == number_of_atoms
+                for key in ('symbols', 'isotopes', 'coords')) \
+        and all(isinstance(coord, (list, tuple)) and len(coord) == 3 for coord in xyz['coords'])
 
 
 def cyclic_prominence(values: list | np.ndarray,

@@ -59,12 +59,13 @@ from arc.species.species import (REACTIVE_RING_INVALIDATION_REASON,
                                  determine_rotor_type,
                                  dict_repr_is_authoritative,
                                  lift_legacy_extension_keys,
+                                 has_equivalent_xh3_top,
                                  process_run_time,
                                  rmg_mol_from_dict_repr,
                                  rmg_mol_to_dict_repr,
                                  split_mol,
                                  )
-from arc.species.vectors import set_vector_length
+from arc.species.vectors import calculate_distance, set_vector_length, unit_vector
 
 
 T3_EXTENSION = {'key': 12, 'qm_label': 's12_CH3', 'rmg_label': {0: '[CH3](15)'}, 'thermo_method': 'GAV',
@@ -2507,6 +2508,156 @@ H      -1.67091600   -1.35164600   -0.93286400"""
                                                                       return_num_wells=True, log=False)
                     self.assertEqual(symmetry, expected_symmetry)
                     self.assertEqual(num_wells, 2)
+
+    def test_rotor_symmetry_xh3_top(self):
+        """Test that a rotating XH3 group with equivalent hydrogen atoms gets a symmetry number that is a multiple of 3.
+
+        The scan is of the CH3 rotor of the OH + C3H8 H abstraction TS, where the OH group moved to another conformer
+        during the first 120 degrees and did not return, so the wells and the peaks differ.
+        """
+        energies = [0.0, 0.49, 1.88, 4.0, 6.53, 9.1, 11.24, 12.55, 12.74, 11.78, 9.85, 7.32, 4.74, 2.6, 1.26, 0.89,
+                    1.57, 3.19, 5.52, 8.2, 10.78, 12.79, 13.84, 13.72, 12.45, 9.91, 7.38, 4.79, 2.64, 1.27, 0.89, 1.56,
+                    3.17, 5.49, 8.16, 10.73, 12.75, 13.83, 13.73, 12.48, 10.33, 7.32, 4.73, 2.58, 1.23, 0.9]
+        ts_xyz = """O      -2.13113400   -0.46851000   -0.19707100
+H      -1.09401300    0.44702500   -0.01068300
+H      -2.05472800   -0.92212100    0.65428900
+C      -0.14350900    1.08731700    0.27760400
+C       1.07352900    0.45340800   -0.35433800
+C       1.33486500   -0.96036500    0.14734800
+H      -0.37843900    2.08120600   -0.10312100
+H      -0.10852300    1.09761200    1.36819100
+H       1.94341400    1.08605800   -0.14436500
+H       0.95569400    0.44476300   -1.44043200
+H       0.49177500   -1.61130000   -0.09236800
+H       1.47534200   -0.97181400    1.23113200
+H       2.22924200   -1.38551700   -0.30976000"""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, xyz=ts_xyz)
+        ts.final_xyz = str_to_xyz(ts_xyz)
+        ts.mol_from_xyz(xyz=ts.final_xyz)
+        for species, pivots, expected_symmetry in [(None, [5, 6], 1),
+                                                   (ts, [5, 6], 3),
+                                                   (ts, [6, 5], 3),
+                                                   (ts, [4, 5], 1)]:
+            with self.subTest(species=species, pivots=pivots):
+                symmetry, max_e, num_wells = determine_rotor_symmetry(label='TS0', pivots=pivots, energies=energies,
+                                                                      return_num_wells=True, log=False, species=species)
+                self.assertEqual(symmetry, expected_symmetry)
+                self.assertAlmostEqual(max_e, 13.84)
+                self.assertEqual(num_wells, 3)
+
+        with self.assertLogs('arc', level='WARNING') as logs:
+            determine_rotor_symmetry(label='TS0', pivots=[5, 6], energies=energies, species=ts)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('TS TS0 in pivots [5, 6]', logs.output[0])
+        self.assertIn('The scan alone gives 1.', logs.output[0])
+
+        angles = np.radians(np.arange(0, 361, 5))
+        ethane, ethanol = ARCSpecies(label='C2H6', smiles='CC'), ARCSpecies(label='ethanol', smiles='CCO')
+        toluene = ARCSpecies(label='toluene', smiles='Cc1ccccc1')
+        pivots = next(rotor['pivots'] for rotor in find_internal_rotors(toluene.mol))
+        for species, pivots, fold, expected_symmetry in [(ethane, [1, 2], 3, 3),
+                                                         (ethane, [1, 2], 9, 3),
+                                                         (ethanol, [1, 2], 2, 3),
+                                                         (toluene, pivots, 6, 6),
+                                                         (toluene, pivots, 12, 12)]:
+            with self.subTest(species=species.label, fold=fold):
+                energies = 5 * (1 - np.cos(fold * angles))
+                self.assertEqual(determine_rotor_symmetry(label=species.label, pivots=pivots, log=False,
+                                                          energies=energies)[0], fold)
+                self.assertEqual(determine_rotor_symmetry(label=species.label, pivots=pivots, log=False,
+                                                          energies=energies, species=species)[0], expected_symmetry)
+
+        uneven = [0.0, 5.0, 5.0, 0.0, 6.0, 0.0, 4.0]
+        self.assertEqual(determine_rotor_symmetry(label='C2H6', pivots=[1, 2], energies=uneven, log=False)[0], 2)
+        with self.assertLogs('arc', level='INFO') as logs:
+            self.assertEqual(determine_rotor_symmetry(label='C2H6', pivots=[1, 2], energies=uneven,
+                                                      species=ethane)[0], 3)
+        self.assertIn('INFO:arc:Using a symmetry number of 3 for the rotor of species C2H6 in pivots [1, 2], based on '
+                      'the three equivalent hydrogen atoms of its XH3 group. The scan alone gives 2.', logs.output)
+
+    def test_has_equivalent_xh3_top(self):
+        """Test identifying an XH3 group with three equivalent hydrogen atoms at either end of a rotor."""
+        for smiles, expected in [('CC', True), ('CO', True), ('C[NH3+]', True), ('FCCF', False), ('FCO', False),
+                                 ('C[CH2]', True), ('[CH2]CO', False)]:
+            species = ARCSpecies(label='spc', smiles=smiles, charge=1 if '+' in smiles else 0)
+            pivots = [1, 2]
+            with self.subTest(smiles=smiles):
+                self.assertEqual(has_equivalent_xh3_top(species=species, pivots=pivots), expected)
+                self.assertEqual(has_equivalent_xh3_top(species=species, pivots=pivots[::-1]), expected)
+
+        ethanol = ARCSpecies(label='ethanol', smiles='CCO')
+        self.assertTrue(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+        self.assertTrue(has_equivalent_xh3_top(species=ethanol, pivots=list(np.array([1, 2]))))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[2, 3]))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 3]))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[[1, 2], [2, 3]]))
+        xyz = ethanol.get_xyz()
+        h_index = next(i for i, atom in enumerate(ethanol.mol.atoms)
+                       if atom.is_hydrogen() and ethanol.mol.atoms[0] in atom.edges)
+        ethanol.final_xyz = dict(xyz, isotopes=tuple(2 if i == h_index else isotope
+                                                     for i, isotope in enumerate(xyz['isotopes'])))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+        incomplete_xyzs = [{key: value for key, value in xyz.items() if key != 'isotopes'},
+                           {**xyz, 'isotopes': None},
+                           {**xyz, 'coords': xyz['coords'][:-1]},
+                           {**xyz, 'coords': tuple(coord[:2] for coord in xyz['coords'])}]
+        for is_ts in [False, True]:
+            ethanol.is_ts = is_ts
+            ethanol.final_xyz = xyz
+            self.assertTrue(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+            for incomplete_xyz in incomplete_xyzs:
+                ethanol.final_xyz = incomplete_xyz
+                with self.subTest(is_ts=is_ts, xyz=incomplete_xyz):
+                    self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+        ethanol.final_xyz, ethanol.mol = xyz, None
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+
+    def test_has_equivalent_xh3_top_in_a_ts(self):
+        """Test that an XH3 group of a TS is not considered to be equivalent if one of its hydrogen atoms is reacting.
+
+        The 2D graph is that of the reactants, in which the reacting hydrogen atom is an ordinary methyl hydrogen.
+        An attacking atom is placed on the extension of a C-H bond of fluoroethane, which is stretched or not.
+        """
+        fluoroethane = ARCSpecies(label='C2H5F', smiles='CCF')
+        xyz = fluoroethane.get_xyz()
+        coords = np.array(xyz['coords'])
+        h_index = next(i for i, atom in enumerate(fluoroethane.mol.atoms)
+                       if atom.is_hydrogen() and fluoroethane.mol.atoms[0] in atom.edges)
+        direction = np.array(unit_vector(coords[h_index] - coords[0]))
+        adjlist = f'multiplicity 2\n{fluoroethane.mol.to_adjacency_list().strip()}\n9 X u1 p3 c0\n'
+        for symbol, distance, c_h_stretch, expected in [('F', 1.80, 0.010, False),
+                                                        ('F', 1.90, 0.015, False),
+                                                        ('F', 1.79, 0.029, False),
+                                                        ('F', 2.18, 0.0, False),
+                                                        ('F', 2.28, 0.0, True),
+                                                        ('Cl', 1.45, 0.3, False),
+                                                        ('Cl', 2.25, 0.025, False),
+                                                        ('Cl', 2.63, 0.0, False),
+                                                        ('Cl', 2.73, 0.0, True),
+                                                        ('Cl', 4.0, 0.015, True),
+                                                        ('Cl', 4.0, 0.025, False)]:
+            with self.subTest(symbol=symbol, distance=distance, c_h_stretch=c_h_stretch):
+                new_coords = coords.copy()
+                new_coords[h_index] += c_h_stretch * direction
+                attacker = new_coords[h_index] + distance * direction
+                ts = ARCSpecies(label='TS', is_ts=True, multiplicity=2)
+                ts.mol = Molecule().from_adjacency_list(adjlist.replace('X', symbol))
+                self.assertFalse(has_equivalent_xh3_top(species=ts, pivots=[1, 2]))
+                ts.final_xyz = xyz_from_data(coords=np.vstack([new_coords, attacker]),
+                                             symbols=xyz['symbols'] + (symbol,))
+                self.assertEqual(has_equivalent_xh3_top(species=ts, pivots=[1, 2]), expected)
+
+        axis = np.array(unit_vector(coords[1] - coords[0]))
+        perpendicular = np.array(unit_vector(direction - np.dot(direction, axis) * axis))
+        c_h_length = calculate_distance(coords=xyz, atoms=[0, h_index])
+        fluoroethane.is_ts = True
+        for h_c_c_angle, expected in [(90, False), (103, True)]:
+            with self.subTest(h_c_c_angle=h_c_c_angle):
+                angle = np.radians(h_c_c_angle)
+                new_coords = coords.copy()
+                new_coords[h_index] = coords[0] + c_h_length * (np.cos(angle) * axis + np.sin(angle) * perpendicular)
+                fluoroethane.final_xyz = xyz_from_data(coords=new_coords, symbols=xyz['symbols'])
+                self.assertEqual(has_equivalent_xh3_top(species=fluoroethane, pivots=[1, 2]), expected)
 
     def test_cyclic_prominence(self):
         """Test the topographic prominence of the local maxima of a cyclic sequence."""
