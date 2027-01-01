@@ -6,6 +6,7 @@ This module contains unit tests for the arc.scheduler module
 """
 
 import logging
+import math
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -4358,6 +4359,40 @@ class TestScanSoftwareStamp(unittest.TestCase):
         self.assertEqual(rotor['scan_software'], 'orca')
         self.assertEqual(rotor['scan_path'], '/fake/scan.out')
         self.assertFalse(rotor['success'])
+
+    def test_check_scan_considers_the_structure_for_the_symmetry(self):
+        """Test that a methyl rotor gets a symmetry number of 3 although its (directed) scan has wells that differ."""
+        angles = [8.0 * i for i in range(46)]
+        energies = [5 * (1 - math.cos(math.radians(3 * angle))) + (1.0 if 60 < angle < 300 else 0.0)
+                    for angle in angles]
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        sched = MagicMock()
+        sched.species_dict = {'ethanol': spc}
+        sched.project_directory = '/fake/project'
+        job = MagicMock()
+        job.job_status = [None, {'status': 'done', 'error': None}]
+        job.rotor_index = 0
+        job.torsions = [[0, 1, 2, 3]]
+        job.is_ts = False
+        job.species_label = 'ethanol'
+        job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'N2O3.out')
+        for directed in [False, True]:
+            rotor = {**self._rotor(), 'pivots': [1, 2]}
+            spc.rotors_dict = {0: rotor}
+            with self.subTest(directed=directed), \
+                 patch('arc.scheduler.parser.parse_1d_scan_energies_from_specific_angle',
+                       return_value=(energies, angles)), \
+                 patch('arc.scheduler.calculate_dihedral_angle', return_value=0.0), \
+                 patch('arc.scheduler.scan_quality_check', return_value=(False, '', '', {})), \
+                 patch('arc.scheduler.plotter.plot_1d_rotor_scan'), \
+                 patch('arc.species.species.parse_1d_scan_energies', return_value=(energies, angles)):
+                if directed:
+                    Scheduler.check_directed_scan(sched, label='ethanol', pivots=[1, 2], scan=[4, 1, 2, 3],
+                                                  energies=energies)
+                else:
+                    Scheduler.check_scan_job(sched, label='ethanol', job=job)
+                self.assertTrue(rotor['success'])
+                self.assertEqual(rotor['symmetry'], 3)
 
 
 class TestSchedulerReactionChargeBalance(unittest.TestCase):
