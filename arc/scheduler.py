@@ -5396,6 +5396,8 @@ class Scheduler(object):
         self.output[label]['paths']['sp'] = sp_path
         if self.sp_level is not None and 'ccsd' in self.sp_level.method:
             self.species_dict[label].t1 = parser.parse_t1(self.output[label]['paths']['sp'])
+        else:
+            self.species_dict[label].t1 = None
         self.species_dict[label].e_elect = parser.parse_e_elect(self.output[label]['paths']['sp'])
         self.species_dict[label].sp_level = get_level_name(level) if level is not None else None
         self.check_spin_contamination(label=label, sp_path=self.output[label]['paths']['sp'])
