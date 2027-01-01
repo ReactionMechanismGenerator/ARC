@@ -679,6 +679,20 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
     return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
 
 
+def is_refused_directed_scan(rotor: dict) -> bool:
+    """
+    Whether the directed scan of a rotor was not sent, since its program does not run scans of its type.
+
+    Args:
+        rotor (dict): A ``rotors_dict`` entry.
+
+    Returns:
+        bool: Whether the scan was refused.
+    """
+    return rotor.get('success') is False and (rotor.get('invalidation_reason') or '').endswith(
+        f' does not run {rotor.get("directed_scan_type")} scans')
+
+
 class Scheduler(object):
     """
     ARC's Scheduler class. Creates jobs, submits, checks status, troubleshoots.
@@ -1307,8 +1321,9 @@ class Scheduler(object):
         Whether the restart loop still owes ``species`` a rotor scan spawn.
 
         A rotor is owed if it was never scanned (no result and no scan_path, e.g., added to restart.yml by hand)
-        and no pipe worker currently holds it, or, if ``include_failed``, if its scan failed without an
-        invalidation reason. IRC endpoint species (non-TS species with an ``irc_label``) are never owed a scan.
+        and no pipe worker currently holds it, if its directed scan was refused and the program runs its type now, or,
+        if ``include_failed``, if its scan failed without an invalidation reason. IRC endpoint species (non-TS species
+        with an ``irc_label``) are never owed a scan.
 
         Args:
             species (ARCSpecies): The species being restarted.
@@ -1323,6 +1338,8 @@ class Scheduler(object):
         return any((include_failed and rotor_dict['success'] is False and not rotor_dict['invalidation_reason'])
                    or (rotor_dict['success'] is None and not rotor_dict['scan_path']
                        and not self.rotor_scan_owed_to_a_pipe_run(species, rotor_index))
+                   or (is_refused_directed_scan(rotor_dict) and self.get_program_without_scan_type(
+                       species.label, rotor_dict['directed_scan_type']) is None)
                    for rotor_index, rotor_dict in species.rotors_dict.items())
 
     def rotor_scan_owed_to_a_pipe_run(self, species: ARCSpecies, rotor_index: int) -> bool:
@@ -2932,7 +2949,9 @@ class Scheduler(object):
         angles and results are emptied first, since they can belong to another geometry. So if a restart finds no job
         of a continuous scan, the whole scan begins again.
         A directed scan whose type its program does not run is not sent, and its rotor is invalidated with an error.
-        ``check_directed_rotors()`` does not see it if the rotor had a result when ARC started.
+        ``check_directed_rotors()`` does not see it if the rotor had a result when ARC started. Such a rotor is judged
+        again each time, so its scan is sent once the program runs its type.
+        The path and the reason of an earlier scan are dropped before a directed scan is sent or refused.
 
         Args:
             label (str): The species label.
@@ -2953,7 +2972,8 @@ class Scheduler(object):
                 # [previous converged, lower conformer] success = None, and scan_path (previous scan) is file
                 # [not a torsion] success = False, and scan_path = ''
                 if rotor['success'] is not None:
-                    if rotor['scan_path'] and not os.path.isfile(rotor['scan_path']):
+                    if rotor['scan_path'] and not os.path.isfile(rotor['scan_path']) \
+                            or is_refused_directed_scan(rotor):
                         # For some reason the output file does not exist.
                         rotor['success'] = None
                     else:
@@ -2976,6 +2996,7 @@ class Scheduler(object):
 
                 if directed_scan_type != 'ess':
                     # This is a directed scan.
+                    rotor.update(scan_path='', invalidation_reason='')
                     software = self.get_program_without_scan_type(label, directed_scan_type)
                     if software is not None:
                         rotor['success'] = False

@@ -81,7 +81,7 @@ from arc.species.conformers import find_internal_rotors
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 from arc.species.vectors import calculate_dihedral_angle
-from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED
+from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED, get_harmonic_fallback_torsions
 from arc.utils.delete import main as delete_main
 
 
@@ -14288,6 +14288,78 @@ class TestDirectedScanPairs(unittest.TestCase):
                 self.assertEqual(messages, list() if works else [
                     f'Not scanning the rotor of spc_cont_opt with pivots {rotor["pivots"]}, since orca does not run '
                     f'cont_opt scans.' for rotor in rotors.values()])
+
+    def test_a_refused_scan_is_judged_again_at_each_restart(self):
+        """A refused scan is sent once its program is corrected, and is refused again with an error until then."""
+        for reset, restart in itertools.product((False, True), ('orca', 'gaussian')):
+            with self.subTest(reset=reset, restart=restart):
+                def prepare(spc):
+                    """Give each rotor of the species a failed scan."""
+                    spc.determine_rotors()
+                    for rotor in spc.rotors_dict.values():
+                        rotor.update({'success': False, 'scan_path': __file__ if reset else 'lost.log'})
+
+                def load(spc):
+                    """Give the species the rotors of the run before."""
+                    spc.directed_rotors, spc.rotors_dict = refused.directed_rotors, copy.deepcopy(refused.rotors_dict)
+                    spc.number_of_rotors = refused.number_of_rotors
+
+                self.start('orca', 'cont_opt', prepare=prepare)
+                refused = self.scheduler.species_dict['spc_cont_opt']
+                if reset:
+                    self.scheduler.reset_rotors('spc_cont_opt')
+                self.scheduler.run_scan_jobs('spc_cont_opt')
+                self.assertEqual([rotor['success'] for rotor in refused.rotors_dict.values()], [False] * 2)
+                self.start(restart, 'cont_opt', prepare=load)
+                with patch.object(Scheduler, 'run_job') as run_job, self.assertLogs('arc', level='INFO') as captured:
+                    logging.getLogger('arc').info('start')
+                    self.scheduler.run_scan_jobs('spc_cont_opt')
+                works = restart == 'gaussian'
+                self.assertEqual([call.kwargs['job_type'] for call in run_job.call_args_list],
+                                 ['directed_scan'] * 2 if works else list())
+                self.assertEqual(len([record for record in captured.records if record.levelno == logging.ERROR]),
+                                 0 if works else 2)
+                reason = '' if works else 'orca does not run cont_opt scans'
+                self.assertEqual([(rotor['success'], rotor['scan_path'], rotor['invalidation_reason'])
+                                  for rotor in self.scheduler.species_dict['spc_cont_opt'].rotors_dict.values()],
+                                 [(None if works else False, '', reason)] * 2)
+
+    def test_a_scan_that_ended_keeps_no_reason_of_a_refusal(self):
+        """After all points of a scan that was refused before, its rotor is listed with the cause of a directed scan."""
+        def prepare(spc):
+            """Give each rotor of the species the values of a refused scan whose file was lost."""
+            spc.determine_rotors()
+            for rotor in spc.rotors_dict.values():
+                rotor.update({'success': False, 'scan_path': 'lost.log',
+                              'invalidation_reason': 'orca does not run cont_opt scans'})
+
+        self.start('gaussian', 'cont_opt', prepare=prepare)
+        with patch.object(Scheduler, 'run_job'):
+            self.scheduler.run_scan_jobs('spc_cont_opt')
+        spc = self.scheduler.species_dict['spc_cont_opt']
+        self.assertEqual([(entry['cause'], entry['reason']) for entry in get_harmonic_fallback_torsions(spc)],
+                         [('scan not completed', '')] * 2)
+        spc.rotors_dict[0]['original_dihedrals'] = [180.0]
+        spc.rotors_dict[0]['directed_scan'] = {
+            (f'{-180.0 + 8 * i:.2f}',): {'energy': 1.0 + i % 15, 'xyz': None, 'is_isomorphic': True, 'trsh': list()}
+            for i in range(45)}
+        with patch('arc.plotter.plot_1d_rotor_scan'):
+            self.scheduler.process_directed_scans('spc_cont_opt', 0)
+        self.assertEqual([(entry['cause'], entry['reason']) for entry in get_harmonic_fallback_torsions(spc)],
+                         [('directed scan (not used as a hindered rotor)', ''), ('scan not completed', '')])
+
+    def test_a_converged_species_gets_a_refused_scan_after_a_correction(self):
+        """A restart of a converged species sends a scan that was refused, if the program runs its type now."""
+        for software, job_types in (('gaussian', ['directed_scan'] * 2), ('orca', list())):
+            with self.subTest(software=software):
+                def method(_, scan_type, **kwargs):
+                    """Start with this program."""
+                    return self.start(software, scan_type, **kwargs)
+
+                run_job = self.restart_converged(method, False, '', edit=lambda spc: [rotor.update(
+                    {'invalidation_reason': 'orca does not run cont_opt scans'}) for rotor in spc.rotors_dict.values()])
+                self.assertEqual([call.kwargs['job_type'] for call in run_job.call_args_list
+                                  if call.kwargs['label'] == 'spc_cont_opt'], job_types)
 
     def restart_converged(self, method, success, scan_path, edit=None):
         """
