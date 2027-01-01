@@ -38,6 +38,7 @@ from arc.job.trsh import trsh_job_on_server, trsh_job_queue
 from arc.job.ssh import SSHClient, queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client, get_default_pool
 from arc.job.trsh import determine_ess_status
+from arc.job.trsh.base import DEFAULT_SERVER_NODE_MEMORY_GB
 from arc.species.vectors import calculate_dihedral_angle
 
 if TYPE_CHECKING:
@@ -756,6 +757,8 @@ class JobAdapter(ABC):
     def set_cpu_and_mem(self):
         """
         Set cpu and memory based on ESS and cluster software.
+        A job troubleshooted for memory, on a server that does not define its node memory, is capped as for a node of
+        ``DEFAULT_SERVER_NODE_MEMORY_GB``.
         This is not an abstract method and should not be overwritten.
         """
         max_cpu = servers[self.server].get('cpus', None) if self.server is not None else 8  # Max cpus per node on server
@@ -765,6 +768,8 @@ class JobAdapter(ABC):
             job_cpu_cores = max_cpu
         self.cpu_cores = self.cpu_cores or job_cpu_cores
         max_mem = servers[self.server].get('memory', None) if self.server is not None else 32.0  # Max memory per node in GB.
+        if max_mem is None and 'memory' in (self.ess_trsh_methods or list()):
+            max_mem = DEFAULT_SERVER_NODE_MEMORY_GB
         job_max_server_node_memory_allocation = default_job_settings.get('job_max_server_node_memory_allocation', 0.95)
         if max_mem is not None and self.job_memory_gb >= max_mem * job_max_server_node_memory_allocation:
             logger.warning(f'The memory for job {self.job_name} using {self.job_adapter} ({self.job_memory_gb} GB) '
@@ -775,6 +780,16 @@ class JobAdapter(ABC):
             self.job_status[1]['keywords'].append('max_total_job_memory')  # Useful info when troubleshooting.
         else:
             total_submit_script_memory_mib = submit_script_memory_mib(self.job_memory_gb)
+        self.set_submit_script_memory(total_submit_script_memory_mib)
+        self.set_input_file_memory()
+
+    def set_submit_script_memory(self, total_submit_script_memory_mib: int) -> None:
+        """
+        Set the memory of the submit script from a total memory in MiB, in the form the cluster software requests.
+
+        Args:
+            total_submit_script_memory_mib (int): The total memory in MiB.
+        """
         self.submit_script_memory_mib = total_submit_script_memory_mib
         # Determine amount of memory in submit script based on cluster job scheduling system.
         cluster_software = servers[self.server].get('cluster_soft').lower() if self.server is not None else None
@@ -790,7 +805,6 @@ class JobAdapter(ABC):
             # In Slurm, "#SBATCH --mem-per-cpu=2000" is a per-core request, so
             # we divide ARC's total MiB budget across the requested cores.
             self.submit_script_memory = math.ceil(total_submit_script_memory_mib / self.cpu_cores)
-        self.set_input_file_memory()
 
     def as_dict(self) -> dict:
         """

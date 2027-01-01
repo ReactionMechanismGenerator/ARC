@@ -22,6 +22,7 @@ from arc.common import (NUMBER_BY_SYMBOL, MASS_BY_SYMBOL, SYMBOL_BY_NUMBER,
                         almost_equal_lists,
                         calc_rmsd,
                         distance_matrix,
+                        get_angle_in_180_range,
                         get_atom_radius,
                         get_logger,
                         is_str_float,
@@ -31,6 +32,7 @@ from arc.exceptions import AtomTypeError, ConverterError, InputError, Sanitizati
 from arc.molecule.molecule import Atom, Bond, Molecule
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.species.perceive import perceive_molecule_from_xyz
+from arc.species.vectors import calculate_param
 from arc.species.zmat import (KEY_FROM_LEN,
                               _compare_zmats,
                               get_all_neighbors,
@@ -2044,14 +2046,28 @@ def cluster_confs_by_rmsd(xyzs: Iterable[dict[str, tuple]],
 
 def ics_to_scan_constraints(ics: list,
                             software: str | None = 'gaussian',
+                            xyz: dict | None = None,
                             ) -> str:
     """
     A helper function for converting internal coordinate (ic) info
     into a str block which can be read as scan constraints by ESS.
 
+    For Gaussian, each internal coordinate is a ``B``, ``A`` or ``D`` line of the ModRedundant input that ends with
+    ``F``, which freezes it at its value in the input geometry. For Q-Chem, each internal coordinate is a ``stre``,
+    ``bend`` or ``tors`` line of the ``CONSTRAINT`` section of ``$opt``, which holds it at its value in ``xyz``:
+    a distance in Angstroms to four decimals, an angle and a dihedral angle in degrees to two decimals, a dihedral
+    angle in the range from -180 to 180 degrees. The atom indices are 1-indexed, as given. A Q-Chem internal
+    coordinate must be a flat list of two, three or four distinct atom indices of ``xyz``, whose value in ``xyz`` is
+    finite (a dihedral angle about three collinear atoms is not).
+
     Args:
-        ics (list): A list of internal coordinates (ic, stored as lists of atom indices).
+        ics (list): A list of internal coordinates (ic, stored as lists of 1-indexed atom indices).
         software (str, optional): The electronic structure software.
+        xyz (dict, optional): The geometry whose values the internal coordinates are held at, required for Q-Chem.
+
+    Raises:
+        NotImplementedError: If the software is neither Gaussian nor Q-Chem.
+        InputError: If the software is Q-Chem, and ``xyz`` is not given or an internal coordinate is invalid.
 
     Returns:
         str: A str block can be read as scan constraints by ESS.
@@ -2066,6 +2082,28 @@ def ics_to_scan_constraints(ics: list,
             elif len(ic) == 4:
                 scan_trsh += 'D '
             scan_trsh += ''.join([str(num) + ' ' for num in ic]) + 'F\n'
+    elif software == 'qchem':
+        if xyz is None:
+            raise InputError('The geometry is required to hold internal coordinates at their values in Q-Chem.')
+        number_of_atoms = len(xyz['coords'])
+        for ic in ics:
+            if not isinstance(ic, (list, tuple)) or len(ic) not in (2, 3, 4) \
+                    or any(isinstance(num, bool) or not isinstance(num, (int, np.integer))
+                           or not 1 <= num <= number_of_atoms for num in ic) \
+                    or len(set(ic)) != len(ic):
+                raise InputError(f'Cannot hold the internal coordinate {ic} in Q-Chem: it must be two, three or four '
+                                 f'distinct atom indices from 1 to {number_of_atoms}.')
+            value = calculate_param(coords=xyz, atoms=list(ic), index=1)
+            if not math.isfinite(value):
+                raise InputError(f'Cannot hold the internal coordinate {ic} in Q-Chem: its value is not defined '
+                                 f'in the geometry.')
+            atoms = ' '.join(str(num) for num in ic)
+            if len(ic) == 2:
+                scan_trsh += f'stre {atoms} {value:.4f}\n'
+            elif len(ic) == 3:
+                scan_trsh += f'bend {atoms} {value:.2f}\n'
+            else:
+                scan_trsh += f'tors {atoms} {get_angle_in_180_range(value, round_to=None):.2f}\n'
     else:
         raise NotImplementedError(f'Given software {software} is not implemented '
                                   f'for ics_to_scan_constraints().')
