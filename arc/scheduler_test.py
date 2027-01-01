@@ -8042,25 +8042,18 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
     @patch('arc.scheduler.Scheduler.run_scan_jobs')
     @patch('arc.scheduler.Scheduler.run_job')
-    def test_a_ts_whose_graph_is_not_valid_gets_a_warning(self, mock_run_job, mock_run_scan_jobs):
-        """A TS with no valid graph has the rotors of the graph of its distances, and one warning says so."""
-        h_shift = str_to_xyz("""C      -0.42159400    0.55067600    0.00373900
-                                N      -1.13317000   -0.42198000    0.02446900
-                                H      -0.32685800    1.63865800   -0.02146200
-                                O       1.12707500   -0.12845300   -0.10804700
-                                H       0.16463200   -0.89039300   -0.04037400
-                                H       1.60738200   -0.07083400    0.73249900""")
-        vinoxy = str_to_xyz('C -0.60 -0.31 0.16\nC 0.56 0.28 -0.15\nO 1.73 -0.19 -0.22\n'
-                            'H -0.62 -1.37 0.41\nH -1.52 0.25 0.17\nH 0.45 1.34 -0.38')
-        for xyz, multiplicity, pivots, count in ((h_shift, 1, [[1, 4]], 1), (vinoxy, 2, [], 0)):
-            with self.subTest(pivots=pivots):
-                sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
-                sched.species_dict['TS0'].multiplicity = multiplicity
-                with self.assertLogs('arc', level='INFO') as logs:
-                    self.assertEqual(self.get_ts_pivots_after_opt(sched, xyz), pivots)
-                    sched.switch_ts('TS0')
-                self.assertEqual(len([record for record in logs.records if record.levelno == logging.WARNING
-                                      and '2D graph of TS0 is not a valid' in record.getMessage()]), count)
+    def test_a_ts_whose_graph_is_not_valid_has_rotors(self, mock_run_job, mock_run_scan_jobs):
+        """A TS with no valid graph has the rotors of the graph of its distances, and no warning shows for it."""
+        h_shift = str_to_xyz('C -0.421594 0.550676 0.003739\nN -1.13317 -0.42198 0.024469\n'
+                             'H -0.326858 1.638658 -0.021462\nO 1.127075 -0.128453 -0.108047\n'
+                             'H 0.164632 -0.890393 -0.040374\nH 1.607382 -0.070834 0.732499')
+        sched = self.get_scheduler_of_two_ts_guesses(h_shift, h_shift)
+        sched.species_dict['TS0'].multiplicity = 1
+        with self.assertLogs('arc', level='INFO') as logs:
+            self.assertEqual(self.get_ts_pivots_after_opt(sched, h_shift), [[1, 4]])
+            sched.switch_ts('TS0')
+        self.assertEqual([record.getMessage() for record in logs.records if record.levelno == logging.WARNING
+                          and 'graph of TS0' in record.getMessage()], list())
 
     @patch('arc.scheduler.Scheduler.run_scan_jobs')
     @patch('arc.scheduler.Scheduler.run_job')
@@ -8078,6 +8071,19 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         messages = [record.getMessage() for record in logs.records if 'rotors of TS0' in record.getMessage()]
         self.assertEqual(len(messages), 1)
         self.assertIn('Could not compare the rotors of TS0', messages[0])
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_ts_whose_optimized_geometry_has_no_graph_gets_a_warning(self, mock_run_job):
+        """A warning says that the rotors were not compared if no graph is perceived from the optimized geometry."""
+        ethyl = str_to_xyz('C -0.69 0 0\nC 0.79 0 0\nH -1.11 0.99 -0.27\nH -1.11 -0.74 -0.70\n'
+                           'H 1.37 0.93 0.04\nH 1.35 -0.94 0.03\nH -1.10 -0.26 1.00')
+        sched = self.get_scheduler_of_two_ts_guesses(ethyl, ethyl)
+        sched.species_dict['TS0'].mol_from_xyz()
+        with patch('arc.species.species.perceive_molecule_from_xyz', return_value=None), \
+                self.assertLogs('arc', level='WARNING') as logs:
+            sched.warn_if_ts_rotors_changed('TS0')
+        self.assertEqual(len([record for record in logs.records if record.levelno == logging.WARNING
+                              and 'Could not compare the rotors of TS0' in record.getMessage()]), 1)
 
     @patch('arc.scheduler.Scheduler.run_scan_jobs')
     @patch('arc.scheduler.Scheduler.run_job')
