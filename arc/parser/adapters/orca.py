@@ -1140,7 +1140,7 @@ _ORCA_CONSTRAINT_COORDINATES: dict[str, tuple[str, int]] = {
 
 
 def parse_orca_constraints(file_path: str) -> list[dict]:
-    """Parse held-fixed constraints from an ORCA input deck (best-effort).
+    """Parse held-fixed constraints from an ORCA input deck or log (best-effort).
 
     Recognises the standard ORCA ``%geom Constraints`` block::
 
@@ -1152,12 +1152,14 @@ def parse_orca_constraints(file_path: str) -> list[dict]:
         end
 
     Notes / known limitations:
+        - ORCA echoes its input in the log with a ``|  <line number>> ``
+          prefix. If a file has such lines, only they are searched.
+        - The text after a ``#`` in a line is ignored.
         - ORCA atom indices remain in their native 0-based convention; each
           record reports ``index_base: 0`` explicitly.
-        - ARC's ORCA adapter does not currently emit ``%geom Constraints``
-          blocks (only ``%geom Scan``). This parser is therefore mainly
-          defensive — it handles user-supplied decks and any future ARC
-          emission. Scan blocks are *not* parsed as constraints.
+        - ARC's ORCA adapter emits a ``Constraints`` block only in the rotor
+          scan of a TS, without target values. User-supplied decks are
+          handled too. Scan blocks are *not* parsed as constraints.
         - Variants like ``optimize { B i j C }`` (single-coordinate form)
           and ``Constraints` blocks scattered across multiple ``%geom``
           sections are recognised; everything else is ignored with a
@@ -1178,6 +1180,11 @@ def parse_orca_constraints(file_path: str) -> list[dict]:
         logger.warning("parse_orca_constraints: cannot read %s: %s",
                        file_path, exc)
         return []
+
+    echoed_input = re.findall(r'^\|[ \t]*\d+>(.*)$', text, re.MULTILINE)
+    if echoed_input:
+        text = '\n'.join(echoed_input)
+    text = re.sub(r'#.*', '', text)
 
     constraints: list[dict] = []
     # Find every Constraints block: from 'Constraints' up to the matching
