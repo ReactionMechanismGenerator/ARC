@@ -7,7 +7,7 @@ This module contains unit tests for ARC's common module
 
 import copy
 import datetime
-import logging
+import logging.handlers
 import os
 import shutil
 import tempfile
@@ -1612,6 +1612,69 @@ class TestInitializeLogDeferredWarnings(unittest.TestCase):
         self.assertEqual(self._read_log().count('only flushed once'), 1)
 
 
+class TestRouteLoggerToArcLog(unittest.TestCase):
+    """route_logger_to_arc_log() hands a named logger's records to ARC's handlers for one block."""
+
+    name = 'route_logger_to_arc_log_test_package'
+
+    def setUp(self):
+        saved = list(common.logger.handlers)
+        self.addCleanup(self._restore_arc_handlers, saved)
+        for handler in saved:
+            common.logger.removeHandler(handler)
+        self.handler = logging.handlers.BufferingHandler(capacity=100)
+        self.handler.setLevel(logging.DEBUG)
+        common.logger.addHandler(self.handler)
+        self.target = logging.getLogger(self.name)
+        self.addCleanup(self.target.setLevel, logging.NOTSET)
+
+    @staticmethod
+    def _restore_arc_handlers(saved):
+        for handler in list(common.logger.handlers):
+            common.logger.removeHandler(handler)
+        for handler in saved:
+            common.logger.addHandler(handler)
+
+    def test_info_and_above_from_the_logger_and_its_children_are_routed(self):
+        with common.route_logger_to_arc_log(self.name):
+            self.assertFalse(self.target.propagate)
+            logging.getLogger(f'{self.name}.child').debug('debug record')
+            logging.getLogger(f'{self.name}.child').info('info record')
+            self.target.warning('warning record')
+        self.assertEqual([record.getMessage() for record in self.handler.buffer],
+                         ['info record', 'warning record'])
+
+    def test_the_logger_is_restored_when_the_block_raises(self):
+        self.target.setLevel(logging.ERROR)
+
+        def raise_inside_the_block():
+            with common.route_logger_to_arc_log(self.name):
+                raise RuntimeError('raised inside the block')
+
+        self.assertRaises(RuntimeError, raise_inside_the_block)
+        self.assertEqual(self.target.handlers, [])
+        self.assertEqual(self.target.level, logging.ERROR)
+        self.assertTrue(self.target.propagate)
+
+    def test_a_nested_block_adds_no_second_handler(self):
+        with common.route_logger_to_arc_log(self.name):
+            with common.route_logger_to_arc_log(self.name):
+                self.assertEqual(self.target.handlers, [self.handler])
+                self.target.warning('nested record')
+            self.assertEqual(self.target.handlers, [self.handler])
+            self.assertFalse(self.target.propagate)
+        self.assertEqual([record.getMessage() for record in self.handler.buffer], ['nested record'])
+        self.assertEqual(self.target.handlers, [])
+        self.assertTrue(self.target.propagate)
+
+    def test_a_logger_without_arc_handlers_is_left_untouched(self):
+        common.logger.removeHandler(self.handler)
+        with common.route_logger_to_arc_log(self.name):
+            self.assertEqual(self.target.handlers, [])
+            self.assertEqual(self.target.level, logging.NOTSET)
+            self.assertTrue(self.target.propagate)
+
+
 class TestCheckRemotePathsOfPathNamingAdapters(unittest.TestCase):
     """
     An adapter whose input file names a path on the server cannot run on a server that has no
@@ -1886,6 +1949,8 @@ class TestRebaseRestartPaths(unittest.TestCase):
         path = 'calcs/Species/x/job_a1/output.out'
         self.make_files(f'{self.here}/{path}')
         for name, build in {'checkfile': lambda p: {'checkfile': p},
+                            'conformer_logs': lambda p: {'conformer_logs': [None, p]},
+                            'freq_log_path': lambda p: {'nmd_record': {'freq_log_path': p}},
                             'log_path': lambda p: {'ts_guesses': [{'log_path': p}]},
                             'method_source_paths': lambda p: {'ts_guesses': [{'method_source_paths': {'xtb_gsm': p}}]},
                             'scan_path': lambda p: {'rotors_dict': {0: {'scan_path': p}}},
@@ -1940,7 +2005,9 @@ class TestRebaseRestartPaths(unittest.TestCase):
 
         def species(project: str) -> dict:
             path = f'{project}/{place}'
-            return {'log': {'derived_stability_verdict': {'log': path}},
+            return {'conformer_logs': {'conformer_logs': [None, path]},
+                    'freq_log_path': {'nmd_record': {'freq_log_path': path}},
+                    'log': {'derived_stability_verdict': {'log': path}},
                     'log_path': {'ts_guesses': [{'log_path': path}]},
                     'method_source_paths': {'ts_guesses': [{'method_source_paths': {'xtb_gsm': path}}]},
                     'scan_path': {'rotors_dict': {0: {'scan_path': path}}}}.get(field, {field: path})
@@ -1954,19 +2021,22 @@ class TestRebaseRestartPaths(unittest.TestCase):
 
     def test_left_path_moves_when_its_file_is_only_here(self):
         """Test that each path ARC saves in a species moves with a warning if its file is only in this project"""
-        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+        for field in ['checkfile', 'conformer_logs', 'freq_log_path', 'log', 'log_path', 'method_source_paths',
+                      'scan_path']:
             with self.subTest(field=field):
                 self.check_path_left_in_the_other_project(field, files_in=[self.here], moves=True)
 
     def test_left_path_stays_when_its_file_is_still_there(self):
         """Test that a path of another project stays when its file is there, though this project has one as well"""
-        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+        for field in ['checkfile', 'conformer_logs', 'freq_log_path', 'log', 'log_path', 'method_source_paths',
+                      'scan_path']:
             with self.subTest(field=field):
                 self.check_path_left_in_the_other_project(field, files_in=[self.here, self.other], moves=False)
 
     def test_left_path_stays_when_its_file_is_nowhere(self):
         """Test that a path of another project stays when neither project has its file"""
-        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+        for field in ['checkfile', 'conformer_logs', 'freq_log_path', 'log', 'log_path', 'method_source_paths',
+                      'scan_path']:
             with self.subTest(field=field):
                 self.check_path_left_in_the_other_project(field, files_in=[], moves=False)
 

@@ -3,7 +3,8 @@ An adapter for executing PySCF jobs locally (a local in-core ESS, no PBS/queue r
 
 PySCF runs DFT (sp, opt, freq, optfreq) on the workstation and hands off an ``output.yml`` in
 ARC's internal format, which ARC's ``YAMLParser`` re-parses (the YAML-handoff pattern, mirroring
-``ase_adapter.py``). The engine script runs inside the dedicated ``pyscf_env`` conda environment
+``ase_adapter.py``). PySCF's own log, ``PYSCF_LOG_FILE_NAME``, is written next to it and named by
+its ``log_file`` key. The engine script runs inside the dedicated ``pyscf_env`` conda environment
 via ``run_in_conda_env`` so ARC's activation variables do not leak into the child process.
 
 Scope: sp + opt + freq (closed- and open-shell, RKS/UKS). IRC and scans/rotors are out of scope.
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 logger = get_logger()
 
 PYSCF_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'job', 'adapters', 'scripts', 'pyscf_script.py')
+PYSCF_LOG_FILE_NAME = 'pyscf.log'
 
 
 class PySCFAdapter(JobAdapter):
@@ -254,7 +256,7 @@ class PySCFAdapter(JobAdapter):
 
     def set_files(self) -> None:
         """
-        Set files to be uploaded and downloaded.
+        Set files to be uploaded and downloaded: ``output.yml`` and PySCF's own log are downloaded.
         """
         if self.execution_type != 'incore':
             self.files_to_upload.append(self.get_file_property_dictionary(file_name='submit.sh'))
@@ -262,6 +264,7 @@ class PySCFAdapter(JobAdapter):
             self.files_to_upload.append(self.get_file_property_dictionary(file_name='pyscf_script.py',
                                                                           local=self.script_path))
         self.files_to_download.append(self.get_file_property_dictionary(file_name='output.yml'))
+        self.files_to_download.append(self.get_file_property_dictionary(file_name=PYSCF_LOG_FILE_NAME))
 
     def set_additional_file_paths(self) -> None:
         """
