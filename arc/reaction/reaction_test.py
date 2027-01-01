@@ -1913,6 +1913,16 @@ H       1.12853146   -0.86793870    0.06973060"""
         foreign_dict['family'] = 'Disproportionation'
         fwd_rxn.product_dicts = [reverse_dict, foreign_dict] + fwd_rxn.product_dicts
         self.assertEqual(fwd_rxn.get_reactive_bonds_from_family(), forward_bonds)
+        self.assertIsNone(fwd_rxn.get_reactive_bonds_from_family(product_dict=reverse_dict))
+        self.assertIsNone(fwd_rxn.get_reactive_bonds_from_family(product_dict=foreign_dict))
+
+    def test_get_reactive_bonds_from_family_of_a_given_product_dict(self):
+        """Test that the reactive bonds are those of the given product dict"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='nC3H7', smiles='[CH2]CC')],
+                          p_species=[ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='C3H8', smiles='CCC')])
+        bonds = [rxn.get_reactive_bonds_from_family(product_dict=product_dict) for product_dict in rxn.product_dicts]
+        self.assertCountEqual(bonds, [([(1, 3)], [(0, 1)], []), ([(2, 3)], [(0, 2)], [])])
+        self.assertEqual(rxn.get_reactive_bonds_from_family(), bonds[0])
 
     def test_get_changed_bonds(self):
         """Test the get_changed_bonds() function."""
