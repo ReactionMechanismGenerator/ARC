@@ -19,7 +19,7 @@ from arc.common import (count_electrons,
                         )
 from arc.exceptions import InputError
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, constraint_type_dict
 from arc.job.adapters.common import (_initialize_adapter,
                                      adopted_reference_is_unrestricted,
                                      derived_instability_breaks_spin_symmetry,
@@ -443,6 +443,11 @@ class OrcaAdapter(JobAdapter):
         Both the ``Scan`` block and the enclosing ``%geom`` block are closed, whatever the number
         of torsions.
 
+        The ``constraints`` of a ``'scan'`` job are written as a ``Constraints`` block inside the same
+        ``%geom`` block, ahead of the ``Scan`` block. Their 1-indexed atoms are written 0-indexed and
+        their values are not written, so ORCA holds each coordinate at its value in the job's geometry.
+        The scan of a TS is an ``OptTs`` job if it has no constraints, and an ``Opt`` job if it has.
+
         A ``stability`` job is a single point that adds ``STABPerform`` and
         ``STABRestartUHFifUnstable true`` to the ``%scf`` block. ORCA follows an instability it
         finds and analyses the relaxed solution again, so such a log holds two analyses; the
@@ -579,9 +584,15 @@ end
                 self.torsions = torsions_to_scans(scans, direction=-1)
             for torsion_indices in self.torsions:
                 torsion_strings.append(' '.join([str(atom_index) for atom_index in torsion_indices]))
-            input_dict['job_type_1'] = f"Opt{'Ts' if self.is_ts else ''}"
+            input_dict['job_type_1'] = f"Opt{'Ts' if self.is_ts and not self.constraints else ''}"
             scan_steps = int(360 / self.scan_res)
             input_dict['scan'] = '\n%geom Scan'
+            if self.constraints:
+                input_dict['scan'] = '\n%geom\nConstraints'
+                for atoms, _ in self.constraints:
+                    input_dict['scan'] += f"\n{{ {constraint_type_dict[len(atoms)]} " \
+                                          f"{' '.join(str(atom - 1) for atom in atoms)} C }}"
+                input_dict['scan'] += '\nend\nScan'
             for i, torsion in enumerate(torsion_strings):
                 dihedral = calculate_dihedral_angle(coords=self.species[0].get_xyz(), torsion=self.torsions[i])
                 start = get_angle_in_180_range(round(dihedral, 1), round_to=1)
