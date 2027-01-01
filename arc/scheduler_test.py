@@ -14731,11 +14731,12 @@ class TestScanConstraints(unittest.TestCase):
         self.assertFalse(success)
         self.assertEqual(actions, dict())
         sched.species_dict[self.ts_label].rotors_dict[0]['trsh_counter'] = 0
-        with patch('arc.job.trsh.determine_ess', return_value='orca'), self.assertLogs('arc', level='ERROR') as logs:
+        with patch('arc.job.trsh.scan.determine_ess', return_value='orca'), \
+                self.assertLogs('arc', level='WARNING') as logs:
             success, _ = sched.troubleshoot_scan_job(job=job, methods={'freeze': 'all'})
         self.assertFalse(success)
         self.assertEqual(len(jobs), 5)
-        self.assertIn('Cannot troubleshoot the rotor scan', '\n'.join(logs.output))
+        self.assertIn('Not freezing internal coordinates', '\n'.join(logs.output))
 
 
 class TestSchedulerReactionChargeBalance(unittest.TestCase):

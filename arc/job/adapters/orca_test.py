@@ -1580,7 +1580,7 @@ end
         path = os.path.join(self.scratch_dir, 'job.yml')
         save_yaml_file(path=path, content=job.as_dict())
         job_dict = read_yaml_file(path)
-        for key in ['species_labels', 'restricted_used']:
+        for key in ['species_labels', 'restricted_used', 'input_options']:
             job_dict.pop(key, None)
         restored_job = job_factory(**job_dict, species=job.species, testing=True)
         self.assertEqual(restored_job.constraints, constraints)
