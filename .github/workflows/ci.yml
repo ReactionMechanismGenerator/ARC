@@ -115,6 +115,21 @@ jobs:
         run: |
           make compile
 
+      # The unit tests of these programs skip themselves if ARC does not find them, which would hide a lost install.
+      - name: Check that ARC finds TorchANI, xTB and Sella
+        shell: micromamba-shell {0}
+        working-directory: ARC
+        run: |
+          python - <<'EOF'
+          import sys
+          from arc.imports import settings
+
+          programs = {'TorchANI': 'TANI_PYTHON', 'xTB': 'XTB', 'Sella': 'SELLA_PYTHON'}
+          missing = [name for name, setting in programs.items() if not settings[setting]]
+          if missing:
+              sys.exit(f'ARC does not find: {", ".join(missing)}')
+          EOF
+
       - name: Run Unit Tests
         shell: micromamba-shell {0}
         working-directory: ARC

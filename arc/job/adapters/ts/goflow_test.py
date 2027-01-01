@@ -52,6 +52,7 @@ from arc.job.adapters.ts.goflow_ts import (
     build_atom_mapped_smiles,
     process_goflow_tsg,
 )
+from arc.job.local_test import child_has_ended, write_program_with_a_child
 from arc.reaction import ARCReaction
 from arc.settings import settings as settings_mod
 from arc.species.converter import str_to_xyz, xyz_to_str
@@ -178,7 +179,7 @@ H  -0.11333646  0.63795904  1.75659256"""
                                 reactions=[rxn],
                                 testing=False)
         with unittest.mock.patch('arc.job.adapters.ts.goflow_ts.engine_unavailable_reason', return_value=None), \
-             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.subprocess.run') as run_mock, \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.run_with_timeout') as run_mock, \
              self.assertLogs('arc', level='WARNING') as logs:
             adapter.execute_incore()
         run_mock.assert_not_called()
@@ -653,7 +654,7 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
     """
     Verifies the adapter's execute_incore lifecycle without touching the real
     goflow_env: monkeypatches `_goflow_environment_ready → True`, mocks
-    `subprocess.run` to write a stub `output.yml`, and asserts that:
+    `run_with_timeout` to write a stub `output.yml`, and asserts that:
       - `input.yml` was written with all required keys
       - the stub TSGuess made it into `rxn.ts_species.ts_guesses`
       - reactant.xyz and product.xyz exist on disk
@@ -708,7 +709,7 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
                                 reactions=[rxn],
                                 testing=False)
         with unittest.mock.patch('arc.job.adapters.ts.goflow_ts.engine_unavailable_reason', return_value=None), \
-             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.subprocess.run') as run_mock:
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.run_with_timeout') as run_mock:
             adapter.execute_incore()
         run_mock.assert_not_called()
         if rxn.ts_species is not None:
@@ -738,7 +739,7 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_REPO_PATH', self.tmpdir), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_CKPT_PATH', '/dev/null'), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_FEAT_DICT_PATH', '/dev/null'), \
-             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.subprocess.run', side_effect=fake_subprocess_run):
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.run_with_timeout', side_effect=fake_subprocess_run):
             adapter.execute_incore()
 
         # input.yml exists and has the right keys.
@@ -793,7 +794,7 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_REPO_PATH', self.tmpdir), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_CKPT_PATH', '/dev/null'), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_FEAT_DICT_PATH', '/dev/null'), \
-             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.subprocess.run', side_effect=fake_subprocess_run):
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.run_with_timeout', side_effect=fake_subprocess_run):
             adapter.execute_incore()
 
         self.assertIsNotNone(rxn1.ts_species, 'first rxn ts_species not created')
@@ -804,7 +805,7 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
 
     def test_subprocess_timeout_logged_and_skipped_gracefully(self):
         """When the subprocess hangs past the timeout, the adapter must log
-        a warning and continue, not propagate the TimeoutExpired."""
+        a warning and continue, not propagate the TimeoutError."""
         adapter = GoFlowAdapter(project='goflow_timeout',
                                 project_directory=self.tmpdir,
                                 job_type='tsg',
@@ -813,7 +814,7 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
         adapter.goflow_subprocess_timeout = 1  # second
 
         def hanging_subprocess_run(cmd, **kwargs):
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get('timeout', 1))
+            raise TimeoutError(f'The command "{cmd}" did not finish.')
 
         with unittest.mock.patch('arc.job.adapters.ts.goflow_ts.engine_unavailable_reason', return_value=None), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts._within_goflow_supported_domain', return_value=(True, '')), \
@@ -821,10 +822,33 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_REPO_PATH', self.tmpdir), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_CKPT_PATH', '/dev/null'), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_FEAT_DICT_PATH', '/dev/null'), \
-             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.subprocess.run', side_effect=hanging_subprocess_run):
-            # Must not raise — adapter swallows TimeoutExpired and continues.
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.run_with_timeout',
+                                 side_effect=hanging_subprocess_run) as run_mock:
             adapter.execute_incore()
+        self.assertIs(run_mock.call_args.kwargs.get('capture'), False)
         # No TSGuess appended (subprocess never wrote output.yml).
+        self.assertEqual(len(self.rxn.ts_species.ts_guesses), 0)
+
+    def test_a_timeout_ends_the_programs_that_the_script_started(self):
+        """No program of GoFlow runs on after the time limit"""
+        adapter = GoFlowAdapter(project='goflow_timeout',
+                                project_directory=os.path.join(self.tmpdir, 'project'),
+                                job_type='tsg',
+                                reactions=[self.rxn],
+                                testing=False)
+        adapter.goflow_subprocess_timeout = 5
+        script = write_program_with_a_child(self.tmpdir)
+        with unittest.mock.patch('arc.job.adapters.ts.goflow_ts.engine_unavailable_reason', return_value=None), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts._within_goflow_supported_domain',
+                                 return_value=(True, '')), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_PYTHON', sys.executable), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_SCRIPT_PATH', script), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_REPO_PATH', self.tmpdir), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_CKPT_PATH', '/dev/null'), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_FEAT_DICT_PATH', '/dev/null'):
+            adapter.execute_incore()
+        self.assertTrue(os.path.isfile(os.path.join(self.tmpdir, 'ready')))
+        self.assertTrue(child_has_ended(self.tmpdir))
         self.assertEqual(len(self.rxn.ts_species.ts_guesses), 0)
 
 

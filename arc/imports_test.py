@@ -2,6 +2,8 @@
 This module contains unit tests for the arc.imports module.
 """
 
+import copy
+import importlib
 import json
 import logging
 import os
@@ -12,12 +14,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import arc.settings.settings as arc_settings
+from arc import imports as arc_imports
 from arc.common import ARC_PATH
 from arc.imports import (_report_unusable_overlay,
                          local_settings_keys,
                          overridden_setting_names,
                          resolve_overridden_dependents,
                          )
+from arc.level import Level, get_freq_level_for_composite_method
 from arc.settings import external_paths
 
 # The finders consult these before ``repo_path``, and CI exports two of them
@@ -197,6 +202,179 @@ class TestReportUnusableOverlay(unittest.TestCase):
         self.assertEqual([record.levelno for record in records], [logging.DEBUG])
         self.assertIn('submit_scripts', records[0].getMessage())
         self.queued.assert_not_called()
+
+
+MERGED_DICTS = ('default_job_types', 'default_levels_of_theory', 'preserve_params_in_scan')
+REPLACED_DICTS = ('orca_default_options_dict', 'pipe_settings', 'ob_default_settings')
+
+
+class TestLocalSettingsMergedOntoDefaults(unittest.TestCase):
+    """Load a local ~/.arc/settings.py and check how its fixed-key settings dicts combine with ARC's defaults."""
+
+    def setUp(self):
+        """Record the arc_imports namespace, sys.path and the sys.modules entries that a reload replaces."""
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.original_namespace = dict(vars(arc_imports))
+        self.original_sys_path = list(sys.path)
+        self.original_modules = {name: sys.modules.get(name) for name in ('settings', 'submit', 'inputs')}
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        """Put back the arc_imports namespace, sys.path and sys.modules entries recorded in setUp."""
+        namespace = vars(arc_imports)
+        namespace.clear()
+        namespace.update(self.original_namespace)
+        sys.path[:] = self.original_sys_path
+        for name, module in self.original_modules.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    def _load(self, local_settings: dict) -> dict:
+        """Load arc.imports with a scratch HOME holding a .arc/settings.py.
+
+        Args:
+            local_settings (dict): The top-level names and values the local settings.py defines.
+
+        Returns:
+            dict: A shallow copy of the resulting ``arc_imports.settings``.
+        """
+        arc_dir = os.path.join(self.tmpdir.name, '.arc')
+        os.makedirs(arc_dir, exist_ok=True)
+        with open(os.path.join(arc_dir, 'settings.py'), 'w') as f:
+            for name, value in local_settings.items():
+                f.write(f'{name} = {value!r}\n')
+        for name in self.original_modules:
+            sys.modules.pop(name, None)
+        with patch.dict(os.environ, {'HOME': self.tmpdir.name}):
+            importlib.reload(arc_imports)
+        return dict(arc_imports.settings)
+
+    def test_a_missing_key_takes_the_default(self):
+        """A key the local dict leaves out takes ARC's default value, and ARC's default dict is unchanged."""
+        for name in MERGED_DICTS:
+            with self.subTest(name=name):
+                default = getattr(arc_settings, name)
+                before = copy.deepcopy(default)
+                missing = next(iter(default))
+                local = {key: val for key, val in default.items() if key != missing}
+                local['a_user_key'] = 1
+                settings = self._load({name: local})
+                self.assertEqual(settings[name], {**before, 'a_user_key': 1})
+                self.assertEqual(getattr(arc_settings, name), before)
+
+    def test_a_set_key_keeps_the_users_value(self):
+        """A local value replaces a non-dict default, while omitted settings keep their defaults."""
+        user_values = {'default_job_types': ('conf_opt', False),
+                       'default_levels_of_theory': ('opt', {'method': 'user-method', 'basis': 'user-basis'}),
+                       'preserve_params_in_scan': ('bond', 0.5)}
+        for name in MERGED_DICTS:
+            with self.subTest(name=name):
+                key, value = user_values[name]
+                settings = self._load({name: {key: value}})
+                self.assertEqual(settings[name][key], value)
+                self.assertEqual(set(settings[name]), set(getattr(arc_settings, name)) | {key})
+
+    def test_partial_composite_frequency_levels_keep_missing_defaults(self):
+        """A local CBS-QB3 frequency override retains the default G4 frequency level."""
+        before = copy.deepcopy(arc_settings.default_levels_of_theory)
+        settings = self._load({'default_levels_of_theory': {
+            'freq_for_composite': {'cbs-qb3': 'b3lyp/cbsb7'},
+        }})
+        frequencies = settings['default_levels_of_theory']['freq_for_composite']
+        self.assertEqual(frequencies['cbs-qb3'], 'b3lyp/cbsb7')
+        self.assertEqual(frequencies['g4'], 'B3LYP/6-31G(2df,p)')
+        self.assertEqual(frequencies, {**before['freq_for_composite'], 'cbs-qb3': 'b3lyp/cbsb7'})
+        self.assertEqual(arc_settings.default_levels_of_theory, before)
+
+    def test_composite_frequency_override_ignores_method_case(self):
+        """A differently cased local method overrides the frequency level the resolver actually uses."""
+        before = copy.deepcopy(arc_settings.default_levels_of_theory)
+        settings = self._load({'default_levels_of_theory': {
+            'freq_for_composite': {'CBS-QB3': 'b3lyp/6-311+g(d,p)',
+                                  'Cbs-Qb3-Paraskevas': 'b3lyp/6-311+g(d,p)'},
+        }})
+        levels = settings['default_levels_of_theory']
+        with patch('arc.level.default_levels_of_theory', levels):
+            for composite in ('CBS-QB3', Level(repr='CBS-QB3'), 'Cbs-Qb3-Paraskevas'):
+                with self.subTest(composite=str(composite)):
+                    self.assertEqual(get_freq_level_for_composite_method(composite), 'b3lyp/6-311+g(d,p)')
+            self.assertEqual(get_freq_level_for_composite_method('G4'), 'B3LYP/6-31G(2df,p)')
+        self.assertNotIn('CBS-QB3', levels['freq_for_composite'])
+        self.assertNotIn('Cbs-Qb3-Paraskevas', levels['freq_for_composite'])
+        self.assertEqual(arc_settings.default_levels_of_theory, before)
+
+    def test_conflicting_composite_frequency_case_aliases_raise(self):
+        """Conflicting local aliases raise an error that names both method keys."""
+        before = copy.deepcopy(arc_settings.default_levels_of_theory)
+        with self.assertRaises(ValueError) as raised:
+            self._load({'default_levels_of_theory': {
+                'freq_for_composite': {'CBS-QB3': 'b3lyp/6-311+g(d,p)', 'cbs-qb3': 'b3lyp/cbsb7'},
+            }})
+        self.assertIn('freq_for_composite', str(raised.exception))
+        self.assertIn('CBS-QB3', str(raised.exception))
+        self.assertIn('cbs-qb3', str(raised.exception))
+        self.assertEqual(arc_settings.default_levels_of_theory, before)
+
+    def test_equal_composite_frequency_case_aliases_are_accepted(self):
+        """Matching local spellings of one method collapse to one usable entry."""
+        settings = self._load({'default_levels_of_theory': {
+            'freq_for_composite': {'CBS-QB3': 'b3lyp/6-311+g(d,p)', 'cbs-qb3': 'b3lyp/6-311+g(d,p)'},
+        }})
+        levels = settings['default_levels_of_theory']
+        with patch('arc.level.default_levels_of_theory', levels):
+            self.assertEqual(get_freq_level_for_composite_method('CBS-QB3'), 'b3lyp/6-311+g(d,p)')
+        self.assertNotIn('CBS-QB3', levels['freq_for_composite'])
+
+    def test_a_dict_level_replaces_the_whole_default_level(self):
+        """A level dict is one value, including inside the composite-frequency mapping."""
+        default_level = {'method': 'default-method', 'basis': 'default-basis',
+                         'auxiliary_basis': 'default-auxiliary-basis'}
+        user_level = {'method': 'user-method', 'basis': 'user-basis'}
+        for key in ('opt', 'freq_for_composite'):
+            with self.subTest(key=key):
+                defaults = copy.deepcopy(arc_settings.default_levels_of_theory)
+                if key == 'freq_for_composite':
+                    defaults[key]['cbs-qb3'] = default_level.copy()
+                    local = {key: {'CBS-QB3': user_level}}
+                else:
+                    defaults[key] = default_level.copy()
+                    local = {key: user_level}
+                before = copy.deepcopy(defaults)
+                with patch.object(arc_settings, 'default_levels_of_theory', defaults):
+                    settings = self._load({'default_levels_of_theory': local})
+                actual = settings['default_levels_of_theory'][key]
+                if key == 'freq_for_composite':
+                    self.assertEqual(actual, {**before[key], 'cbs-qb3': user_level})
+                    actual = actual['cbs-qb3']
+                self.assertEqual(actual, user_level)
+                self.assertEqual(defaults, before)
+
+    def test_job_types_without_stability_loads(self):
+        """An older default_job_types without 'stability' loads, and 'stability' is ARC's default."""
+        local = {key: val for key, val in arc_settings.default_job_types.items() if key != 'stability'}
+        settings = self._load({'default_job_types': local})
+        self.assertIs(settings['default_job_types']['stability'], False)
+
+    def test_only_the_merged_dicts_are_merged(self):
+        """In one local file, a merged dict gains ARC's defaults and every other dict is exactly the local one."""
+        job_types = {key: val for key, val in arc_settings.default_job_types.items() if key != 'stability'}
+        others = {name: dict(list(getattr(arc_settings, name).items())[1:]) for name in REPLACED_DICTS}
+        others['servers'] = {'local': {'cluster_soft': 'Slurm', 'un': 'user'}}
+        settings = self._load({'default_job_types': job_types, **others})
+        self.assertEqual(settings['default_job_types'], arc_settings.default_job_types)
+        for name, local in others.items():
+            with self.subTest(name=name):
+                self.assertEqual(settings[name], local)
+
+    def test_a_non_dict_value_replaces_the_default(self):
+        """A local value that is not a dict replaces ARC's default, next to a merged dict in the same file."""
+        job_types = {key: val for key, val in arc_settings.default_job_types.items() if key != 'stability'}
+        settings = self._load({'default_job_types': job_types, 'preserve_params_in_scan': None})
+        self.assertIs(settings['default_job_types']['stability'], False)
+        self.assertIsNone(settings['preserve_params_in_scan'])
 
 
 class TestLocalSettingsKeys(unittest.TestCase):

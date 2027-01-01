@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from mako.template import Template
 
 from arc.common import count_electrons, get_logger, is_multiplicity_parity_valid, torsions_to_scans
+from arc.exceptions import InputError
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (_initialize_adapter,
@@ -535,7 +536,13 @@ end
 
         elif self.job_type in ['sp', 'conf_sp']:
             input_dict['job_type_1'] = 'sp'
-            if 'mrci' in self.level.method and self.species[0].active is not None:
+            if 'mrci' in self.level.method:
+                active = self.species[0].active
+                if active is None or active.get('e_o') is None:
+                    missing = 'is None' if active is None else "has no 'e_o' (active electrons and orbitals)"
+                    raise InputError(f'Cannot write the %casscf block of an Orca {self.level.method} input for species '
+                                     f'{self.species[0].label}: an active space is required, '
+                                     f'but species.active {missing}.')
                 if '_' in self.level.method:
                     methods = self.level.method.split('_')
                     block = ''
@@ -543,8 +550,9 @@ end
                         if method == 'mp2':
                             block += '\n\n%mp2\n    RI true\nend'
                         elif method == 'casscf':
-                            block += (f'\n\n%casscf\n    nel {self.species[0].active[0]}'
-                                      f'\n    norb {self.species[0].active[1]}\n    nroots 1\n    maxiter 999\nend')
+                            nel, norb = active['e_o']
+                            block += (f'\n\n%casscf\n    nel {nel}'
+                                      f'\n    norb {norb}\n    nroots 1\n    maxiter 999\nend')
                         elif method == 'mrci':
                             block += f'\n\n%mrci\n    citype MRCI\n    davidsonopt true\n    maxiter 999\nend\n'
                     input_dict['block'] += block

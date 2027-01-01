@@ -14,10 +14,15 @@ ENV_NAME="rmg_env"
 # package-mode pin: the only place these versions are set
 RMG_VERSION="${RMG_VERSION:-4.0.0}"
 RMG_PYTHON_VERSION="${RMG_PYTHON_VERSION:-3.11}"
+# ARC's `test_compare_rates` passes with this build of rmg 4.0.0, and failed on our machine with `py311h9bf148f_0`.
+RMG_BUILD=""
+if [[ "$RMG_VERSION" =~ ^4(\.0)*$ && "$(uname -sm)" == "Linux x86_64" ]]; then
+    RMG_BUILD="4.0.0=py311h656b026_0"
+fi
 NUMDIFFTOOLS_MIN="0.9.41"   # the rmg channel's 0.9.39 calls np.finfo().machar, gone in numpy 1.26
 PKG_SPEC=(-c rmg -c conda-forge
     "python=${RMG_PYTHON_VERSION}" "conda-forge::numpy>=1.10.0,<2" "blas=*=openblas"
-    "conda-forge::numdifftools>=${NUMDIFFTOOLS_MIN}" "rmg=${RMG_VERSION}" "connie::symmetry")
+    "conda-forge::numdifftools>=${NUMDIFFTOOLS_MIN}" "rmg=${RMG_BUILD:-$RMG_VERSION}" "connie::symmetry")
 
 TEMP=$(getopt -o pschS --long pip,conda,ssh,source,print-spec,help -- "$@")
 [[ $? -eq 0 ]] || { echo "Flag parsing failed"; exit 1; }
@@ -63,6 +68,10 @@ if [[ "$MODE" == "package" ]] || $PRINT_SPEC; then
         fi
     done
     unset pin
+    if [[ -n "$RMG_BUILD" && "$RMG_PYTHON_VERSION" != "3.11" && "$RMG_PYTHON_VERSION" != "3.11."* ]]; then
+        echo "❌ rmg=$RMG_BUILD needs Python 3.11; got RMG_PYTHON_VERSION='$RMG_PYTHON_VERSION'." >&2
+        exit 1
+    fi
 fi
 
 if $PRINT_SPEC; then

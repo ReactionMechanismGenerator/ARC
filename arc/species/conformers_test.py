@@ -913,6 +913,64 @@ H       0.68104300    0.74807180    0.61546062""")]
         self.assertEqual(len(xyzs), 1)
         self.assertAlmostEqual(energies[0], 2.931930, 3)
 
+    def _get_methanol_with_a_hydrogen_first(self) -> ARCSpecies:
+        """Get a methanol species whose first atom is a hydrogen, an order that sorting the atoms changes"""
+        spc = ARCSpecies(label='X', smiles='CO', xyz="""H      -1.27000000    0.90000000    0.00000000
+                                                        C      -0.75000000   -0.05000000    0.00000000
+                                                        H      -1.12000000   -0.62000000    0.86000000
+                                                        H      -1.12000000   -0.62000000   -0.86000000
+                                                        O       0.65000000    0.12000000    0.00000000
+                                                        H       1.05000000   -0.76000000    0.00000000""")
+        self.assertEqual(spc.get_xyz()['symbols'], ('H', 'C', 'H', 'H', 'O', 'H'))
+        self.assertEqual(tuple(atom.element.symbol for atom in spc.mol.atoms), spc.get_xyz()['symbols'])
+        return spc
+
+    def _assert_same_atoms_in_same_order(self, atoms, expected_atoms):
+        """Assert that two lists hold the same atom objects in the same order"""
+        self.assertEqual([atom.element.symbol for atom in atoms], [atom.element.symbol for atom in expected_atoms])
+        self.assertTrue(all(atom is expected for atom, expected in zip(atoms, expected_atoms)))
+
+    def test_openbabel_force_field_keeps_the_atom_order_of_the_molecule(self):
+        """Test that generating conformers with Open Babel leaves the atoms of the given molecule in their order"""
+        spc = self._get_methanol_with_a_hydrogen_first()
+        atoms = list(spc.mol.atoms)
+        conformers.openbabel_force_field(label='', mol=spc.mol, num_confs=2, force_field='MMFF94s')
+        self._assert_same_atoms_in_same_order(spc.mol.atoms, atoms)
+
+    def test_openbabel_force_field_returns_conformers_in_the_atom_order_of_the_species(self):
+        """Test that conformers generated with Open Babel have the atom order of the geometry of the species"""
+        spc = self._get_methanol_with_a_hydrogen_first()
+        xyzs, _ = conformers.openbabel_force_field(label='', mol=spc.mol, num_confs=2, force_field='MMFF94s')
+        self.assertGreater(len(xyzs), 0)
+        for xyz in xyzs:
+            self.assertEqual(xyz['symbols'], spc.get_xyz()['symbols'])
+
+    def test_openbabel_force_field_assigns_coordinates_to_the_right_atoms(self):
+        """Test that bonded atoms are at a bond length from each other in conformers generated with Open Babel"""
+        spc = self._get_methanol_with_a_hydrogen_first()
+        xyzs, energies = conformers.openbabel_force_field(label='', mol=spc.mol, num_confs=2, force_field='MMFF94s')
+        self.assertAlmostEqual(energies[0], 0.6658, delta=0.001)
+        lengths = {('H', 'O'): 0.97, ('C', 'O'): 1.42, ('C', 'H'): 1.09}
+        indices = {id(atom): i for i, atom in enumerate(spc.mol.atoms)}
+        bonds = spc.mol.get_all_edges()
+        self.assertEqual(len(bonds), 5)
+        for xyz in xyzs:
+            for bond in bonds:
+                coords_1, coords_2 = (np.array(xyz['coords'][indices[id(a)]]) for a in (bond.atom1, bond.atom2))
+                symbols = tuple(sorted((bond.atom1.element.symbol, bond.atom2.element.symbol)))
+                self.assertAlmostEqual(np.linalg.norm(coords_1 - coords_2), lengths[symbols], delta=0.02)
+
+    def test_get_force_field_energies_keeps_the_atom_order_with_openbabel(self):
+        """Test that force field conformers have the atom order of the species when Open Babel generates them"""
+        spc = self._get_methanol_with_a_hydrogen_first()
+        atoms = list(spc.mol.atoms)
+        xyzs, energies = conformers.get_force_field_energies(label='', mol=spc.mol, num_confs=2, force_field='GAFF',
+                                                             try_ob=True)
+        self._assert_same_atoms_in_same_order(spc.mol.atoms, atoms)
+        self.assertAlmostEqual(energies[0], 9.566, delta=0.001)
+        for xyz in xyzs:
+            self.assertEqual(xyz['symbols'], spc.get_xyz()['symbols'])
+
     def test_openbabel_force_field_on_rdkit_conformers(self):
         """Test Open Babel force field on RDKit conformers"""
         xyz = converter.str_to_xyz("""C         -2.18276        2.03598        0.00028

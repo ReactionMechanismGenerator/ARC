@@ -73,6 +73,19 @@ ${xyz}${scan}${scan_trsh}${block}
 """
 
 
+def get_gaussian_basis(basis: str) -> str:
+    """
+    Get the name that Gaussian uses for a basis set, e.g., ``def2tzvp`` for ``def2-TZVP``.
+
+    Args:
+        basis (str): The basis set name.
+
+    Returns:
+        str: The Gaussian basis set name.
+    """
+    return re.sub('def2-', 'def2', basis.lower())
+
+
 class GaussianAdapter(JobAdapter):
     """
     A class for executing Gaussian jobs.
@@ -216,7 +229,7 @@ class GaussianAdapter(JobAdapter):
                             xyz=xyz,
                             )
         if isinstance(self.level, Level) and self.level.basis is not None:
-            self.level.basis = re.sub('def2-', 'def2', self.level.basis.lower())
+            self.level.basis = get_gaussian_basis(self.level.basis)
 
         if self.checkfile is None and species_may_read_previous_orbitals(self.species[0]):
             if os.path.isfile(os.path.join(self.local_path, self.check_file_name)):
@@ -385,6 +398,10 @@ class GaussianAdapter(JobAdapter):
                         input_dict['trsh'] += 'scf=(direct)'
                 
             input_dict['job_type_1'] = f'irc=(CalcAll, {self.irc_direction}, maxpoints=50, stepsize=7)'
+
+        if integral_algorithm == 'Acc2E=14' \
+                and not any('Acc2E' in input_dict[key] for key in ['fine', 'job_type_1', 'job_type_2']):
+            input_dict['trsh'] = f"{input_dict['trsh']} int=(Acc2E=14)".strip()
 
         for constraint_tuple in self.constraints:
             constraint_type = constraint_type_dict[len(constraint_tuple[0])]
