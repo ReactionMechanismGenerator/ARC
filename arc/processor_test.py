@@ -9,12 +9,15 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 import arc.processor as processor
 from arc.checks.common import TS_IRC_FAILED_MARKER
-from arc.common import read_yaml_file
+from arc.common import ARC_TESTING_PATH, read_yaml_file
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
+from arc.species.converter import str_to_xyz
+from arc.statmech.arkane_hessian_test import write_log_without_force_constants
 
 
 class TestProcessor(unittest.TestCase):
@@ -135,6 +138,38 @@ class TestProcessor(unittest.TestCase):
                                           reactions=[rxn], output_dict=output_dict, compute_thermo=False,
                                           compare_to_rmg=False)
         self.assertTrue(any('Could not remove the stale kinetics library' in line for line in logs.output))
+
+    def test_process_arc_project_kinetics_library_rotor_note(self):
+        """The library states no TS rotors were considered when the TS frequency log gives Arkane no matrix"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_rotor_note_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        with_matrix = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
+        without_matrix = write_log_without_force_constants(with_matrix, project_directory)
+        for freq_path, noted in ((with_matrix, False), (without_matrix, True)):
+            with self.subTest(freq_path=os.path.basename(freq_path)):
+                ch3, h2 = ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2', smiles='[H][H]')
+                rxn = ARCReaction(r_species=[self.ch4, self.h], p_species=[ch3, h2])
+                rxn.ts_species = ARCSpecies(label='TS0', is_ts=True, xyz=str_to_xyz("""C 0.0 0.0 0.0
+                                                                                        H 0.0 0.0 1.09"""))
+                rxn.ts_species.final_xyz = rxn.ts_species.get_xyz()
+                rxn.ts_species.rotors_dict = {0: {'pivots': [1, 2], 'success': True}}
+                rxn.ts_label = 'TS0'
+                output_dict = {label: {'convergence': True} for label in ['CH4', 'H', 'CH3', 'H2', 'TS0']}
+                output_dict['TS0']['paths'] = {'freq': freq_path, 'sp': '', 'composite': ''}
+
+                def set_kinetics():
+                    rxn.kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+
+                with unittest.mock.patch.object(processor, 'statmech_factory') as factory:
+                    factory.return_value.compute_high_p_rate_coefficient.side_effect = set_kinetics
+                    processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane',
+                                                  project='note', project_directory=project_directory,
+                                                  species_dict={spc.label: spc for spc in [self.ch4, self.h, ch3, h2]},
+                                                  reactions=[rxn], output_dict=output_dict, compute_thermo=False,
+                                                  compare_to_rmg=False)
+                library = os.path.join(project_directory, 'output', 'RMG libraries', 'kinetics', 'reactions.py')
+                with open(library, 'r') as f:
+                    self.assertEqual('No rotors considered for this TS.' in f.read(), noted)
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

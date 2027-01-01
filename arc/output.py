@@ -56,10 +56,12 @@ from arc.parser.parser import (
 from arc.species.converter import xyz_to_str
 from arc.species.vectors import calculate_dihedral_angle
 from arc.statmech.arkane import (
+    ROTOR_FALLBACK_NO_HESSIAN,
     AEC_SECTION_START, AEC_SECTION_END,
     MBAC_SECTION_START, MBAC_SECTION_END,
     PBAC_SECTION_START, PBAC_SECTION_END,
-    count_harmonic_fallback_torsions, find_best_across_files, get_harmonic_fallback_torsions,
+    count_harmonic_fallback_torsions, find_best_across_files, get_arkane_freq_path,
+    get_harmonic_fallback_torsions, resolve_arkane_freq_path,
     get_qm_corrections_files,
 )
 from arc.parser_evidence import (
@@ -2020,6 +2022,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['statmech'] = _statmech_to_dict(
             spc, project_directory, point_group=pg,
             scan_keys={entry['key'] for entry in rotor_scans},
+            freq_path=get_arkane_freq_path(paths),
         )
     else:
         d['statmech'] = None
@@ -2110,6 +2113,7 @@ def _statmech_to_dict(spc,
                       project_directory: str,
                       point_group: str | None = None,
                       scan_keys: set[str] | None = None,
+                      freq_path: str | None = None,
                       ) -> dict:
     """
     Build the statmech sub-section for a non-monoatomic converged species/TS, including its torsions,
@@ -2120,6 +2124,9 @@ def _statmech_to_dict(spc,
         project_directory (str): The project directory.
         point_group (str, optional): The point group of the species.
         scan_keys (set[str], optional): Forwarded unchanged to :func:`_get_torsions`.
+        freq_path (str, optional): The log Arkane reads the frequencies from, absolute, or relative to the working
+                                   or the project directory. If Arkane's reader returns no force constant matrix from
+                                   it, every torsion is harmonic.
 
     Returns:
         dict: The statmech sub-section.
@@ -2139,8 +2146,13 @@ def _statmech_to_dict(spc,
         # Exclude the imaginary mode (most negative frequency)
         freqs = [f for f in freqs if f >= 0]
 
-    fallback = get_harmonic_fallback_torsions(spc)
+    fallback = get_harmonic_fallback_torsions(
+        spc, freq_path=resolve_arkane_freq_path(freq_path, project_directory) if freq_path else None)
     n_fallback, n_ring = count_harmonic_fallback_torsions(fallback)
+    torsions = _get_torsions(spc, project_directory, scan_keys=scan_keys)
+    if any(entry['cause'] == ROTOR_FALLBACK_NO_HESSIAN for entry in fallback):
+        for torsion in torsions:
+            torsion['treatment'] = 'harmonic'
     return {
         'e0_kj_mol': spc.e0,
         'spin_multiplicity': spc.multiplicity,
@@ -2151,7 +2163,7 @@ def _statmech_to_dict(spc,
         'point_group': point_group,
         'rigid_rotor_kind': rotor_kind,
         'harmonic_frequencies_cm1': [float(f) for f in freqs] if freqs is not None else None,
-        'torsions': _get_torsions(spc, project_directory, scan_keys=scan_keys),
+        'torsions': torsions,
         'rejected_torsions': _get_rejected_torsions(spc, project_directory),
         'ring_check_dropped_bonds': _get_ring_check_dropped_bonds(spc),
         'harmonic_fallback_torsions': [{'pivot_atoms': entry['pivots'], 'atom_indices': entry['scan'],

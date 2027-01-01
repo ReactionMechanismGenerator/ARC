@@ -741,7 +741,7 @@ One entry per parsed scan point, in the order the ESS reported them.
 | `e0_kj_mol` | `float?` | Ground-state energy (kJ/mol) |
 | `spin_multiplicity` | `int?` | Spin multiplicity |
 | `optical_isomers` | `int?` | Number of optical isomers |
-| `optical_isomers_cause` | `str?` | Optional. Why ARC wrote `optical_isomers` into the Arkane file: `n = 2` for a chiral optimised geometry, unless the treated rotors reach its mirror image (`1`). The rule is exact only within the independent 1D-rotor model. Each cause states D, the largest signed-torsion deviation (degrees) from the aligned mirror image, e.g. `mirror well reached by the C2-C3 rotor (D = 8.7 deg)` or `C2-C3 torsion harmonic: scan failed (...), mirror well counted by n (D = 131.4 deg)`. `not determined: <reason>` when ARC omitted the key and Arkane estimated it from the point group. `null` when no Arkane file was generated |
+| `optical_isomers_cause` | `str?` | Optional. Why ARC wrote `optical_isomers` into the Arkane file: `n = 2` for a chiral optimised geometry, unless the treated rotors reach its mirror image (`1`). No rotor is treated when Arkane gets no force constant matrix from the frequency log; a log Arkane stops with an error on does not change the count. The rule is exact only within the independent 1D-rotor model. Each cause states D, the largest signed-torsion deviation (degrees) from the aligned mirror image, e.g. `mirror well reached by the C2-C3 rotor (D = 8.7 deg)` or `C2-C3 torsion harmonic: scan failed (...), mirror well counted by n (D = 131.4 deg)`. `not determined: <reason>` when ARC omitted the key and Arkane estimated it from the point group. `null` when no Arkane file was generated |
 | `is_linear` | `bool?` | Whether the molecule is linear |
 | `external_symmetry` | `int?` | External symmetry number |
 | `point_group` | `str?` | Point group (e.g. `C2v`) |
@@ -759,7 +759,7 @@ One entry per parsed scan point, in the order the ESS reported them.
 | Field | Type | Description |
 |---|---|---|
 | `symmetry_number` | `int?` | Torsional symmetry number |
-| `treatment` | `str` | `"hindered_rotor"` or `"free_rotor"` |
+| `treatment` | `str` | `"hindered_rotor"`, `"free_rotor"`, or `"harmonic"` when Arkane gets no force constant matrix from the frequency log, so the torsion is also listed in `harmonic_fallback_torsions`. A log Arkane stops with an error on does not give `"harmonic"` |
 | `dimension` | `int` | Rotor dimensionality. `1` for an ordinary rotor. ND directed rotors are reported here with their real dimensionality — `rotor_scans` remains 1D-only, so an ND torsion always has `source_scan_key: null` |
 | `atom_indices` | `list[int]?` | 4-atom dihedral defining atoms (1-indexed). For an ND rotor (`dimension > 1`) this is a **list of lists**, one quartet per dimension |
 | `pivot_atoms` | `list[int]?` | 2-atom rotation axis (1-indexed). For an ND rotor this is a **list of pairs**, one per dimension |
@@ -772,8 +772,8 @@ One entry per parsed scan point, in the order the ESS reported them.
 |---|---|---|
 | `pivot_atoms` | `list[int]?` | 2-atom rotation axis (1-indexed), shaped as in `torsions` |
 | `atom_indices` | `list[int]?` | 4-atom dihedral (1-indexed), shaped as in `torsions`. `null` for a ring torsion whose bond has no dihedral with four distinct atoms (e.g., the O-O bond of dioxirane) |
-| `cause` | `str` | `"scan failed"` (`success is False`), `"scan stopped (lower conformer found)"` (`success is None` after a change-conformer troubleshooting), `"scan not completed"` (`success is None` otherwise), `"TS reaction zone"` (pivots in the TS reaction zone, code `pivTS`), `"reactive ring"` (torsion in the TS reactive ring), `"TS graph contradicts the geometry"` (the rotor top in the TS 2D graph differs from its top in the TS geometry, or the graph and the geometry are in different atom orders), `"ring"` (a bond in a ring of the 2D graph that is single and non-aromatic in every resonance structure; never a rotor candidate), `"user choice"` (rotor scans turned off), or `"not scanned (BDE fragment)"` (a bond-dissociation fragment, whose rotors ARC does not scan) |
-| `reason` | `str` | The recorded `invalidation_reason`, whitespace-normalized; `""` when none was recorded |
+| `cause` | `str` | `"scan failed"` (`success is False`), `"scan stopped (lower conformer found)"` (`success is None` after a change-conformer troubleshooting), `"scan not completed"` (`success is None` otherwise), `"TS reaction zone"` (pivots in the TS reaction zone, code `pivTS`), `"reactive ring"` (torsion in the TS reactive ring), `"TS graph contradicts the geometry"` (the rotor top in the TS 2D graph differs from its top in the TS geometry, or the graph and the geometry are in different atom orders), `"ring"` (a bond in a ring of the 2D graph that is single and non-aromatic in every resonance structure; never a rotor candidate), `"user choice"` (rotor scans turned off), `"not scanned (BDE fragment)"` (a bond-dissociation fragment, whose rotors ARC does not scan), or `"no force constant matrix"` (a successful rotor which Arkane ignores because it gets no force constant matrix from the frequency log, e.g. an xTB `--ohess` log, which holds a geometry; a log Arkane stops with an error on gets no such entry) |
+| `reason` | `str` | The recorded `invalidation_reason`, whitespace-normalized; `""` when none was recorded. For `"no force constant matrix"`, why Arkane gets none |
 
 The same list is written as a `# Harmonic fallback:` comment into each species and TS Arkane input file, logged, and
 added to that label's `warnings` in `output/status.yml`.

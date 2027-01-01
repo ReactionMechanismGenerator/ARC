@@ -1021,8 +1021,10 @@
         "treatment": {
           "enum": [
             "hindered_rotor",
-            "free_rotor"
-          ]
+            "free_rotor",
+            "harmonic"
+          ],
+          "description": "'harmonic' when Arkane gets no force constant matrix from the frequency log, so the torsion stays a harmonic mode and is also listed in harmonic_fallback_torsions. A log Arkane stops with an error on does not give 'harmonic'."
         },
         "dimension": {
           "type": "integer",
@@ -1054,7 +1056,7 @@
       "additionalProperties": false
     },
     "harmonic_fallback_torsion": {
-      "description": "A torsion that stays a harmonic mode because Arkane did not receive it as a hindered rotor.",
+      "description": "A torsion that stays a harmonic mode because Arkane did not treat it as a hindered rotor.",
       "type": "object",
       "required": [
         "pivot_atoms",
@@ -1082,13 +1084,14 @@
             "reactive ring",
             "TS graph contradicts the geometry",
             "user choice",
-            "not scanned (BDE fragment)"
+            "not scanned (BDE fragment)",
+            "no force constant matrix"
           ],
           "description": "Why the torsion is not a hindered rotor."
         },
         "reason": {
           "type": "string",
-          "description": "ARC's recorded invalidation reason, whitespace-normalized; empty when none was recorded."
+          "description": "ARC's recorded invalidation reason, whitespace-normalized; empty when none was recorded. For 'no force constant matrix', why Arkane gets none; a log Arkane stops with an error on gets no such entry."
         }
       },
       "additionalProperties": false
