@@ -43,7 +43,7 @@ from arc.exceptions import (DependencyError, InputError, JobError, QueueQueryErr
                             SettingsError)
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
-                                      derived_instability_breaks_spin_symmetry, is_restricted,
+                                      derived_instability_breaks_spin_symmetry, is_restricted, nested_torsions,
                                       REFERENCE_AGNOSTIC_METHOD_TYPES, REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
 from arc.job.adapters.gaussian import GaussianAdapter
@@ -81,7 +81,7 @@ from arc.species.conformers import find_internal_rotors
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 from arc.species.vectors import calculate_dihedral_angle
-from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED, get_harmonic_fallback_torsions
+from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED, ArkaneAdapter, get_harmonic_fallback_torsions
 from arc.utils.delete import main as delete_main
 
 
@@ -13830,7 +13830,8 @@ class TestGeometryDuringABruteForceScan(_FakeClusterTestCase):
         xyz = parser.parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))
         species = ARCSpecies(label=self.SCANNED, smiles='[CH2]CC', xyz=xyz, directed_rotors={scan_type: [pivots]})
         species.determine_rotors()
-        self.torsions = [torsion for rotor in species.rotors_dict.values() for torsion in rotor['torsion']]
+        self.torsions = [torsion for rotor in species.rotors_dict.values()
+                         for torsion in nested_torsions(rotor['torsion'])]
         species.initial_xyz = xyz
         for torsion, angle in zip(self.torsions, self.START, strict=True):
             species.set_dihedral(scan=torsion, index=0, deg_abs=angle, count=False, xyz=species.initial_xyz,
@@ -14421,6 +14422,38 @@ class TestDirectedScanPairs(unittest.TestCase):
                                   if record.levelno == logging.WARNING],
                                  [f'Sending the scan of spc_ess with pivots {rotor["pivots"]} again, since its last '
                                   f'run failed.' for _ in job_types])
+
+    def test_a_1d_ess_scan_reaches_the_arkane_file_as_a_plain_rotor(self):
+        """A 1D scan of the type ``ess`` in ``directed_rotors`` is written for Arkane like a rotor of no such entry."""
+        log = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'H2O2.out')
+        for form in ('plain', 'directed', 'restart file with nested lists'):
+            with self.subTest(form=form):
+                def prepare(spc):
+                    """Give the species the geometry of the scan and the rotor in this form."""
+                    spc.initial_xyz = spc.final_xyz = parser.parse_geometry(log_file_path=log)
+                    spc.directed_rotors = {'ess': ['all']} if form == 'directed' else dict()
+                    spc.determine_rotors()
+
+                self.start('gaussian', 'ess', smiles='OO', prepare=prepare)
+                spc = self.scheduler.species_dict['spc_ess']
+                if form == 'restart file with nested lists':
+                    content = copy.deepcopy(spc.as_dict())
+                    for key in ('pivots', 'top', 'scan', 'torsion'):
+                        content['rotors_dict'][0][key] = [content['rotors_dict'][0][key]]
+                    spc = self.scheduler.species_dict['spc_ess'] = ARCSpecies(species_dict=content)
+                job = SimpleNamespace(rotor_index=0, job_status=['done', {'status': 'done', 'error': ''}], level=None,
+                                      local_path_to_output_file=log, job_adapter='gaussian', is_ts=False,
+                                      species_label='spc_ess', xyz=spc.get_xyz(), torsions=[[2, 0, 1, 3]])
+                with patch('arc.scheduler.plotter.plot_1d_rotor_scan'):
+                    self.scheduler.check_scan_job('spc_ess', job)
+                adapter = ArkaneAdapter.__new__(ArkaneAdapter)
+                adapter.output_dict = self.scheduler.output
+                self.scheduler.output['spc_ess']['paths'].update(sp=log, freq=log)
+                adapter.generate_species_file(spc, self.scheduler.project_directory, skip_rotors=False)
+                with open(os.path.join(self.scheduler.project_directory, 'spc_ess.py')) as f:
+                    content = f.read()
+                self.assertIn(f"scanLog=Log('{log}'),\n        pivots = [1, 2],\n        top = [1, 3],\n"
+                              f"        symmetry = 1,", content)
 
     def restart_converged(self, method, success, scan_path, edit=None):
         """

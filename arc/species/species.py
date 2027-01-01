@@ -1165,6 +1165,7 @@ class ARCSpecies(object):
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = directed_scan_val
                     else:
                         self.rotors_dict[index][key] = val
+                flatten_1d_ess_rotor(self.rotors_dict[index])
 
     def from_yml_file(self, label: str = None) -> bool:
         """
@@ -1480,6 +1481,8 @@ class ARCSpecies(object):
                 logger.info(f'Pivot list(s) for {self.label}: '
                             f'{[self.rotors_dict[i]["pivots"] for i in range(self.number_of_rotors)]}\n')
         self.initialize_directed_rotors()
+        for rotor in (self.rotors_dict or dict()).values():
+            flatten_1d_ess_rotor(rotor)
         self.check_reactive_ring_rotors(reaction=reaction)
 
     def check_reactive_ring_rotors(self, reaction: 'ARCReaction | None' = None) -> None:
@@ -3417,6 +3420,21 @@ def determine_occ(xyz, charge):
 #: J/mol, so ``max_e > 2000`` was false for every realistic torsional barrier and the criterion
 #: never ran.
 SYMMETRY_SECOND_CRITERION_MIN_BARRIER = 2.0  # kJ/mol
+
+
+def flatten_1d_ess_rotor(rotor: dict) -> None:
+    """
+    Give a 1D rotor of the scan type ``ess`` that was asked for in ``directed_rotors`` the flat form of any other 1D
+    rotor, e.g., the pivots ``[1, 2]`` and not ``[[1, 2]]``, since its scan is the same and Arkane stops on the nested
+    form. Restart files of earlier versions have the nested form.
+
+    Args:
+        rotor (dict): A ``rotors_dict`` entry, changed in place.
+    """
+    if rotor.get('directed_scan_type') == 'ess' and len(rotor.get('pivots') or list()) == 1:
+        for key in ('pivots', 'top', 'scan', 'torsion'):
+            if len(rotor.get(key) or list()) == 1:
+                rotor[key] = rotor[key][0]
 
 
 def determine_rotor_symmetry(label: str,
