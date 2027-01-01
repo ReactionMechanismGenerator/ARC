@@ -215,6 +215,7 @@ class Species(BaseModel):
     scf_references: dict | None = None
     skipped_methods: dict[str, str] | None = None
     smiles: str | None = None
+    sp_level: str | None = None
     stability_analysis_ran: Flag = False
     stability_pending_opt_job: str | None = None
     stability_reoptimized: Flag = False
