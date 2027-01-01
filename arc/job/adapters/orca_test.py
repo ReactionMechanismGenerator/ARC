@@ -11,6 +11,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 from arc.common import ARC_TESTING_PATH
 from arc.exceptions import InputError
@@ -1361,22 +1362,55 @@ end
         lines = self._scan_lines(content)
         self.assertEqual(len(lines), 2)
         self.assertNotAlmostEqual(self.ethanol_dihedrals[0], self.ethanol_dihedrals[1], delta=1.0)
-        self.assertEqual(lines, ['D 4 0 1 2 = 180.0, 540.0, 46',
-                                 'D 0 1 2 3 = 255.0, 615.0, 46'])
+        self.assertEqual(lines, ['D 4 0 1 2 = -180.0, 180.0, 46',
+                                 'D 0 1 2 3 = -105.0, 255.0, 46'])
         for line, dihedral in zip(lines, self.ethanol_dihedrals):
             start, end, points = self._scan_arguments(line)
-            self.assertAlmostEqual(start, dihedral, delta=0.05)
+            self.assertAlmostEqual(start, dihedral - 360.0, delta=0.05)
             self.assertAlmostEqual(end - start, 360.0, places=6)
             self.assertEqual(points, 46)
 
-    def test_a_dihedral_above_180_degrees_is_not_folded(self):
-        """Test that a starting dihedral ORCA is handed is the 0-360 value, carried to its end"""
+    def test_a_dihedral_above_180_degrees_starts_a_turn_lower(self):
+        """Test that a dihedral above 180 degrees is written as its negative equivalent"""
         line = self._scan_lines(self._input_file(self._job(torsions=[[0, 1, 2, 3]],
                                                            xyz=self.ethanol_xyz)))[0]
-        start, end, points = self._scan_arguments(line)
-        self.assertGreater(start, 180.0)
-        self.assertAlmostEqual(start, 255.0, delta=0.05)
-        self.assertAlmostEqual(end, 615.0, delta=0.05)
+        self.assertEqual(line, 'D 0 1 2 3 = -105.0, 255.0, 46')
+
+    def test_the_scan_start_is_rounded_before_it_is_wrapped(self):
+        """Test the rendered start and end of dihedrals over the whole range, its boundaries included"""
+        for dihedral, expected_line in [(0.0, 'D 0 1 2 3 = 0.0, 360.0, 46'),
+                                        (92.8, 'D 0 1 2 3 = 92.8, 452.8, 46'),
+                                        (177.6, 'D 0 1 2 3 = 177.6, 537.6, 46'),
+                                        (179.94, 'D 0 1 2 3 = 179.9, 539.9, 46'),
+                                        (179.96, 'D 0 1 2 3 = -180.0, 180.0, 46'),
+                                        (180.0, 'D 0 1 2 3 = -180.0, 180.0, 46'),
+                                        (180.06, 'D 0 1 2 3 = -179.9, 180.1, 46'),
+                                        (297.6, 'D 0 1 2 3 = -62.4, 297.6, 46'),
+                                        (359.96, 'D 0 1 2 3 = 0.0, 360.0, 46')]:
+            with self.subTest(dihedral=dihedral):
+                with unittest.mock.patch('arc.job.adapters.orca.calculate_dihedral_angle', return_value=dihedral):
+                    content = self._input_file(self._job())
+                self.assertEqual(self._scan_lines(content), [expected_line])
+
+    def test_no_scan_target_reaches_540_degrees(self):
+        """Test that every ``D`` line of a scan ends below 540 degrees after a full rotation"""
+        for dihedrals in [(0.0, 359.9), (90.0, 180.0), (179.96, 179.94), (181.0, 270.0)]:
+            for scan_res in [8.0, 4.0, 1.0]:
+                with self.subTest(dihedrals=dihedrals, scan_res=scan_res):
+                    with unittest.mock.patch(
+                            'arc.job.adapters.orca.calculate_dihedral_angle',
+                            side_effect=lambda coords, torsion: dihedrals[self.ethanol_torsions.index(torsion)]):
+                        content = self._input_file(self._job(torsions=self.ethanol_torsions,
+                                                             xyz=self.ethanol_xyz,
+                                                             scan_res=scan_res))
+                    lines = self._scan_lines(content)
+                    self.assertEqual(len(lines), 2)
+                    for line in lines:
+                        start, end, points = self._scan_arguments(line)
+                        self.assertGreaterEqual(start, -180.0)
+                        self.assertLess(end, 540.0)
+                        self.assertAlmostEqual(end - start, 360.0, places=6)
+                        self.assertEqual(points, 360 / scan_res + 1)
 
     def test_both_the_scan_and_the_geom_block_are_closed(self):
         """Test that the ``Scan`` block and the ``%geom`` block enclosing it are both terminated"""
