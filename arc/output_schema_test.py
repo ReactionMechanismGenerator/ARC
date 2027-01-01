@@ -34,6 +34,7 @@ from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.reaction.reaction import ARCReaction
 from arc.species.species import ARCSpecies, ThermoData, TSGuess
+from arc.statmech import arkane
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
 
 
@@ -402,6 +403,11 @@ class TestOutputSchemaIsWellFormed(unittest.TestCase):
         """A version bump in ARC must be accompanied by a schema update."""
         self.assertEqual(self.schema['properties']['schema_version']['const'],
                          OUTPUT_SCHEMA_VERSION)
+
+    def test_each_cause_of_a_harmonic_torsion_is_in_the_schema(self):
+        """The schema lists the causes that ARC writes, and no other."""
+        causes = {value for name, value in vars(arkane).items() if name.startswith('ROTOR_FALLBACK_')}
+        self.assertEqual(set(self.schema['$defs']['harmonic_fallback_torsion']['properties']['cause']['enum']), causes)
 
     def test_every_ref_resolves(self):
         """No $ref may point at a missing $defs entry."""

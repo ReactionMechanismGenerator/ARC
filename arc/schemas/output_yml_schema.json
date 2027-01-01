@@ -1077,6 +1077,7 @@
             "scan failed",
             "scan stopped (lower conformer found)",
             "scan not completed",
+            "directed scan (not used as a hindered rotor)",
             "TS reaction zone",
             "ring",
             "reactive ring",
