@@ -677,11 +677,12 @@ def _scf_reference_block(spc, stability: dict | None, project_directory: str) ->
     verdict without itself attributing open-shell character. ``declared_number_of_radicals`` still
     carries the declaration, so the pair says what happened.
 
-    ``measured_on_ts_guess`` is set only on a verdict carried over from an abandoned TS guess,
-    and names the guess it was measured on; the guess reported elsewhere in the entry is a
-    different one. A TS switch resets the stability path, so ``log`` falls back to the path the
-    species' own verdict was read from: a ``source`` of ``'derived'`` names the analysis that
-    decided it whether or not that analysis is still the surviving geometry's.
+    ``measured_on_ts_guess`` is set only on a verdict carried over from an abandoned TS geometry,
+    and names the guess it was measured on. The guess reported elsewhere in the entry is a
+    different one after a TS switch, and the same one after a change of conformer. Either resets
+    the stability path, so ``log`` falls back to the path the species' own verdict was read from:
+    a ``source`` of ``'derived'`` names the analysis that decided it whether or not that analysis
+    is still the surviving geometry's.
 
     ``verdict`` falls back to the stability log when the species carries none, as a restart
     written before the species held one does, while ``source`` never does: the reference
