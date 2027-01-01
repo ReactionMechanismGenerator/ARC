@@ -2464,6 +2464,50 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         symmetry, _, _ = determine_rotor_symmetry(label='iC3H7', pivots=[1, 2], energies=asymmetric, log=False)
         self.assertEqual(symmetry, 1)
 
+    def test_rotor_symmetry_flat_wells(self):
+        """Test that equivalent flat wells count as equivalent although adjacent scan points differ by very little.
+
+        The CH2 rotor of n-C3H7 (ORCA, 8 degree relaxed scan) has two equivalent wells 180 degrees apart, which the scan
+        gives at 0.00 and 0.14 kJ/mol, while the largest step from either of them to an adjacent point is 0.08 kJ/mol.
+        """
+        energies = [0.0, 0.06, 0.13, 0.06, 0.2, 0.45, 0.7, 1.1, 1.4, 1.66, 1.79, 1.78, 1.81, 1.77, 1.79, 1.77,
+                    1.7, 1.37, 0.9, 0.51, 0.25, 0.15, 0.14, 0.21, 0.22, 0.2, 0.16, 0.19, 0.31, 0.6, 0.92, 1.42,
+                    1.74, 1.74, 1.74, 1.77, 1.8, 1.77, 1.72, 1.61, 1.34, 0.97, 0.71, 0.37, 0.16, 0.08]
+        symmetry, max_e, num_wells = determine_rotor_symmetry(label='nC3H7', pivots=[1, 2], energies=energies,
+                                                              return_num_wells=True, log=False)
+        self.assertEqual(symmetry, 2)
+        self.assertAlmostEqual(max_e, 1.81)
+        self.assertEqual(num_wells, 2)
+
+        raised = [e + 0.3 if 18 <= i <= 30 else e for i, e in enumerate(energies)]
+        symmetry, _, num_wells = determine_rotor_symmetry(label='nC3H7', pivots=[1, 2], energies=raised,
+                                                          return_num_wells=True, log=False)
+        self.assertEqual(symmetry, 1)
+        self.assertEqual(num_wells, 2)
+
+    def test_rotor_symmetry_min_resolution(self):
+        """Test the smallest difference between wells, and between peaks, that makes a rotor asymmetric.
+
+        Twofold potentials on a 2 degree grid, where the steps next to the wells and peaks are negligible.
+        """
+        angles = np.radians(np.arange(0, 361, 2))
+        for barrier, difference, expected_symmetry in [(3.0, 0.15, 2),
+                                                       (3.0, 0.3, 1),
+                                                       (12.0, 0.15, 2),
+                                                       (12.0, 0.3, 1),
+                                                       (1.0, 0.05, 2),
+                                                       (1.0, 0.15, 1)]:
+            twofold = barrier / 2 * (1 - np.cos(2 * angles))
+            different_wells = twofold + difference * (1 - np.cos(angles)) / 2
+            different_peaks = twofold + difference * (1 + np.sin(angles)) / 2
+            for name, energies in [('wells', different_wells), ('peaks', different_peaks)]:
+                with self.subTest(differ=name, barrier=barrier, difference=difference):
+                    symmetry, _, num_wells = determine_rotor_symmetry(label='label', pivots=[1, 2],
+                                                                      energies=energies - min(energies),
+                                                                      return_num_wells=True, log=False)
+                    self.assertEqual(symmetry, expected_symmetry)
+                    self.assertEqual(num_wells, 2)
+
     def test_cyclic_prominence(self):
         """Test the topographic prominence of the local maxima of a cyclic sequence."""
         values = [0.0, 5.0, 1.0, 1.2, 1.0, 10.0, 2.0, 4.0]
