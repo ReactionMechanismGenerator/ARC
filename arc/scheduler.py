@@ -142,6 +142,7 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     settings['rotor_scan_resolution'], settings['servers']
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
+ND_SCAN_FAILED = 'The last run of this scan failed; '
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
 CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
@@ -677,6 +678,35 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
     if not isinstance(conformers_note, str):
         return False
     return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
+
+
+def is_refused_directed_scan(rotor: dict) -> bool:
+    """
+    Whether the directed scan of a rotor was not sent, since its program does not run scans of its type.
+
+    Args:
+        rotor (dict): A ``rotors_dict`` entry.
+
+    Returns:
+        bool: Whether the scan was refused.
+    """
+    return rotor.get('success') is False and (rotor.get('invalidation_reason') or '').endswith(
+        f' does not run {rotor.get("directed_scan_type")} scans')
+
+
+def has_same_pivots(torsions_1: list, torsions_2: list | None) -> bool:
+    """
+    Whether two scans turn about the same bonds, in the same order.
+
+    Args:
+        torsions_1 (list): One torsion, or one for each dimension.
+        torsions_2 (list | None): The same of the other scan.
+
+    Returns:
+        bool: Whether the scans have the same pivots in each dimension.
+    """
+    nested_1, nested_2 = nested_torsions(torsions_1) or list(), nested_torsions(torsions_2) or list()
+    return len(nested_1) == len(nested_2) > 0 and all(is_same_pivot(*pair) for pair in zip(nested_1, nested_2))
 
 
 class Scheduler(object):
@@ -1237,13 +1267,8 @@ class Scheduler(object):
                     logger.error(message)
                     raise InputError(message)
             for scan_type in dict.fromkeys(scan_types):
-                kind = get_directed_scan_kind(scan_type)
-                if kind == 'ess':
-                    continue
-                level = self.get_job_level(label=species.label, level_of_theory=self.scan_level,
-                                           job_type='directed_scan')
-                software = self.deduce_job_adapter(level=Level(repr=level), job_type='directed_scan')
-                if kind not in DIRECTED_SCAN_KINDS_BY_ESS.get(software, tuple()):
+                software = self.get_program_without_scan_type(species.label, scan_type)
+                if software is not None:
                     wrong_scans.append(f'{species.label}: {scan_type} with {software}')
         if wrong_scans:
             wrong = '\n'.join(wrong_scans)
@@ -1253,6 +1278,24 @@ class Scheduler(object):
                       f'opt: brute_force_opt and cont_opt; each also with _diagonal):\n{works}'
             logger.error(message)
             raise InputError(message)
+
+    def get_program_without_scan_type(self, label: str, scan_type: str) -> str | None:
+        """
+        Get the program of the directed scans of a species if it does not run a scan type.
+
+        Args:
+            label (str): The species label.
+            scan_type (str): The directed scan type. The ``ess`` type is not checked, nor is a missing one.
+
+        Returns:
+            str | None: The program, or None if it runs this type.
+        """
+        kind = get_directed_scan_kind(scan_type)
+        if kind in (None, 'ess'):
+            return None
+        level = self.get_job_level(label=label, level_of_theory=self.scan_level, job_type='directed_scan')
+        software = self.deduce_job_adapter(level=Level(repr=level), job_type='directed_scan')
+        return software if kind not in DIRECTED_SCAN_KINDS_BY_ESS.get(software, tuple()) else None
 
     def cancel_reactive_ring_scan_jobs(self, label: str) -> None:
         """
@@ -1294,8 +1337,9 @@ class Scheduler(object):
         Whether the restart loop still owes ``species`` a rotor scan spawn.
 
         A rotor is owed if it was never scanned (no result and no scan_path, e.g., added to restart.yml by hand)
-        and no pipe worker currently holds it, or, if ``include_failed``, if its scan failed without an
-        invalidation reason. IRC endpoint species (non-TS species with an ``irc_label``) are never owed a scan.
+        and no pipe worker currently holds it, if its directed scan was refused and the program runs its type now, or,
+        if ``include_failed``, if its scan failed without an invalidation reason. IRC endpoint species (non-TS species
+        with an ``irc_label``) are never owed a scan.
 
         Args:
             species (ARCSpecies): The species being restarted.
@@ -1310,6 +1354,8 @@ class Scheduler(object):
         return any((include_failed and rotor_dict['success'] is False and not rotor_dict['invalidation_reason'])
                    or (rotor_dict['success'] is None and not rotor_dict['scan_path']
                        and not self.rotor_scan_owed_to_a_pipe_run(species, rotor_index))
+                   or (is_refused_directed_scan(rotor_dict) and self.get_program_without_scan_type(
+                       species.label, rotor_dict['directed_scan_type']) is None)
                    for rotor_index, rotor_dict in species.rotors_dict.items())
 
     def rotor_scan_owed_to_a_pipe_run(self, species: ARCSpecies, rotor_index: int) -> bool:
@@ -2918,6 +2964,10 @@ class Scheduler(object):
         A continuous directed scan that has no unfinished job starts here, at its first point. Its counter, start
         angles and results are emptied first, since they can belong to another geometry. So if a restart finds no job
         of a continuous scan, the whole scan begins again.
+        A directed scan whose type its program does not run is not sent, and its rotor is invalidated with an error.
+        ``check_directed_rotors()`` does not see it if the rotor had a result when ARC started. Such a rotor is judged
+        again each time, so its scan is sent once the program runs its type.
+        The path and the reason of an earlier scan are dropped before a directed scan is sent or refused.
 
         Args:
             label (str): The species label.
@@ -2938,7 +2988,8 @@ class Scheduler(object):
                 # [previous converged, lower conformer] success = None, and scan_path (previous scan) is file
                 # [not a torsion] success = False, and scan_path = ''
                 if rotor['success'] is not None:
-                    if rotor['scan_path'] and not os.path.isfile(rotor['scan_path']):
+                    if rotor['scan_path'] and not os.path.isfile(rotor['scan_path']) \
+                            or is_refused_directed_scan(rotor):
                         # For some reason the output file does not exist.
                         rotor['success'] = None
                     else:
@@ -2961,6 +3012,14 @@ class Scheduler(object):
 
                 if directed_scan_type != 'ess':
                     # This is a directed scan.
+                    rotor.update(scan_path='', invalidation_reason='')
+                    software = self.get_program_without_scan_type(label, directed_scan_type)
+                    if software is not None:
+                        rotor['success'] = False
+                        rotor['invalidation_reason'] = f'{software} does not run {directed_scan_type} scans'
+                        logger.error(f'Not scanning the rotor of {label} with pivots {rotor["pivots"]}, since '
+                                     f'{rotor["invalidation_reason"]}.')
+                        continue
                     # Check that this job isn't already running on the server (from a restarted project).
                     if 'directed_scan' not in self.job_dict[label].keys():
                         # We're spawning the first brute force scan jobs for this species.
@@ -2971,10 +3030,9 @@ class Scheduler(object):
                         rotor.update(cont_indices=list(), original_dihedrals=list(), directed_scan=dict())
                     self.spawn_directed_scan_jobs(label, rotor_index=i)
                 elif not self.rotor_scan_owed_to_a_pipe_run(self.species_dict[label], i) \
-                        and not any(is_same_pivot(torsions, scan_torsion)
+                        and not any(has_same_pivots(torsions, scan_job.torsions)
                                     and scan_job.job_name in self.unfinished_job_names(label)
-                                    for scan_job in self.job_dict[label].get('scan', dict()).values()
-                                    for scan_torsion in nested_torsions(scan_job.torsions) or []):
+                                    for scan_job in self.job_dict[label].get('scan', dict()).values()):
                     # This is a "normal" ESS scan (not directed). Collect for potential pipe batching.
                     ess_rotor_indices.append(i)
 
@@ -2989,6 +3047,9 @@ class Scheduler(object):
                 if i in piped_rotors:
                     continue
                 rotor = self.species_dict[label].rotors_dict[i]
+                if ND_SCAN_FAILED in (rotor.get('invalidation_reason') or ''):
+                    logger.warning(f'Sending the scan of {label} with pivots {rotor["pivots"]} again, since its last '
+                                   f'run failed.')
                 torsions = rotor['torsion']
                 job_label = label
                 if self.species_dict[label].multi_species:
@@ -6252,6 +6313,8 @@ class Scheduler(object):
         Check that a rotor scan job converged successfully. Also checks (QA) whether the scan is relatively "smooth",
         and whether the optimized geometry indeed represents the minimum energy conformer.
         Recommends whether to use this rotor using the 'successful_rotors' and 'unsuccessful_rotors' attributes.
+        The path of an ND scan that failed is dropped, since an ND scan with a path is one that ended. A restart sends
+        such a scan again.
 
         Args:
             label (str): The species label.
@@ -6271,6 +6334,8 @@ class Scheduler(object):
                 invalidate = True
                 invalidation_reason = 'Internal coordinate error; '
             else:
+                if rotor is not None and (rotor.get('dimensions') or 1) > 1:
+                    rotor.update(scan_path='', invalidation_reason=ND_SCAN_FAILED)
                 self.troubleshoot_ess(label=label,
                                       job=job,
                                       level_of_theory=job.level)
@@ -6357,7 +6422,7 @@ class Scheduler(object):
                     f'has symmetry {self.species_dict[label].rotors_dict[job.rotor_index]["symmetry"]}')
         else:
             # This is an ND scan, pass for now as it is currently not used for computing Q.
-            pass
+            rotor['invalidation_reason'] = rotor['invalidation_reason'].replace(ND_SCAN_FAILED, '')
 
         if invalidate:
             self.species_dict[label].rotors_dict[job.rotor_index]['success'] = None if len(actions) else False

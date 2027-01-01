@@ -51,6 +51,7 @@ FREQ_SECTION_START = "freq_dict = {"
 ROTOR_FALLBACK_SCAN_FAILED = 'scan failed'
 ROTOR_FALLBACK_SCAN_STOPPED = 'scan stopped (lower conformer found)'
 ROTOR_FALLBACK_SCAN_INCOMPLETE = 'scan not completed'
+ROTOR_FALLBACK_DIRECTED_SCAN = 'directed scan (not used as a hindered rotor)'
 ROTOR_FALLBACK_TS_REACTION_ZONE = 'TS reaction zone'
 ROTOR_FALLBACK_RING = 'ring'
 ROTOR_FALLBACK_REACTIVE_RING = 'reactive ring'
@@ -689,6 +690,9 @@ def _classify_rotor_fallback(rotor: dict) -> str:
     if rotor.get('success') is None:
         if any(isinstance(method, dict) and 'change conformer' in method for method in rotor.get('trsh_methods') or list()):
             return ROTOR_FALLBACK_SCAN_STOPPED
+        if rotor.get('scan_path') \
+                and ((rotor.get('directed_scan_type') or 'ess') != 'ess' or (rotor.get('dimensions') or 1) > 1):
+            return ROTOR_FALLBACK_DIRECTED_SCAN
         return ROTOR_FALLBACK_SCAN_INCOMPLETE
     if TS_GRAPH_INVALIDATION_REASON in reason:
         return ROTOR_FALLBACK_TS_GRAPH

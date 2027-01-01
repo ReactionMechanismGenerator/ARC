@@ -1425,6 +1425,22 @@ class TestHarmonicFallbackTorsions(unittest.TestCase):
         self.assertEqual(get_harmonic_fallback_torsions(spc),
                          [{'pivots': [2, 3], 'scan': [1, 2, 3, 9], 'cause': ROTOR_FALLBACK_SCAN_INCOMPLETE, 'reason': ''}])
 
+    def test_a_directed_scan_that_ended_has_its_own_cause(self):
+        """Test that a directed or an ND scan that ended is told apart from a scan that did not end or that failed."""
+        directed = 'directed scan (not used as a hindered rotor)'
+        for given, cause in (({'directed_scan_type': 'cont_opt', 'scan_path': 'scan.yml'}, directed),
+                             ({'directed_scan_type': 'ess', 'dimensions': 2, 'scan_path': 'scan.out'}, directed),
+                             ({'directed_scan_type': 'cont_opt'}, ROTOR_FALLBACK_SCAN_INCOMPLETE),
+                             ({'scan_path': 'scan.out'}, ROTOR_FALLBACK_SCAN_INCOMPLETE),
+                             ({'directed_scan_type': 'cont_opt', 'scan_path': 'scan.yml', 'success': False},
+                              ROTOR_FALLBACK_SCAN_FAILED)):
+            with self.subTest(given=given):
+                spc = ARCSpecies(label='EtOH_directed', smiles='CCO')
+                spc.determine_rotors()
+                spc.rotors_dict[0]['success'] = True
+                spc.rotors_dict[1].update(given)
+                self.assertEqual([entry['cause'] for entry in get_harmonic_fallback_torsions(spc)], [cause])
+
     def test_ts_reaction_zone_and_failed_scan(self):
         """Test that a TS whose rotors all failed lists each one, telling the reaction zone apart from a failed scan."""
         causes = [(entry['pivots'], entry['cause']) for entry in get_harmonic_fallback_torsions(self._ts())]
