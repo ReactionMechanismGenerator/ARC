@@ -1542,6 +1542,14 @@ class TestBuildRotorScan1dTasks(unittest.TestCase):
         tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0], self.level_dict, 'ase', 4096)
         self.assertNotIn('scan_res', tasks[0].input_payload)
 
+    def test_constraints_in_the_payload(self):
+        constraints = [([1, 2], 1.38)]
+        tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0, 1], self.level_dict, 'orca', 4096,
+                                          constraints=constraints)
+        self.assertEqual([task.input_payload['constraints'] for task in tasks], [constraints, constraints])
+        tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0], self.level_dict, 'orca', 4096)
+        self.assertNotIn('constraints', tasks[0].input_payload)
+
 
 class TestTsGuessStamp(unittest.TestCase):
     """The TS guess a task was created for is stamped into its metadata and compared on ingestion."""
