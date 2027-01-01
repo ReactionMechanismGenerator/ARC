@@ -4374,7 +4374,8 @@ class Scheduler(object):
                 self.species_dict[label].rotors_dict[job.rotor_index]['symmetry'] = determine_rotor_symmetry(
                     label=label,
                     pivots=self.species_dict[label].rotors_dict[job.rotor_index]['pivots'],
-                    rotor_path=job.local_path_to_output_file)[0]
+                    rotor_path=job.local_path_to_output_file,
+                    species=self.species_dict[label])[0]
                 logger.info(
                     f'Rotor scan {self.species_dict[label].rotors_dict[job.rotor_index]["scan"]} between pivots '
                     f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]} for {label} '
@@ -4481,7 +4482,8 @@ class Scheduler(object):
                         rotor_dict['success'] = True
                         rotor_dict['symmetry'] = determine_rotor_symmetry(label=label,
                                                                           pivots=rotor_dict['pivots'],
-                                                                          energies=energies)[0]
+                                                                          energies=energies,
+                                                                          species=self.species_dict[label])[0]
                         logger.info(f'Rotor scan {scan} between pivots {pivots} for {label} has symmetry '
                                     f'{rotor_dict["symmetry"]}')
                     else:
