@@ -17,9 +17,10 @@ from unittest.mock import patch
 
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
+from arc.constants import E_h_kJmol
 from arc.exceptions import InputError
 from arc.level import Level
-from arc.parser.parser import parse_geometry
+from arc.parser.parser import parse_1d_scan_energies, parse_geometry
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
 from arc.species.conformers import find_internal_rotors
@@ -1994,6 +1995,80 @@ class TestArkaneOpticalIsomers(unittest.TestCase):
                 output = f.read()
             self.assertIsNotNone(re.search(rf'optical_isomers = {expected},', output), output)
             self.assertEqual(spc.optical_isomers, expected)
+
+
+class TestArkaneScanLog(unittest.TestCase):
+    """Tests for the scan Arkane reads a hindered rotor from."""
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_scan_log_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.orca_scan = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'dft.txt')
+        self.scan_file = os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')
+
+    def render(self, scan_path: str) -> str:
+        """
+        Generate the Arkane file of a methanol with one hindered rotor that was scanned in ``scan_path``.
+
+        Args:
+            scan_path (str): The path to the scan output file.
+
+        Returns:
+            str: The content of the generated file.
+        """
+        spc = ARCSpecies(label='CH3OH', smiles='CO')
+        spc.rotors_dict = {0: {'success': True, 'scan_path': scan_path, 'pivots': [1, 2], 'top': [3, 4, 5],
+                               'symmetry': 3}}
+        output_dict = {'CH3OH': {'paths': {'freq': '/path/freq.out', 'sp': '/path/sp.out', 'composite': ''}}}
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                output_dict=output_dict, species=[spc])
+        adapter.generate_species_files(statmech_dir=self.tmpdir, skip_rotors=False)
+        self.assertNotIn('scan_log', spc.rotors_dict[0])
+        with open(os.path.join(self.tmpdir, 'species', 'CH3OH.py'), 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def test_an_orca_rotor_is_given_to_arkane_as_a_scan_file(self):
+        """An ORCA scan is handed to Arkane as a text file that holds the scan ARC parsed, in degrees and kJ/mol."""
+        content = self.render(self.orca_scan)
+        self.assertIn(f"scanLog=ScanLog('{self.scan_file}'),", content)
+        self.assertNotIn('dft.txt', content)
+        with open(self.scan_file, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[0].split(), ['Angle', '(degrees)', 'Energy', '(kJ/mol)'])
+        rows = [[float(token) for token in line.split()] for line in lines[1:]]
+        energies, angles = parse_1d_scan_energies(log_file_path=self.orca_scan)
+        self.assertEqual(len(rows), 40)
+        self.assertEqual(rows[0][0], 0.0)
+        self.assertEqual(rows[-1][0], 360.0)
+        self.assertAlmostEqual(rows[1][1] - rows[0][1], (-205.56304415 + 205.56412863) * E_h_kJmol, places=2)
+        for row, angle, energy in zip(rows, angles, energies):
+            self.assertAlmostEqual(row[0], angle, delta=0.0051)
+            self.assertAlmostEqual(row[1], energy, delta=0.00051)
+
+    def test_a_gaussian_rotor_is_given_to_arkane_as_its_log(self):
+        """A Gaussian scan log is read by Arkane as it is, and no scan file is written."""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out')
+        content = self.render(path)
+        self.assertIn(f"scanLog=Log('{path}'),", content)
+        self.assertNotIn('ScanLog', content)
+        self.assertFalse(os.path.isfile(self.scan_file))
+
+    def test_an_orca_log_without_a_scan_surface_falls_back_to_the_log_with_a_warning(self):
+        """An ORCA log that holds no scan surface is given to Arkane as its log, and the fallback is logged."""
+        path = os.path.join(self.tmpdir, 'input.log')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('                                 * O   R   C   A *\n\n.... aborting the run\n')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            content = self.render(path)
+        self.assertIn(f"scanLog=Log('{path}'),", content)
+        self.assertFalse(os.path.isfile(self.scan_file))
+        self.assertTrue(any('Could not parse the ORCA scan' in line for line in cm.output))
+
+    def test_a_missing_scan_file_is_given_to_arkane_as_its_path(self):
+        """The path of a scan log that does not exist is written as it is."""
+        path = os.path.join(self.tmpdir, 'missing.log')
+        self.assertIn(f"scanLog=Log('{path}'),", self.render(path))
 
 
 if __name__ == '__main__':
