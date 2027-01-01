@@ -14361,6 +14361,67 @@ class TestDirectedScanPairs(unittest.TestCase):
                 self.assertEqual([call.kwargs['job_type'] for call in run_job.call_args_list
                                   if call.kwargs['label'] == 'spc_cont_opt'], job_types)
 
+    def check_an_ess_scan(self, status, pivots=(['all'],)):
+        """
+        End one scan of the type ``ess`` and check it.
+
+        Args:
+            status (str): The status of the job in its program.
+            pivots (Sequence, optional): The entries of ``directed_rotors``, one scan over both rotors by default.
+
+        Returns:
+            tuple: The species, its first rotor and the scan job.
+        """
+        def prepare(spc):
+            """Ask for these scans."""
+            spc.directed_rotors = {'ess': list(pivots)}
+            spc.determine_rotors()
+
+        self.start('gaussian', 'ess', prepare=prepare)
+        spc = self.scheduler.species_dict['spc_ess']
+        rotor = spc.rotors_dict[0]
+        job = SimpleNamespace(rotor_index=0, job_name='scan_a1', job_status=['done', {'status': status, 'error': ''}],
+                              level=None, local_path_to_output_file=__file__, job_adapter='gaussian',
+                              torsions=rotor['torsion'])
+        rotor['scan_path'] = __file__
+        with patch.object(Scheduler, 'troubleshoot_ess') as troubleshoot_ess:
+            self.scheduler.check_scan_job('spc_ess', job)
+        self.assertEqual(troubleshoot_ess.call_count, int(status != 'done'))
+        return spc, rotor, job
+
+    def test_a_failed_nd_scan_is_not_listed_as_ended(self):
+        """An ND scan that failed is listed as not completed, unlike one that ended. A 1D scan keeps its path."""
+        reason = 'The last run of this scan failed;'
+        for status, pivots, cause, listed, path in (
+                ('errored', (['all'],), 'scan not completed', reason, ''),
+                ('done', (['all'],), 'directed scan (not used as a hindered rotor)', '', __file__),
+                ('errored', ('all',), 'scan not completed', '', __file__)):
+            with self.subTest(status=status, pivots=pivots):
+                spc, rotor, _ = self.check_an_ess_scan(status, pivots)
+                entry = get_harmonic_fallback_torsions(spc)[0]
+                self.assertEqual((entry['cause'], entry['reason'], rotor['scan_path']), (cause, listed, path))
+
+    def test_a_failed_nd_scan_is_sent_again_once(self):
+        """An ND scan that failed is sent again with a warning, not beside its own rerun, and not after it ended."""
+        for state, job_types in (('failed', ['scan']), ('rerun', list()), ('ended', list())):
+            with self.subTest(state=state):
+                spc, rotor, job = self.check_an_ess_scan('errored')
+                if state == 'rerun':
+                    self.scheduler.job_dict['spc_ess'] = {'scan': {'scan_a1': job}}
+                    self.scheduler.running_jobs['spc_ess'] = ['scan_a1']
+                elif state == 'ended':
+                    job.job_status[1]['status'], rotor['scan_path'] = 'done', __file__
+                    self.scheduler.check_scan_job('spc_ess', job)
+                    self.assertEqual(rotor['invalidation_reason'], '')
+                with patch.object(Scheduler, 'run_job') as run_job, self.assertLogs('arc', level='INFO') as captured:
+                    logging.getLogger('arc').info('start')
+                    self.scheduler.run_scan_jobs('spc_ess')
+                self.assertEqual([call.kwargs['job_type'] for call in run_job.call_args_list], job_types)
+                self.assertEqual([record.getMessage() for record in captured.records
+                                  if record.levelno == logging.WARNING],
+                                 [f'Sending the scan of spc_ess with pivots {rotor["pivots"]} again, since its last '
+                                  f'run failed.' for _ in job_types])
+
     def restart_converged(self, method, success, scan_path, edit=None):
         """
         Restart ARC with a wrong pair on a converged species, next to a hydrogen atom that has not run yet.

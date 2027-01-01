@@ -142,6 +142,7 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     settings['rotor_scan_resolution'], settings['servers']
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
+ND_SCAN_FAILED = 'The last run of this scan failed; '
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
 CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
@@ -691,6 +692,21 @@ def is_refused_directed_scan(rotor: dict) -> bool:
     """
     return rotor.get('success') is False and (rotor.get('invalidation_reason') or '').endswith(
         f' does not run {rotor.get("directed_scan_type")} scans')
+
+
+def has_same_pivots(torsions_1: list, torsions_2: list | None) -> bool:
+    """
+    Whether two scans turn about the same bonds, in the same order.
+
+    Args:
+        torsions_1 (list): One torsion, or one for each dimension.
+        torsions_2 (list | None): The same of the other scan.
+
+    Returns:
+        bool: Whether the scans have the same pivots in each dimension.
+    """
+    nested_1, nested_2 = nested_torsions(torsions_1) or list(), nested_torsions(torsions_2) or list()
+    return len(nested_1) == len(nested_2) > 0 and all(is_same_pivot(*pair) for pair in zip(nested_1, nested_2))
 
 
 class Scheduler(object):
@@ -3014,10 +3030,9 @@ class Scheduler(object):
                         rotor.update(cont_indices=list(), original_dihedrals=list(), directed_scan=dict())
                     self.spawn_directed_scan_jobs(label, rotor_index=i)
                 elif not self.rotor_scan_owed_to_a_pipe_run(self.species_dict[label], i) \
-                        and not any(is_same_pivot(torsions, scan_torsion)
+                        and not any(has_same_pivots(torsions, scan_job.torsions)
                                     and scan_job.job_name in self.unfinished_job_names(label)
-                                    for scan_job in self.job_dict[label].get('scan', dict()).values()
-                                    for scan_torsion in nested_torsions(scan_job.torsions) or []):
+                                    for scan_job in self.job_dict[label].get('scan', dict()).values()):
                     # This is a "normal" ESS scan (not directed). Collect for potential pipe batching.
                     ess_rotor_indices.append(i)
 
@@ -3032,6 +3047,9 @@ class Scheduler(object):
                 if i in piped_rotors:
                     continue
                 rotor = self.species_dict[label].rotors_dict[i]
+                if ND_SCAN_FAILED in (rotor.get('invalidation_reason') or ''):
+                    logger.warning(f'Sending the scan of {label} with pivots {rotor["pivots"]} again, since its last '
+                                   f'run failed.')
                 torsions = rotor['torsion']
                 job_label = label
                 if self.species_dict[label].multi_species:
@@ -6295,6 +6313,8 @@ class Scheduler(object):
         Check that a rotor scan job converged successfully. Also checks (QA) whether the scan is relatively "smooth",
         and whether the optimized geometry indeed represents the minimum energy conformer.
         Recommends whether to use this rotor using the 'successful_rotors' and 'unsuccessful_rotors' attributes.
+        The path of an ND scan that failed is dropped, since an ND scan with a path is one that ended. A restart sends
+        such a scan again.
 
         Args:
             label (str): The species label.
@@ -6314,6 +6334,8 @@ class Scheduler(object):
                 invalidate = True
                 invalidation_reason = 'Internal coordinate error; '
             else:
+                if rotor is not None and (rotor.get('dimensions') or 1) > 1:
+                    rotor.update(scan_path='', invalidation_reason=ND_SCAN_FAILED)
                 self.troubleshoot_ess(label=label,
                                       job=job,
                                       level_of_theory=job.level)
@@ -6400,7 +6422,7 @@ class Scheduler(object):
                     f'has symmetry {self.species_dict[label].rotors_dict[job.rotor_index]["symmetry"]}')
         else:
             # This is an ND scan, pass for now as it is currently not used for computing Q.
-            pass
+            rotor['invalidation_reason'] = rotor['invalidation_reason'].replace(ND_SCAN_FAILED, '')
 
         if invalidate:
             self.species_dict[label].rotors_dict[job.rotor_index]['success'] = None if len(actions) else False
