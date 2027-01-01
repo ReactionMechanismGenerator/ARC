@@ -1532,24 +1532,24 @@ def trsh_job_on_server(server: str,
     return node, True
 
 
-def get_lowest_scan_conformer(label: str, energies: list | np.ndarray, log_file: str) -> dict | None:
+def get_lowest_scan_conformer(energies: list | np.ndarray, log_file: str) -> tuple[dict | None, str]:
     """
     Get the geometry of the lowest point of a 1D rotor scan.
 
     Args:
-        label (str): The species label.
         energies (list | np.ndarray): The energies of the scan points.
         log_file (str): The path to the output file of the scan.
 
     Returns:
-        dict | None: The geometry, or ``None`` if the file does not give one geometry for each energy.
+        tuple[dict | None, str]:
+            - The geometry, or ``None`` if the file does not give one geometry for each energy.
+            - Why there is no geometry, ``''`` if there is one.
     """
     xyzs = parse_1d_scan_coords(log_file) or list()
     if len(xyzs) != len(energies):
-        logger.error(f'The rotor scan of {label} has {len(energies)} energies but {len(xyzs)} geometries: {log_file}. '
-                     f'ARC cannot tell which geometry is the lowest one, and does not change the conformer.')
-        return None
-    return xyzs[int(np.argmin(energies))]
+        return None, f'The conformer was not changed, since the scan has {len(energies)} energies but {len(xyzs)} ' \
+                     f'geometries.'
+    return xyzs[int(np.argmin(energies))], ''
 
 
 def scan_quality_check(label: str,
@@ -1711,13 +1711,16 @@ def scan_quality_check(label: str,
             invalidate = True
             invalidation_reason = (f'Another conformer for {label} exists which is '
                                    f'{energy_diff:.2f} kJ/mol lower.')
-            message = (f'Species {label} is not oriented correctly around pivots {pivots}, '
-                       f'searching for a better conformation...')
-            logger.info(message)
-            xyz = get_lowest_scan_conformer(label=label, energies=energies, log_file=log_file)
+            message = f'Species {label} is not oriented correctly around pivots {pivots}'
+            xyz, problem = get_lowest_scan_conformer(energies=energies, log_file=log_file)
             if xyz is not None:
+                message += ', searching for a better conformation...'
+                logger.info(message)
                 actions = {'change conformer': xyz}
                 return invalidate, invalidation_reason, message, actions
+            invalidation_reason += f' {problem}'
+            message += f'. {invalidation_reason}'
+            logger.error(f'{message} The scan file is {log_file}')
 
         if 0 in changed_ic_dict.keys() and len(changed_ic_dict) == 1:
             invalidate = True
@@ -1784,12 +1787,16 @@ def scan_quality_check(label: str,
             invalidate = True
             invalidation_reason = f'Another conformer for {label} exists which is {energy_diff:.2f} kJ/mol lower.'
             message = (f'Species {label} is not oriented correctly around pivots {pivots}. '
-                       f'Another conformer exists which is {energy_diff:.2f} kJ/mol lower. '
-                       f'searching for a better conformation...')
-            logger.info(message)
-            xyz = get_lowest_scan_conformer(label=label, energies=energies, log_file=log_file)
+                       f'Another conformer exists which is {energy_diff:.2f} kJ/mol lower. ')
+            xyz, problem = get_lowest_scan_conformer(energies=energies, log_file=log_file)
             if xyz is not None:
+                message += 'searching for a better conformation...'
+                logger.info(message)
                 actions = {'change conformer': xyz}
+            else:
+                invalidation_reason += f' {problem}'
+                message += problem
+                logger.error(f'{message} The scan file is {log_file}')
             return invalidate, invalidation_reason, message, actions
 
     if (np.max(energies) - np.min(energies)) > maximum_barrier:
