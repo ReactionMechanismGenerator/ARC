@@ -1160,6 +1160,30 @@ H      -1.69381305    0.40788834    0.90078104"""
             energies, _ = parser.parse_1d_scan_energies(path)
             self.assertEqual((len(energies), len(parser.parse_1d_scan_coords(path))), (36, 36))
 
+    def test_an_incomplete_structure_of_an_xtb_scan_is_left_out(self):
+        """In a cut or damaged xTB scan log, each energy keeps the geometry of its own structure."""
+        folder = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'xtb_1')
+        xyzs = parser.parse_1d_scan_coords(os.path.join(folder, 'output.out'))
+        with open(os.path.join(folder, 'xtbscan.log')) as f:
+            lines = f.readlines()
+        starts = [i for i, line in enumerate(lines) if line.strip().isdigit()]
+        damaged = lines[:starts[10] + 1] + [' energy: **********\n'] + lines[starts[10] + 2:]
+        for name, content, expected in (('after an atom count', lines[:starts[30] + 1], xyzs[:29]),
+                                        ('after an energy', lines[:starts[30] + 2], xyzs[:29]),
+                                        ('in the coordinates', lines[:starts[30] + 6], xyzs[:29]),
+                                        ('damaged energy', damaged, xyzs[:9] + xyzs[10:])):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                with open(os.path.join(directory, 'xtbscan.log'), 'w') as f:
+                    f.writelines(content)
+                path = os.path.join(directory, 'output.out')
+                shutil.copyfile(os.path.join(folder, 'output.out'), path)
+                with self.assertLogs('arc', level='WARNING') as captured:
+                    energies, _ = parser.parse_1d_scan_energies(path)
+                self.assertEqual(len(captured.records), 1)
+                self.assertIn('1 incomplete structure', captured.records[0].getMessage())
+                self.assertEqual(len(energies), len(expected))
+                self.assertEqual(parser.parse_1d_scan_coords(path), expected)
+
     def test_parse_1d_scan_coords(self):
         """Test parsing the optimized coordinates of a torsion scan at each optimization point"""
         path_1 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'H2O2.out')
