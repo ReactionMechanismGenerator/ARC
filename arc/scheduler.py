@@ -29,7 +29,8 @@ from arc.checks.freq import (FREQ_ONLY_LINEARIZATION_TOLERANCE, LinearModeShortf
 from arc.checks.ts import (check_imaginary_frequencies,
                            check_irc_species_and_rxn,
                            check_ts,
-                           get_irc_endpoint_start_xyz)
+                           get_irc_endpoint_start_xyz,
+                           get_ts_reacting_bonds)
 from arc.common import (ARC_PATH,
                         almost_equal_coords,
                         extremum_list,
@@ -111,7 +112,7 @@ from arc.species.converter import (check_isomorphism,
                                    xyz_to_str,
                                    )
 from arc.species.perceive import perceive_molecule_from_xyz
-from arc.species.vectors import get_angle, calculate_dihedral_angle
+from arc.species.vectors import calculate_dihedral_angle, calculate_distance, get_angle
 
 if TYPE_CHECKING:
     from arc.job.adapter import JobAdapter
@@ -1836,7 +1837,8 @@ class Scheduler(object):
                           bath_gas=self.bath_gas,
                           checkfile=checkfile,
                           conformer=conformer,
-                          constraints=None,
+                          constraints=self.get_scan_constraints(label=label, job_adapter=job_adapter, xyz=xyz)
+                          if job_type == 'scan' else None,
                           cpu_cores=cpu_cores,
                           dihedral_increment=dihedral_increment,
                           dihedrals=dihedrals,
@@ -1906,6 +1908,45 @@ class Scheduler(object):
             self.server_job_ids.append(job.job_id)
         self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
         self.save_restart_dict()
+
+    def get_scan_constraints(self,
+                             label: str | list[str] | None,
+                             job_adapter: str,
+                             xyz: dict | None = None,
+                             ) -> list[tuple[list[int], float]] | None:
+        """
+        Get the constraints to apply throughout a rotor scan job.
+
+        The bonds that the reaction forms and breaks are held at their TS lengths in the ORCA scan of a TS.
+        No constraints are applied to a species that is not a TS or in any other ESS, nor to a TS whose reacting
+        bonds cannot be determined with certainty, e.g., if one of them is too long. See ``get_ts_reacting_bonds()``.
+
+        Args:
+            label (str | list[str] | None): The species label, or labels for a multi-species job.
+            job_adapter (str): The job adapter of the scan.
+            xyz (dict, optional): The coordinates the scan starts from. Defaults to the coordinates of the species.
+
+        Returns:
+            list[tuple[list[int], float]] | None:
+                Entries are 1-indexed atom indices and the respective value. ``None`` if nothing is constrained.
+        """
+        if job_adapter != 'orca' or not isinstance(label, str) or not self.species_dict[label].is_ts:
+            return None
+        species = self.species_dict[label]
+        xyz = xyz or species.get_xyz(generate=False)
+        reaction = self.rxn_dict.get(species.rxn_index)
+        bonds = None
+        if reaction is not None and isinstance(xyz, dict):
+            try:
+                bonds = get_ts_reacting_bonds(reaction=reaction, ts_xyz=xyz)
+            except Exception as e:
+                logger.warning(f'Determining the reacting bonds of TS {label} failed with {type(e).__name__}: {e}')
+        if bonds is None:
+            logger.warning(f'Could not determine the reacting bonds of TS {label}. '
+                           f'Running its ORCA rotor scan as a TS optimization with no constraints.')
+            return None
+        return [([atom + 1 for atom in bond], calculate_distance(coords=xyz['coords'], atoms=list(bond)))
+                for bond in bonds]
 
     def set_scan_resolution(self, args: dict, job_type: str) -> dict:
         """
@@ -7017,7 +7058,8 @@ class Scheduler(object):
         """
         Troubleshooting rotor scans
         Using the following methods:
-        1. freeze: freezing specific internal coordinates or all torsions other than the scan's pivots
+        1. freeze: freezing specific internal coordinates or all torsions other than the scan's pivots.
+           Not available in ORCA, where only the resolution is increased if both are requested.
         2. inc_res: increasing the scan resolution.
         3. change conformer: changing to a conformer with a lower energy
 
@@ -7129,6 +7171,8 @@ class Scheduler(object):
             self.output[label]['conformers'] += 'Unconverged'
             self.output[label]['convergence'] = False
         else:
+            if job.job_adapter == 'orca' and 'inc_res' in methods:
+                methods = {'inc_res': methods['inc_res']}
             # Get the scan_list, useful for freezing or increasing the scan resolution.
             scan_list = [rotor_dict['scan'] for rotor_dict in
                          self.species_dict[label].rotors_dict.values()]
@@ -7147,6 +7191,9 @@ class Scheduler(object):
                              f'{label} failed. Got:\n{e}\nJob info:\n{job}')
             except InputError as e:
                 logger.debug(f'Got invalid input for trsh_scan_job: {e}\nJob info:\n{job}')
+            except NotImplementedError as e:
+                logger.error(f'Cannot troubleshoot the rotor scan of pivots '
+                             f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]} for {label}: {e}')
             else:
                 if scan_trsh or job.scan_res != scan_res:
                     for action in used_trsh_methods:

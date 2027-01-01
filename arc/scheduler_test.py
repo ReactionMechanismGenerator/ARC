@@ -37,6 +37,7 @@ from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDP
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_comment)
 from arc.checks.ts import check_ts
+from arc.checks.ts_test import H2O_NC3H7_TS_XYZ
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
                         save_yaml_file)
 from arc.constants import E_h_kJmol
@@ -14571,6 +14572,170 @@ class TestScanSoftwareStamp(unittest.TestCase):
                 self.assertEqual(sched.running_jobs['TS0'], list())
                 self.assertIs(rotor['success'], False)
                 self.assertEqual(rotor['invalidation_reason'], REACTIVE_RING_INVALIDATION_REASON)
+
+
+class TestScanConstraints(unittest.TestCase):
+    """
+    Contains unit tests for the constraints of rotor scan jobs.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class. Jobs are registered without being executed.
+        """
+        execute_patch = patch.object(JobAdapter, 'execute', autospec=True,
+                                     side_effect=lambda job: job.write_initiated_job_to_csv_file())
+        execute_patch.start()
+        self.addCleanup(execute_patch.stop)
+
+    def get_scheduler(self, scan_level: Level, ts_xyz: str = H2O_NC3H7_TS_XYZ) -> Scheduler:
+        """
+        Get a scheduler of the H2O + n-C3H7 reaction with an optimized TS that has two rotors.
+
+        Args:
+            scan_level (Level): The level of theory of the rotor scans.
+            ts_xyz (str, optional): The TS coordinates.
+
+        Returns:
+            Scheduler: The scheduler.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_test_scan_constraints_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        r_species = [ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='nC3H7', smiles='[CH2]CC')]
+        p_species = [ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='C3H8', smiles='CCC')]
+        rxn = ARCReaction(r_species=r_species, p_species=p_species)
+        rxn.index = 0
+        job_types = {**initialize_job_types(), 'rotors': True}
+        sched = Scheduler(project='scan_constraints', project_directory=project_directory,
+                          ess_settings={'gaussian': ['local'], 'orca': ['local']},
+                          species_list=r_species + p_species, rxn_list=[rxn],
+                          opt_level=Level(method='wb97xd', basis='def2tzvp'),
+                          freq_level=Level(method='wb97xd', basis='def2tzvp'),
+                          sp_level=Level(method='wb97xd', basis='def2tzvp'),
+                          conformer_opt_level=Level(method='wb97xd', basis='def2svp'),
+                          ts_guess_level=Level(method='wb97xd', basis='def2svp'),
+                          scan_level=scan_level, job_types=job_types, testing=True)
+        self.ts_label = rxn.ts_species.label
+        for label, xyz in [(self.ts_label, ts_xyz), ('C3H8', sched.species_dict['C3H8'].get_xyz())]:
+            species = sched.species_dict[label]
+            species.final_xyz = str_to_xyz(xyz) if isinstance(xyz, str) else xyz
+            torsions = [[1, 3, 4, 5], [3, 4, 5, 10]] if species.is_ts else [[3, 0, 1, 2], [0, 1, 2, 8]]
+            species.rotors_dict = {
+                i: {'pivots': [torsion[1] + 1, torsion[2] + 1], 'torsion': torsion,
+                    'scan': [atom + 1 for atom in torsion], 'scan_path': '', 'invalidation_reason': '',
+                    'success': None, 'symmetry': None, 'times_dihedral_set': 0, 'trsh_methods': list(),
+                    'trsh_counter': 0, 'dimensions': 1, 'directed_scan_type': 'ess', 'directed_scan': dict(),
+                    } for i, torsion in enumerate(torsions)}
+            sched.running_jobs[label] = list()
+            sched.job_dict[label] = dict()
+        return sched
+
+    def assert_reacting_bonds_are_held(self, job: JobAdapter):
+        """Assert that a job is an ORCA scan that holds the O-H and H-C bonds of the H2O + n-C3H7 TS."""
+        self.assertEqual(job.job_adapter, 'orca')
+        self.assertEqual([atoms for atoms, _ in job.constraints], [[1, 2], [2, 4]])
+        for (_, length), expected_length in zip(job.constraints, [1.3838, 1.1851]):
+            self.assertAlmostEqual(length, expected_length, places=3)
+
+    def test_an_orca_ts_scan_holds_the_reacting_bonds(self):
+        """Test that all ways of launching an ORCA scan of a TS hold its reacting bonds"""
+        sched = self.get_scheduler(Level(method='wb97x-d3', basis='def2tzvp', software='orca'))
+        sched.run_scan_jobs(self.ts_label)
+        jobs = sched.job_dict[self.ts_label]['scan']
+        self.assertEqual(len(jobs), 2)
+        sched.spawn_directed_scan_jobs(self.ts_label, rotor_index=0)
+        self.assertEqual(len(jobs), 3)
+        first_job = next(iter(jobs.values()))
+        sched._run_a_job(job=first_job, label=self.ts_label, rerun=True)
+        self.assertEqual(len(jobs), 4)
+        sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+        success, _ = sched.troubleshoot_scan_job(job=first_job, methods={'inc_res': None})
+        self.assertTrue(success)
+        self.assertEqual(len(jobs), 5)
+        self.assertEqual(list(jobs.values())[-1].scan_res, 4)
+        for job in jobs.values():
+            self.assert_reacting_bonds_are_held(job)
+        first_job.write_input_file()
+        with open(os.path.join(first_job.local_path, settings['input_filenames']['orca']), 'r') as f:
+            content = f.read()
+        self.assertIn('\n!Opt \n', content)
+        self.assertIn('%geom\nConstraints\n{ B 0 1 C }\n{ B 1 3 C }\nend\n'
+                      'Scan\nD 1 3 4 5 = -62.4, 297.6, 46\nend\nend\n', content)
+
+    def test_an_orca_ts_scan_in_another_atom_order(self):
+        """Test that the constraints of a TS that is not in the atom order of the reactants are in its own order"""
+        level = Level(method='wb97x-d3', basis='def2tzvp', software='orca')
+        lines = H2O_NC3H7_TS_XYZ.splitlines()
+        sched = self.get_scheduler(level, ts_xyz='\n'.join(lines[3:] + lines[:3]))
+        self.assertEqual([atoms for atoms, _ in sched.get_scan_constraints(self.ts_label, 'orca')], [[1, 12], [11, 12]])
+        for (_, length), expected_length in zip(sched.get_scan_constraints(self.ts_label, 'orca'), [1.1851, 1.3838]):
+            self.assertAlmostEqual(length, expected_length, places=3)
+
+    def test_other_scans_are_not_constrained(self):
+        """Test that a Gaussian scan of a TS and an ORCA scan of a non-TS species have no constraints"""
+        for software, method, is_ts in [('gaussian', 'wb97xd', True), ('orca', 'wb97x-d3', False)]:
+            with self.subTest(software=software):
+                sched = self.get_scheduler(Level(method=method, basis='def2tzvp', software=software))
+                label = self.ts_label if is_ts else 'C3H8'
+                sched.run_scan_jobs(label)
+                jobs = sched.job_dict[label]['scan'].values()
+                self.assertEqual([job.job_adapter for job in jobs], [software] * 2)
+                self.assertEqual([job.constraints for job in jobs], [list()] * 2)
+
+    def test_an_orca_ts_scan_with_unknown_reacting_bonds(self):
+        """Test that an ORCA scan of a TS whose reacting bonds are unknown runs with no constraints"""
+        level = Level(method='wb97x-d3', basis='def2tzvp', software='orca')
+        separated = str_to_xyz(H2O_NC3H7_TS_XYZ)
+        separated = xyz_to_str({**separated, 'coords': tuple((x, y - 2 if i < 3 else y, z) for i, (x, y, z)
+                                                             in enumerate(separated['coords']))})
+        for ts_xyz, drop_reaction in [(separated, False), (H2O_NC3H7_TS_XYZ, True)]:
+            with self.subTest(drop_reaction=drop_reaction):
+                sched = self.get_scheduler(level, ts_xyz=ts_xyz)
+                if drop_reaction:
+                    sched.species_dict[self.ts_label].rxn_index = None
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    sched.run_job(label=self.ts_label, job_type='scan', level_of_theory=level, rotor_index=0,
+                                  xyz=sched.species_dict[self.ts_label].final_xyz)
+                self.assertIn(f'Could not determine the reacting bonds of TS {self.ts_label}', '\n'.join(logs.output))
+                job = list(sched.job_dict[self.ts_label]['scan'].values())[0]
+                self.assertEqual(job.constraints, list())
+
+    def test_a_failed_determination_of_the_reacting_bonds_does_not_stop_a_scan(self):
+        """Test that an ORCA scan of a TS runs with no constraints if determining its reacting bonds raises"""
+        level = Level(method='wb97x-d3', basis='def2tzvp', software='orca')
+        sched = self.get_scheduler(level)
+        with patch('arc.scheduler.get_ts_reacting_bonds', side_effect=SpeciesError('no coordinates')), \
+                self.assertLogs('arc', level='WARNING') as logs:
+            sched.run_scan_jobs(self.ts_label)
+        self.assertIn('SpeciesError: no coordinates', '\n'.join(logs.output))
+        jobs = sched.job_dict[self.ts_label]['scan'].values()
+        self.assertEqual([job.constraints for job in jobs], [list()] * 2)
+
+    def test_troubleshooting_an_orca_scan(self):
+        """Test that an ORCA scan is repeated at finer resolutions down to 1 degree, and that torsions are not frozen"""
+        sched = self.get_scheduler(Level(method='wb97x-d3', basis='def2tzvp', software='orca'))
+        sched.run_scan_jobs(self.ts_label)
+        jobs = sched.job_dict[self.ts_label]['scan']
+        sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+        job = next(iter(jobs.values()))
+        for scan_res in [4, 2, 1]:
+            success, actions = sched.troubleshoot_scan_job(job=job, methods={'inc_res': None, 'freeze': 'all'})
+            self.assertTrue(success)
+            self.assertEqual(actions, {'scan_trsh': '', 'scan_res': scan_res})
+            sched.species_dict[self.ts_label].rotors_dict[0]['trsh_methods'].append(actions)
+            job = list(jobs.values())[-1]
+            self.assertEqual(job.scan_res, scan_res)
+            self.assert_reacting_bonds_are_held(job)
+        self.assertEqual(len(jobs), 5)
+        success, actions = sched.troubleshoot_scan_job(job=job, methods={'inc_res': None, 'freeze': 'all'})
+        self.assertFalse(success)
+        self.assertEqual(actions, dict())
+        sched.species_dict[self.ts_label].rotors_dict[0]['trsh_counter'] = 0
+        with patch('arc.job.trsh.determine_ess', return_value='orca'), self.assertLogs('arc', level='ERROR') as logs:
+            success, _ = sched.troubleshoot_scan_job(job=job, methods={'freeze': 'all'})
+        self.assertFalse(success)
+        self.assertEqual(len(jobs), 5)
+        self.assertIn('Cannot troubleshoot the rotor scan', '\n'.join(logs.output))
 
 
 class TestSchedulerReactionChargeBalance(unittest.TestCase):

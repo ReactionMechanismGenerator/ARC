@@ -73,6 +73,7 @@ def _make_mock_sched(project_directory):
     sched.adaptive_levels = None
     for method in ('get_job_level', 'determine_adaptive_level', 'get_single_electron_level'):
         setattr(sched, method, functools.partial(getattr(Scheduler, method), sched))
+    sched.get_scan_constraints.return_value = None
     return sched
 
 
@@ -283,6 +284,15 @@ class TestTryPipeRotorScans(unittest.TestCase):
         self.planner.try_pipe_rotor_scans_1d('H2O', list(range(12)))
         pipe = list(self.coord.active_pipes.values())[0]
         self.assertTrue(all(task.input_payload['scan_res'] == 4.0 for task in pipe.tasks))
+
+    def test_scan_constraints_reach_the_payload(self):
+        """The constraints of the Scheduler for the deduced adapter are carried by all of the tasks."""
+        constraints = [([1, 2], 1.38)]
+        self.sched.get_scan_constraints.return_value = constraints
+        self.planner.try_pipe_rotor_scans_1d('H2O', list(range(12)))
+        self.sched.get_scan_constraints.assert_called_once_with(label='H2O', job_adapter='gaussian')
+        pipe = list(self.coord.active_pipes.values())[0]
+        self.assertEqual([task.input_payload['constraints'] for task in pipe.tasks], [constraints] * 12)
 
 
 class TestSingleElectronSpeciesAreNotPiped(unittest.TestCase):
