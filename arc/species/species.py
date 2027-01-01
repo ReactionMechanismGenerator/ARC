@@ -1645,53 +1645,42 @@ class ARCSpecies(object):
 
     def initialize_directed_rotors(self):
         """
-        Initialize self.directed_rotors, correcting the input to nested lists and to torsions instead of pivots.
-        Also modifies self.rotors_dict to remove respective 1D rotors dicts if appropriate and adds ND rotors dicts.
-        Principally, from this point we don't really need self.directed_rotors, self.rotors_dict should have all
-        relevant rotors info for the species, including directed and ND rotors.
+        Put the scans that ``self.directed_rotors`` asks for into ``self.rotors_dict``, and remove the 1D rotors that
+        they replace. ``self.directed_rotors`` stays as the user gave it, so the rotors can be found again, e.g., for
+        another guess of a TS. A restart file of an earlier version has four-atom scans there, which are read as their
+        pivots. Nothing is done for a TS that has no graph yet. A scan over a pair that is no rotor of a TS is left out,
+        since another guess may have it. ``warn_if_directed_rotors_are_missing()`` names it after the optimization.
 
         Raises:
-            SpeciesError: If the pivots don't represent a dihedral in the species.
+            SpeciesError: If the pivots don't represent a dihedral in a species that is no TS.
         """
-        if self.directed_rotors:
+        if self.directed_rotors and not (self.is_ts and self.mol is None):
             all_pivots = [rotor_dict['pivots'] for rotor_dict in self.rotors_dict.values()]
-            directed_rotors, directed_rotors_scans = dict(), dict()
+            directed_rotors = {key: list() for key in self.directed_rotors}
             for key, vals in self.directed_rotors.items():
                 # Reformat as nested lists.
-                directed_rotors[key] = list()
                 for val1 in vals:
-                    if len(val1) != 2 and val1 not in ['all', ['all']]:
-                        raise SpeciesError(f'directed_scan pivots must be lists of length 2, got {val1}.')
-                    if isinstance(val1, (tuple, list)) and isinstance(val1[0], int):
-                        corrected_val = val1 if list(val1) in all_pivots else [val1[1], val1[0]]  # re-order if needed
-                        directed_rotors[key].append([list(corrected_val)])
-                    elif isinstance(val1, (tuple, list)) and isinstance(val1[0], (tuple, list)):
-                        directed_rotors[key].append([list(val2 if list(val2) in all_pivots else [val2[1], val2[0]])
-                                                     for val2 in val1])
-                    elif val1 == 'all':
+                    if val1 == 'all':
                         # 1st level all, add all pivots, they will be treated separately
-                        for i in range(self.number_of_rotors):
-                            if [self.rotors_dict[i]['pivots']] not in directed_rotors[key]:
-                                directed_rotors[key].append([self.rotors_dict[i]['pivots']])
+                        directed_rotors[key].extend([pivots] for pivots in all_pivots
+                                                    if [pivots] not in directed_rotors[key])
                     elif val1 == ['all']:
                         # 2nd level all, add all pivots, they will be treated together
-                        directed_rotors[key].append(all_pivots)
-                    elif len(val1) != 2:
-                        raise SpeciesError(f'directed_scan pivots must be lists of length 2, got {val1}.')
-                    elif isinstance(val1, (tuple, list)) and isinstance(val1[0], int):
-                        corrected_val = val1 if list(val1) in all_pivots else [val1[1], val1[0]]
-                        directed_rotors[key].append([list(corrected_val)])
-                    elif isinstance(val1, (tuple, list)) and isinstance(val1[0], (tuple, list)):
-                        directed_rotors[key].append([list(val2 if list(val2) in all_pivots else [val2[1], val2[0]])
-                                                     for val2 in val1])
+                        directed_rotors[key].extend([all_pivots] if all_pivots else list())
+                    else:
+                        pairs = get_directed_pivots(val1)
+                        if not pairs or any(len(pair) != 2 for pair in pairs):
+                            raise SpeciesError(f'directed_scan pivots must be lists of length 2, got {val1}.')
+                        directed_rotors[key].append([pair if pair in all_pivots else pair[::-1] for pair in pairs])
             for key, vals1 in directed_rotors.items():
-                # check
-                for vals2 in vals1:
-                    for val in vals2:
-                        if val not in all_pivots:
-                            raise SpeciesError(f'The pivots {val} do not represent a rotor in species {self.label}. '
-                                               f'Valid rotor pivots are: {all_pivots}\n\n'
-                                               f'Species coordinates:\n{xyz_to_str(self.get_xyz())}')
+                for vals2 in list(vals1):
+                    missing = [val for val in vals2 if val not in all_pivots]
+                    if missing and not self.is_ts:
+                        raise SpeciesError(f'The pivots {missing[0]} do not represent a rotor in species {self.label}. '
+                                           f'Valid rotor pivots are: {all_pivots}\n\n'
+                                           f'Species coordinates:\n{xyz_to_str(self.get_xyz())}')
+                    if missing:
+                        vals1.remove(vals2)
             # Modify self.rotors_dict to remove respective 1D rotors dicts and add ND rotors dicts.
             rotor_indices_to_del = list()
             for key, vals in directed_rotors.items():
@@ -1737,17 +1726,22 @@ class ARCSpecies(object):
             for i, rotor_dict in enumerate(list(self.rotors_dict.values())):
                 new_rotors_dict[i] = rotor_dict
             self.rotors_dict = new_rotors_dict
-            self.number_of_rotors = i + 1
+            self.number_of_rotors = len(self.rotors_dict)
 
-            # Replace pivots with four-atom scans.
-            for key, vals in directed_rotors.items():
-                directed_rotors_scans[key] = list()
-                for pivots_list in vals:
-                    for rotors_dict in self.rotors_dict.values():
-                        if rotors_dict['pivots'] == pivots_list:
-                            directed_rotors_scans[key].append(rotors_dict['scan'])
-                            break
-            self.directed_rotors = directed_rotors_scans
+    def warn_if_directed_rotors_are_missing(self) -> None:
+        """
+        Warn of each scan in ``self.directed_rotors`` that is not run, since this TS has no rotor with its pivots.
+        """
+        if not self.is_ts or not self.directed_rotors or self.rotors_dict is None or self.mol is None:
+            return
+        present = [pair for rotor in self.rotors_dict.values() for pair in get_directed_pivots(rotor['pivots'])]
+        for key, vals in self.directed_rotors.items():
+            for val in vals:
+                pairs = list() if val in ['all', ['all']] else get_directed_pivots(val)
+                missing = [pair for pair in pairs if pair not in present and pair[::-1] not in present]
+                if missing:
+                    logger.warning(f'Not running the {key} scan of {self.label} that was asked for the pivots {pairs}, '
+                                   f'since this TS has no rotor with the pivots {missing}.')
 
     def set_dihedral(self,
                      scan: list,
@@ -3528,6 +3522,22 @@ def lift_legacy_extension_keys(species_dict: dict) -> dict:
             tool_block[key] = value
     species_dict['extensions'] = extensions
     return species_dict
+
+
+def get_directed_pivots(entry: list | tuple) -> list[list[int]]:
+    """
+    Get the pivots of one entry of ``directed_rotors``, or of one rotor.
+
+    Args:
+        entry (list | tuple): A pair, e.g., ``[1, 2]``, or a list of pairs, e.g., ``[[1, 2], [2, 3]]``. In a list, a
+                              four-atom scan is read as its pivots, since older restart files have such scans.
+
+    Returns:
+        list[list[int]]: The pivots.
+    """
+    if entry and isinstance(entry[0], int):
+        return [list(entry)]
+    return [list(pair[1:3] if len(pair) == 4 else pair) for pair in entry]
 
 
 def process_run_time(run_time: datetime.timedelta | int | float | None,

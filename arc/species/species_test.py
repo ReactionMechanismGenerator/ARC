@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.species.species module
 """
 
+import copy
 import datetime
 import math
 import os
@@ -880,11 +881,14 @@ H      -1.97060638    1.29922153   -0.25658392"""
                             }
         spc1 = ARCSpecies(label='spc1', smiles='CCCC', xyz=xyz1, directed_rotors=directed_rotors1)
         spc1.determine_rotors()  # also initializes directed_rotors
-        self.assertIn([[3, 1, 2, 4]], spc1.directed_rotors['cont_opt'])
-        self.assertIn([[2, 1, 3, 9]], spc1.directed_rotors['cont_opt'])
-        self.assertIn([[1, 2, 4, 12]], spc1.directed_rotors['cont_opt'])
-        self.assertIn([3, 1, 2, 4], spc1.directed_rotors['brute_force_sp'][0])
-        self.assertIn([[3, 1, 2, 4], [2, 1, 3, 9]], spc1.directed_rotors['brute_force_opt'])
+        self.assertEqual(spc1.directed_rotors, {'cont_opt': ['all'],
+                                                'brute_force_sp': [['all'], [1, 2]],
+                                                'brute_force_opt': [[1, 2], [1, 3], [2, 4], [[1, 2], [1, 3]]]})
+        scans = [(rotor['directed_scan_type'], rotor['scan']) for rotor in spc1.rotors_dict.values()]
+        for scan in ([[3, 1, 2, 4]], [[2, 1, 3, 9]], [[1, 2, 4, 12]]):
+            self.assertIn(('cont_opt', scan), scans)
+        self.assertIn(('brute_force_sp', [[3, 1, 2, 4], [2, 1, 3, 9], [1, 2, 4, 12]]), scans)
+        self.assertIn(('brute_force_opt', [[3, 1, 2, 4], [2, 1, 3, 9]]), scans)
         self.assertEqual(len(spc1.rotors_dict.keys()), 9)
         self.assertEqual(spc1.rotors_dict[3]['dimensions'], 3)
         self.assertIn([1, 3], spc1.rotors_dict[3]['pivots'])
@@ -894,9 +898,49 @@ H      -1.97060638    1.29922153   -0.25658392"""
 
         spc2 = ARCSpecies(label='propanol', smiles='CCO', directed_rotors={'brute_force_sp': [['all']]})
         spc2.determine_rotors()  # also initializes directed_rotors
-        self.assertEqual(spc2.directed_rotors, {'brute_force_sp': [[[4, 1, 2, 3], [1, 2, 3, 9]]]})
+        self.assertEqual(spc2.directed_rotors, {'brute_force_sp': [['all']]})
+        self.assertEqual(spc2.rotors_dict[0]['scan'], [[4, 1, 2, 3], [1, 2, 3, 9]])
         self.assertEqual(len(spc2.rotors_dict), 1)
         self.assertEqual(spc2.rotors_dict[0]['dimensions'], 2)
+
+    def test_directed_rotors_are_found_again(self):
+        """The same scans are found a second time, and from the four-atom scans of an older restart file."""
+        for directed, older in (({'cont_opt': [[1, 2]]}, {'cont_opt': [[[4, 1, 2, 3]]]}),
+                                ({'brute_force_sp': [['all']]}, {'brute_force_sp': [[[4, 1, 2, 3], [1, 2, 3, 9]]]}),
+                                ({'cont_opt': ['all']}, {'cont_opt': [[[4, 1, 2, 3]], [[1, 2, 3, 9]]]})):
+            with self.subTest(directed=directed):
+                spc = ARCSpecies(label='ethanol', smiles='CCO', directed_rotors=directed)
+                spc.determine_rotors()
+                rotors = copy.deepcopy(spc.rotors_dict)
+                self.assertEqual(spc.number_of_rotors, len(rotors))
+                self.assertEqual(spc.directed_rotors, directed)
+                spc.rotors_dict, spc.number_of_rotors = dict(), 0
+                spc.determine_rotors()
+                self.assertEqual(spc.rotors_dict, rotors)
+                spc.directed_rotors, spc.rotors_dict, spc.number_of_rotors = older, dict(), 0
+                spc.determine_rotors()
+                self.assertEqual(spc.rotors_dict, rotors)
+
+    def test_directed_rotors_that_are_not_pivots(self):
+        """A list of three or four atoms, or a pair that is no rotor, is an error for a species that is no TS."""
+        for scan, message in (([1, 2, 3], 'length 2'), ([4, 1, 2, 3], 'length 2'), ([[1, 2, 3]], 'length 2'),
+                              ([1, 3], 'do not represent a rotor')):
+            with self.subTest(scan=scan):
+                spc = ARCSpecies(label='ethanol', smiles='CCO', directed_rotors={'cont_opt': [scan]})
+                with self.assertRaisesRegex(SpeciesError, message):
+                    spc.determine_rotors()
+
+    def test_directed_rotors_of_three_pairs_and_of_no_rotor(self):
+        """A scan over three named pairs is one rotor, and all rotors of a species without a rotor are none."""
+        spc = ARCSpecies(label='nbutane', smiles='CCCC', directed_rotors={'brute_force_sp': [[[1, 2], [2, 3], [3, 4]]]})
+        spc.determine_rotors()
+        self.assertEqual([(rotor['pivots'], rotor['dimensions']) for rotor in spc.rotors_dict.values()],
+                         [([[1, 2], [2, 3], [3, 4]], 3)])
+        for directed in ({'cont_opt': ['all']}, {'cont_opt': [['all']]}):
+            with self.subTest(directed=directed):
+                spc = ARCSpecies(label='methane', smiles='C', directed_rotors=directed)
+                spc.determine_rotors()
+                self.assertEqual((spc.rotors_dict, spc.number_of_rotors), (dict(), 0))
 
     def test_xyz_format_conversion(self):
         """Test conversions from string to dict xyz formats"""

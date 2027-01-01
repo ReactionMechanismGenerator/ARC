@@ -957,12 +957,18 @@ class Scheduler(object):
                 # Evaluated before determine_rotors(), which adds never-scanned rotors to any species whose
                 # restored number_of_rotors is 0; asking afterwards would re-scan every converged species.
                 restored_rotor_scans_owed = self.rotor_scans_pending_on_restart(species, include_failed=False)
-                if self.job_types['rotors'] and (not species.number_of_rotors or species.is_ts) \
+                if species.is_ts and species.chosen_ts is not None and species.final_xyz is None \
+                        and not species.rotors_dict \
+                        and (self.job_types['opt'] or self.composite_method and self.job_types['conf_opt']):
+                    self.clear_ts_graph(species.label)
+                elif self.job_types['rotors'] and (not species.number_of_rotors or species.is_ts) \
                         and species.rotors_dict is not None:
                     # if species.rotors_dict is None, it means the species is marked to not spawn rotor scans
                     species.determine_rotors(reaction=self.rxn_dict.get(species.rxn_index))
                     if species.is_ts:
                         self.cancel_reactive_ring_scan_jobs(label=species.label)
+                        if not self.job_types['opt']:
+                            species.warn_if_directed_rotors_are_missing()
                 if not self.job_types['opt'] and species.final_xyz is not None:
                     # opt wasn't asked for, and it's not needed, declare it as converged
                     self.output[species.label]['job_types']['opt'] = True
@@ -3703,6 +3709,7 @@ class Scheduler(object):
         if self.job_types['rotors'] and self.species_dict[label].irc_label is None:
             self.warn_if_ts_rotors_changed(label)
             self.species_dict[label].determine_rotors(reaction=self.rxn_dict.get(self.species_dict[label].rxn_index))
+            self.species_dict[label].warn_if_directed_rotors_are_missing()
             self.run_scan_jobs(label)
 
         # Spawn post sp actions if this is a composite job.
@@ -5299,7 +5306,9 @@ class Scheduler(object):
         """
         Clear the graph of a TS unless it has ``keep_mol``, since it holds the bonds of another geometry: that of the
         abandoned guess, or that of the first guess after a restart. The rotors are cleared as well, unless
-        ``rotors_dict`` is ``None``, which means that none is scanned. ``spawn_post_opt_jobs()`` finds both again.
+        ``rotors_dict`` is ``None``, which means that none is scanned. ``spawn_post_opt_jobs()`` finds both again. A
+        restart between the choice of a guess and the end of its optimization clears them too, since loading the TS
+        perceives a graph from the guess.
         """
         if self.job_types['rotors'] and self.species_dict[label].rotors_dict is not None:
             self.species_dict[label].rotors_dict, self.species_dict[label].number_of_rotors = dict(), 0

@@ -7916,6 +7916,112 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
     @patch('arc.scheduler.Scheduler.run_scan_jobs')
     @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_restart_during_the_optimization_of_a_ts_changes_no_rotor(self, mock_run_job, mock_run_scan_jobs):
+        """A restart between the choice of a guess and the end of its optimization changes no rotor."""
+        ethyl, h_addition, acetyl, ch3_addition = self.ts_geometries
+        for guess, optimized, pivots in ((ethyl, h_addition, []), (h_addition, ethyl, [[1, 2]]),
+                                         (acetyl, ch3_addition, [[1, 2]])):
+            for restart in (False, True):
+                with self.subTest(pivots=pivots, restart=restart):
+                    sched = self.get_scheduler_of_a_chosen_guess(optimized, guess, restart=restart)
+                    with self.assertLogs('arc', level='INFO') as logs:
+                        self.assertEqual(self.get_ts_pivots_after_opt(sched, optimized), pivots)
+                        sched.switch_ts('TS0')
+                    self.assertEqual([record.getMessage() for record in logs.records
+                                      if record.levelno == logging.WARNING and 'rotors of TS0' in record.getMessage()],
+                                     list())
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_restart_with_no_optimization_of_a_ts_scans_the_rotors_of_its_guess(self, mock_run_job,
+                                                                                  mock_run_scan_jobs):
+        """The rotors of the chosen guess are kept at a restart if no optimization follows that finds them again."""
+        ethyl, h_addition, _, _ = self.ts_geometries
+        content = self.get_scheduler_of_a_chosen_guess(
+            h_addition, ethyl, directed_rotors={'cont_opt': [[1, 2], [1, 3]]}).species_dict['TS0'].as_dict()
+        composite = Level(repr='cbs-qb3')
+        for opt, conf_opt, method, scans in ((False, False, None, 1), (False, False, composite, 1),
+                                             (False, True, composite, 0), (True, False, None, 0)):
+            with self.subTest(opt=opt, conf_opt=conf_opt, composite=method is not None):
+                mock_run_scan_jobs.reset_mock()
+                with self.assertLogs('arc', level='INFO') as logs:
+                    sched = self.get_scheduler_of_two_ts_guesses(
+                        None, None, ts=ARCSpecies(species_dict=copy.deepcopy(content)), opt=opt, conf_opt=conf_opt,
+                        composite_method=method)
+                self.assertEqual([rotor['pivots'] for rotor in sched.species_dict['TS0'].rotors_dict.values()],
+                                 [[[1, 2]]] * scans)
+                self.assertEqual(mock_run_scan_jobs.call_count, scans)
+                self.assertEqual(len([record for record in logs.records if record.levelno == logging.WARNING
+                                      and 'no rotor with the pivots [[1, 3]].' in record.getMessage()]), scans)
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_restart_during_the_optimization_of_a_ts_keeps_its_kept_graph(self, mock_run_job, mock_run_scan_jobs):
+        """A TS with keep_mol has its graph, and the rotors of it, after a restart during its optimization."""
+        ethyl, h_addition, _, _ = self.ts_geometries
+        mol = ARCSpecies(label='ethyl', smiles='C[CH2]', xyz=ethyl).mol
+        sched = self.get_scheduler_of_a_chosen_guess(h_addition, h_addition, restart=True, mol=mol, keep_mol=True)
+        ts = sched.species_dict['TS0']
+        self.assertTrue(ts.keep_mol)
+        self.assertEqual(ts.mol.to_adjacency_list(), mol.to_adjacency_list())
+        self.assertEqual(self.get_ts_pivots_after_opt(sched, h_addition), [[1, 2]])
+        self.assertEqual(ts.mol.to_adjacency_list(), mol.to_adjacency_list())
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_the_directed_rotors_of_a_ts_are_found_for_each_guess(self, mock_run_job, mock_run_scan_jobs):
+        """A TS has the scans that the user asked for after its optimization, a restart or a switch."""
+        ethyl = self.ts_geometries[0]
+        for directed in ({'brute_force_opt': [[1, 2]]}, {'cont_opt': ['all']}):
+            for case in ({}, {'graph_at_load': False}, {'restart': True},
+                         {'restart': True, 'older': {key: [[[3, 1, 2, 5]]] for key in directed}}):
+                with self.subTest(directed=directed, case=case):
+                    sched = self.get_scheduler_of_a_chosen_guess(ethyl, ethyl, directed_rotors=directed, **case)
+                    ts = sched.species_dict['TS0']
+                    for _ in range(2):
+                        self.assertEqual(self.get_ts_pivots_after_opt(sched, ethyl), [[[1, 2]]])
+                        self.assertEqual((ts.rotors_dict[0]['directed_scan_type'], ts.rotors_dict[0]['scan']),
+                                         (list(directed)[0], [[3, 1, 2, 5]]))
+                        self.assertEqual(ts.directed_rotors, case.get('older', directed))
+                        sched.switch_ts('TS0')
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_directed_rotor_that_a_ts_does_not_have_is_named_once(self, mock_run_job, mock_run_scan_jobs):
+        """ARC goes on without a scan over pivots that are no rotor of the chosen guess, and one warning names them."""
+        _, h_addition, acetyl, ch3_addition = self.ts_geometries
+        for guess, asked, pivots, missing in ((h_addition, [[1, 2]], [], [[1, 2]]),
+                                              (ch3_addition, [[1, 5], [1, 2]], [[[1, 2]]], [[1, 5]]),
+                                              (ch3_addition, [[[1, 5], [1, 2]]], [[1, 2]], [[1, 5]])):
+            for restart in (False, True):
+                with self.subTest(asked=asked, guess=guess['symbols'], restart=restart):
+                    first = acetyl if guess is ch3_addition else self.ts_geometries[0]
+                    with self.assertLogs('arc', level='INFO') as logs:
+                        sched = self.get_scheduler_of_a_chosen_guess(first, guess, restart=restart,
+                                                                     directed_rotors={'brute_force_sp': asked})
+                        self.assertEqual(self.get_ts_pivots_after_opt(sched, guess), pivots)
+                    messages = [record.getMessage() for record in logs.records if record.levelno == logging.WARNING
+                                and 'Not running the brute_force_sp scan of TS0' in record.getMessage()]
+                    self.assertEqual(len(messages), 1)
+                    self.assertIn(f'no rotor with the pivots {missing}.', messages[0])
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_missing_directed_rotor_of_a_ts_without_a_choice_is_named_once(self, mock_run_job, mock_run_scan_jobs):
+        """The warning also shows for the one geometry of a TS of the user, with and without an optimization."""
+        for opt in (True, False):
+            with self.subTest(opt=opt):
+                ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, charge=0, compute_thermo=False,
+                                xyz=self.ts_geometries[0], directed_rotors={'cont_opt': [[1, 3]]})
+                with self.assertLogs('arc', level='INFO') as logs:
+                    sched = self.get_scheduler_of_two_ts_guesses(None, None, ts=ts, opt=opt)
+                    if opt:
+                        self.assertEqual(self.get_ts_pivots_after_opt(sched, self.ts_geometries[0]), [[1, 2]])
+                self.assertEqual(len([record for record in logs.records if record.levelno == logging.WARNING
+                                      and 'no rotor with the pivots [[1, 3]].' in record.getMessage()]), 1)
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
     def test_a_ts_whose_graph_is_not_valid_gets_a_warning(self, mock_run_job, mock_run_scan_jobs):
         """A TS with no valid graph has the rotors of the graph of its distances, and one warning says so."""
         h_shift = str_to_xyz("""C      -0.42159400    0.55067600    0.00373900
@@ -8023,7 +8129,50 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 self.get_scheduler_of_two_ts_guesses(first, chosen, ts=restored)
                 self.assertEqual((restored.as_dict()['mol'], restored.rotors_dict), (ts_dict['mol'], ts.rotors_dict))
 
-    def get_scheduler_of_two_ts_guesses(self, first, second, ts=None):
+    ts_geometries = [str_to_xyz(xyz) for xyz in (
+        'C -0.692645 0.003645 -0.001002\nC 0.79282 0.000108 -0.016575\nH -1.106301 0.987283 -0.267635\n'
+        'H -1.11188 -0.74282 -0.697239\nH 1.365491 0.928777 0.036773\nH 1.347146 -0.940479 0.034971\n'
+        'H -1.09551 -0.255282 0.998594',
+        'C 0.561495 0.000496 -0.237126\nC -0.749217 -0.000115 0.050139\nH 1.103715 -0.929781 -0.427646\n'
+        'H 1.103585 0.931565 -0.423931\nH -1.304661 -0.932283 0.183834\nH -1.304684 0.931504 0.187551\n'
+        'H 1.52838 -0.003293 1.602113',
+        'C 1.165415 -0.088254 0.000272\nH 1.29859 -0.736526 0.880708\nH 1.307344 -0.698578 -0.905591\n'
+        'H 1.903563 0.721448 0.020335\nC -0.24874 0.443741 0.000545\nO -1.251193 -0.177409 -0.000044',
+        'C 1.559989 0.094995 0.000001\nC -0.613151 -0.56684 -0.000008\nO -1.354991 0.297177 0.0\n'
+        'H 1.545632 0.662267 -0.93346\nH 2.067596 -0.870421 -0.000247\nH 1.545671 0.661807 0.933743')]
+
+    def get_scheduler_of_a_chosen_guess(self, first, second, restart=False, graph_at_load=True, older=None, **kwargs):
+        """
+        Get a Scheduler of a TS with two optimized guesses after the choice of the second one, whose energy is lower.
+
+        Args:
+            first (dict): The coordinates of the first guess.
+            second (dict): The coordinates of the second guess.
+            restart (bool, optional): Whether ARC is restarted after the choice.
+            graph_at_load (bool, optional): Whether the TS has a graph when it is loaded, which a TS search does not.
+            older (dict, optional): The ``directed_rotors`` of a restart file of an older version.
+            kwargs: Arguments of the TS.
+
+        Returns:
+            Scheduler: The Scheduler.
+        """
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, charge=0, compute_thermo=False, xyz=[first, second],
+                        **kwargs)
+        for i, (guess, xyz) in enumerate(zip(ts.ts_guesses, (first, second))):
+            guess.index, guess.success, guess.energy, guess.opt_xyz = i, True, 100.0 - i, xyz
+            guess.imaginary_freqs, guess.execution_time = [-500.0], '0:00:01'
+        if not graph_at_load:
+            ts.mol, ts.mol_list = None, None
+        sched = self.get_scheduler_of_two_ts_guesses(first, second, ts=ts)
+        sched.determine_most_likely_ts_conformer('TS0')
+        if restart:
+            content = copy.deepcopy(ts.as_dict())
+            if older is not None:
+                content['directed_rotors'] = older
+            sched = self.get_scheduler_of_two_ts_guesses(first, second, ts=ARCSpecies(species_dict=content))
+        return sched
+
+    def get_scheduler_of_two_ts_guesses(self, first, second, ts=None, opt=True, conf_opt=False, composite_method=None):
         """
         Get a Scheduler with one TS that has two optimized guesses, the first one chosen.
 
@@ -8031,6 +8180,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             first (dict): The coordinates of the first guess.
             second (dict): The coordinates of the second guess.
             ts (ARCSpecies, optional): The TS to use, e.g., one from a restart file.
+            opt (bool, optional): Whether ARC optimizes the TS.
+            conf_opt (bool, optional): Whether ARC optimizes conformers.
+            composite_method (Level, optional): A composite method, which optimizes the TS in place of ``opt``.
 
         Returns:
             Scheduler: The Scheduler.
@@ -8042,7 +8194,8 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             for guess, xyz in zip(ts.ts_guesses, (first, second)):
                 guess.opt_xyz, guess.imaginary_freqs = xyz, [-500.0]
             ts.chosen_ts, ts.chosen_ts_list, ts.ts_guesses_exhausted, ts.initial_xyz = 0, [0], False, first
-        job_types = {job_type: job_type in ('opt', 'rotors') for job_type in initialize_job_types()}
+        asked = {'rotors': True, 'opt': opt, 'conf_opt': conf_opt}
+        job_types = {job_type: asked.get(job_type, False) for job_type in initialize_job_types()}
         project_directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
         return Scheduler(project='test_ts_graph', ess_settings=self.ess_settings, species_list=[ts],
@@ -8050,7 +8203,8 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                          freq_level=Level(repr=default_levels_of_theory['freq']),
                          sp_level=Level(repr=default_levels_of_theory['sp']),
                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
-                         project_directory=project_directory, testing=True, job_types=job_types)
+                         project_directory=project_directory, testing=True, job_types=job_types,
+                         composite_method=composite_method)
 
     def get_ts_pivots_after_opt(self, sched, xyz):
         """
