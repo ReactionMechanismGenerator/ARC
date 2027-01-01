@@ -2,7 +2,7 @@
 # The parent image is the base image that the Dockerfile builds upon.
 # The RMG installation instructions suggest Anaconda for installation by source, however, we use micromamba for the Docker image due to its smaller size and less overhead.
 # Installation of ARC will also be done in this stage.
-FROM --platform=linux/amd64 mambaorg/micromamba:2.2-ubuntu24.04 AS builder
+FROM --platform=linux/amd64 mambaorg/micromamba:2.10-ubuntu24.04 AS builder
 
 # Set ARGS
 ARG RMG_PY_BRANCH=main
@@ -111,7 +111,7 @@ RUN micromamba run -n arc_env bash -euxo pipefail -c \
 # Stage 2: Final image
 # The final image is based on the same micromamba image, but we copy over the installed RMG and ARC from the builder stage.
 # This keeps the final image size smaller and avoids unnecessary layers.
-FROM --platform=linux/amd64 mambaorg/micromamba:2.2-ubuntu24.04
+FROM --platform=linux/amd64 mambaorg/micromamba:2.10-ubuntu24.04
 
 # --- OCI image metadata -----------------------------------------------------
 # ARGs do not cross stages, so ARC_BRANCH is re-declared here.
