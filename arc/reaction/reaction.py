@@ -1612,6 +1612,7 @@ class ARCReaction(object):
 
     def get_reactive_bonds_from_family(
         self,
+        product_dict: dict | None = None,
     ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]] | None:
         """
         Derive formed, broken, and order-changed bonds directly from the RMG family's
@@ -1626,6 +1627,11 @@ class ARCReaction(object):
         in *product* global index space and recipe actions that describe the reverse
         direction, so it cannot express reactant-space bonds and is skipped.
 
+        Args:
+            product_dict (dict, optional): The entry of ``product_dicts`` to take the ``r_label_map`` from.
+                                           The first suitable entry is used if not given. ``None`` is returned
+                                           for an entry of another family or one discovered in reverse.
+
         Returns:
             tuple[formed, broken, changed] | None: ``None`` when the family is unavailable,
             when no forward-discovered product dict of the reaction's family exists, or when
@@ -1634,9 +1640,10 @@ class ARCReaction(object):
         """
         if self.family is None or not self.product_dicts:
             return None
-        product_dict = next((product_dict for product_dict in self.product_dicts
-                             if product_dict.get('family') == self.family
-                             and not product_dict.get('discovered_in_reverse', False)), None)
+        candidates = self.product_dicts if product_dict is None else [product_dict]
+        product_dict = next((candidate for candidate in candidates
+                             if candidate.get('family') == self.family
+                             and not candidate.get('discovered_in_reverse', False)), None)
         if product_dict is None:
             return None
         r_label_map = product_dict.get('r_label_map')
