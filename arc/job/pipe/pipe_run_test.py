@@ -30,6 +30,7 @@ import arc.parser.parser as parser
 from arc.testing.qchem_outputs import qchem_chain_failures, qchem_irc_truncations
 from arc.common import ARC_PATH, ARC_TESTING_PATH
 from arc.level import Level
+from arc.output import _parse_scan_constraints
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
 from arc.species.species import TSGuess
@@ -1515,6 +1516,51 @@ class TestIngestQChemOutputs(unittest.TestCase):
                          os.path.join(self.pipe_root, 't_scan_complete.out'))
         failed = qchem_chain_failures(self.chain)['with a first job that did not converge']
         self.assertNotIn('scan_path', self.scan(failed, 't_scan_failed')[0])
+
+
+class TestIngestRotorScan1d(unittest.TestCase):
+    """Test the ingestion of a completed pipe rotor_scan_1d task into the matching rotor."""
+
+    def setUp(self):
+        self.pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_rotor_scan_')
+        self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
+        self.spc = ARCSpecies(label='propane', smiles='CCC')
+        self.spc.rotors_dict = {index: {'pivots': pivots, 'scan_path': '', 'scan_software': ''}
+                                for index, pivots in enumerate([[1, 2], [2, 3]])}
+
+    def ingest(self, terminated_normally=True):
+        """Ingest a task of rotor 1 with an ORCA scan log that echoes two constraints, and return the log path."""
+        spec = _make_spec('propane_scan_r1', label='propane', smiles='CCC', task_family='rotor_scan_1d', engine='orca')
+        spec.ingestion_metadata = {'rotor_index': 1}
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        attempt_dir = get_task_attempt_dir(self.pipe_root, spec.task_id, state.attempt_index)
+        os.makedirs(attempt_dir)
+        scan_path = os.path.join(attempt_dir, 'input.log')
+        with open(scan_path, 'w') as f:
+            f.write('| 27> %geom\n| 28> Constraints\n| 29> { B 0 1 C }\n| 30> { B 3 1 C }\n| 31> end\n'
+                    '| 32> Scan\n| 33> D 1 3 4 5 = -62.4, 297.6, 46\n| 34> end\n| 35> end\n')
+            if terminated_normally:
+                f.write('                             ****ORCA TERMINATED NORMALLY****\n')
+        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+            json.dump({'canonical_output_path': scan_path}, f)
+        pipe_run_module.ingest_completed_task('run_0', self.pipe_root, spec, state, {'propane': self.spc}, dict())
+        return scan_path
+
+    def test_the_scan_software_is_recorded(self):
+        """Test that the engine is recorded with the scan path, so that the constraints of the log can be read"""
+        scan_path = self.ingest()
+        rotor = self.spc.rotors_dict[1]
+        self.assertEqual(rotor['scan_path'], scan_path)
+        self.assertEqual(rotor['scan_software'], 'orca')
+        constraints = _parse_scan_constraints(rotor, self.pipe_root)
+        self.assertEqual([(constraint['coordinate_type'], constraint['atom_indices']) for constraint in constraints],
+                         [('distance', [0, 1]), ('distance', [3, 1])])
+        self.assertEqual(self.spc.rotors_dict[0], {'pivots': [1, 2], 'scan_path': '', 'scan_software': ''})
+
+    def test_nothing_is_recorded_for_an_unconverged_scan(self):
+        """Test that neither the scan path nor the software is recorded if the scan did not converge"""
+        self.ingest(terminated_normally=False)
+        self.assertEqual(self.spc.rotors_dict[1], {'pivots': [2, 3], 'scan_path': '', 'scan_software': ''})
 
 
 class TestBuildRotorScan1dTasks(unittest.TestCase):

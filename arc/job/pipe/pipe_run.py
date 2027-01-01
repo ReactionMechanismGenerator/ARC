@@ -1025,6 +1025,7 @@ def _ingest_rotor_scan_1d(run_id, pipe_root, spec, state, species_dict, label):
                        f'rotor_index={rotor_index} not found in rotors_dict for species "{label}", skipping.')
         return
     species.rotors_dict[rotor_index]['scan_path'] = output_file
+    species.rotors_dict[rotor_index]['scan_software'] = spec.engine
 
 # ===========================================================================
 # Routing helpers
