@@ -49,10 +49,25 @@
       "type": "string"
     },
     "arc_git_commit": {
+      "description": "The commit of the ARC that wrote this document, read once when that ARC started. See job_arc_releases for the jobs.",
       "type": [
         "string",
         "null"
       ]
+    },
+    "job_arc_releases": {
+      "description": "Which ARC ran each job, keyed by the run-relative log path as the records of species and transition_states state it: every log path in them, which are opt_log, coarse_opt_log, freq_log, sp_log, composite_log, neb_log, gsm_log, every entry of irc_logs and ess_native_logs, every source_log (rotor scans, rejected and unresolved torsions) and every log (wavefunction_stability, scf_reference, spin diagnostics). conformer_ess_native_log is not included: see conformer_arc_releases. The header's arc_version and arc_git_commit name the ARC that wrote this document, which after a restart may be another one. A value is null when the job has no record of the ARC that ran it (e.g. a job run by an ARC that did not record it, a log older than the record in its folder, or a log given by the user). Absent from documents of earlier 1.4 writers, where nothing is known about any job.",
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/arc_release"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
     },
     "arkane_version": {
       "description": "Version of the Arkane (RMG-Py) install ARC invoked for this run. It names the software that ran, not a claim about what it produced: Arkane prints this header when it starts, so a run that started and then failed is named here too, and 'atom_energy_corrections' and 'bond_additivity_corrections' may be empty while this field is populated. Read with 'arkane_git_commit' from one source: the header Arkane prints at the top of its own log under calcs/statmech/, and otherwise rmgpy/version.py under RMG_PATH. Null when neither source is readable. Prose reference: docs/output_yml_schema.md.",
@@ -729,6 +744,29 @@
         },
         "irc": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "arc_release": {
+      "description": "The ARC that wrote a job's input and ran it. arc_git_commit is null when that ARC could not read its own commit.",
+      "type": "object",
+      "required": [
+        "arc_version",
+        "arc_git_commit"
+      ],
+      "properties": {
+        "arc_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "arc_git_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -3037,6 +3075,34 @@
             ]
           }
         },
+        "conformer_arc_releases": {
+          "description": "Index-aligned with conformers: the ARC that ran the conformer optimization that produced each conformer geometry, recorded when the geometry was parsed. An entry is null for a geometry that was not optimized, and for a job with no record of its ARC. Omitted with 'conformers', and absent from documents of earlier 1.4 writers.",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/arc_release"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "conformer_energy_arc_releases": {
+          "description": "Index-aligned with conformers: the ARC that ran the job whose electronic energy conformer_energies holds, the conformer optimization or a conformer single point. An entry is null for a conformer without an energy, for a force-field energy, and for a job with no record of its ARC. Emitted and omitted together with conformer_arc_releases.",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/arc_release"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
         "internal_rotors": {
           "$ref": "#/$defs/internal_rotors"
         }
@@ -3069,6 +3135,14 @@
           "conformers",
           "conformer_ess_software",
           "conformer_ess_version"
+        ],
+        "conformer_arc_releases": [
+          "conformers",
+          "conformer_energy_arc_releases"
+        ],
+        "conformer_energy_arc_releases": [
+          "conformers",
+          "conformer_arc_releases"
         ]
       },
       "allOf": [

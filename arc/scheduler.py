@@ -35,6 +35,7 @@ from arc.common import (ARC_PATH,
                         get_number_with_ordinal_indicator,
                         get_single_bond_length,
                         is_angle_linear,
+                        read_arc_release,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
@@ -4370,8 +4371,9 @@ class Scheduler(object):
         """
         Parse E0 (kJ/mol) from the conformer opt output file.
         For species, save it in the Species.conformer_energies attribute, and record the level of the job
-        (Species.conformer_levels, Species.conformer_logs and Species.conformer_input_options for the geometry of a
-        conformer opt job, and Species.conformer_energy_sources, with the job's input options, for the energy).
+        (Species.conformer_levels, Species.conformer_logs, Species.conformer_input_options and
+        Species.conformer_arc_releases for the geometry of a conformer opt job, and Species.conformer_energy_sources,
+        with the job's input options and ARC release, for the energy).
         Fot TSs, save it in the TSGuess.energy attribute, and also parse the geometry.
 
         Args:
@@ -4401,16 +4403,18 @@ class Scheduler(object):
             else:
                 species = self.species_dict[label]
                 input_options = job_input_options(job, label)
+                arc_release = read_arc_release(job.local_path_to_output_file)
                 if xyz is not None:
                     species.conformers[i] = xyz
                 if xyz is not None or job.job_type == 'conf_sp':
                     species.conformer_energies[i] = energy
                     species.record_conformer_energy_source(
                         i, CONFORMER_ENERGY_KIND_ELECTRONIC if energy is not None else None, job.level,
-                        input_options=input_options if energy is not None else None)
+                        input_options=input_options if energy is not None else None,
+                        arc_release=arc_release if energy is not None else None)
                 if xyz is not None and job.job_type != 'conf_sp':
                     species.record_conformer_geometry_level(i, job.level, log_path=job.local_path_to_output_file,
-                                                            input_options=input_options)
+                                                            input_options=input_options, arc_release=arc_release)
                 if energy is not None:
                     logger.debug(f'Energy for conformer {i} of {label} is {energy:.2f}')
                 else:

@@ -293,6 +293,7 @@ class ASEAdapter(JobAdapter):
         Execute the job incore.
         """
         self.warn_if_unreliable_uma_sp()
+        self._log_job_execution()
         self.write_input_file()
         cmd = [self.python_executable, self.script_path, '--yml_path', self.local_path]
         process = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

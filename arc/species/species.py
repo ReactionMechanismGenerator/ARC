@@ -329,6 +329,9 @@ class ARCSpecies(object):
                                         job that produced each geometry wrote into its input deck, or ``None``
                                         for a geometry that was not optimized and for options that were not
                                         recorded (an older restart, or an adapter that records none).
+        conformer_arc_releases (list): In lockstep with ``conformers``, the version and git commit of the ARC that ran
+                                       the conformer optimization job that produced each geometry, or ``None`` for
+                                       a geometry that was not optimized and for an ARC that was not recorded.
         conformer_energy_sources (list): In lockstep with ``conformers``, ``{'kind': <kind or None>, 'level': <level
                                          dict or None>}`` describing where each entry of ``conformer_energies``
                                          came from (``kind`` is ``'force_field_kcal_mol'`` or
@@ -336,7 +339,8 @@ class ARCSpecies(object):
                                          field and backend (e.g. ``'MMFF94s (rdkit)'``) of a force-field energy,
                                          and an ``'input_options'`` key holding the options the job that
                                          computed an electronic energy wrote into its input deck, when recorded,
-                                         or ``None`` for an energy of unknown origin.
+                                         and an ``'arc_release'`` key holding the version and git commit of the ARC
+                                         that ran that job, when recorded, or ``None`` for an energy of unknown origin.
         cheap_conformer (str): A string format xyz of a cheap conformer (not necessarily the best/lowest one).
         most_stable_conformer (int): The index of the best/lowest conformer in self.conformers.
         recent_md_conformer (list): A length three list containing the coordinates of the recent conformer
@@ -518,6 +522,7 @@ class ARCSpecies(object):
         self.conformer_levels = list()
         self.conformer_logs = list()
         self.conformer_input_options = list()
+        self.conformer_arc_releases = list()
         self.conformer_energy_sources = list()
         self.initial_xyz = None
         self.thermo = ThermoData()
@@ -1083,6 +1088,7 @@ class ARCSpecies(object):
             species_dict['conformer_levels'] = list(self.conformer_levels)
             species_dict['conformer_logs'] = list(self.conformer_logs)
             species_dict['conformer_input_options'] = list(self.conformer_input_options)
+            species_dict['conformer_arc_releases'] = list(self.conformer_arc_releases)
             species_dict['conformer_energy_sources'] = list(self.conformer_energy_sources)
         if self.conformers_before_opt is not None:
             species_dict['conformers_before_opt'] = [xyz_to_str(conf) for conf in self.conformers_before_opt]
@@ -1286,6 +1292,7 @@ class ARCSpecies(object):
             self.conformer_levels = list(species_dict.get('conformer_levels') or list())
             self.conformer_logs = list(species_dict.get('conformer_logs') or list())
             self.conformer_input_options = list(species_dict.get('conformer_input_options') or list())
+            self.conformer_arc_releases = list(species_dict.get('conformer_arc_releases') or list())
             self.conformer_energy_sources = list(species_dict.get('conformer_energy_sources') or list())
             self.sync_conformer_provenance()
         self.conformers_before_opt = [str_to_xyz(conf) for conf in species_dict['conformers_before_opt']] \
@@ -1562,6 +1569,7 @@ class ARCSpecies(object):
             self.conformer_levels.extend([None] * len(lowest_confs))
             self.conformer_logs.extend([None] * len(lowest_confs))
             self.conformer_input_options.extend([None] * len(lowest_confs))
+            self.conformer_arc_releases.extend([None] * len(lowest_confs))
             self.conformer_energy_sources.extend([self.get_force_field_energy_source(conf) for conf in lowest_confs])
         else:
             xyz = self.get_xyz(generate=False)
@@ -1590,25 +1598,28 @@ class ARCSpecies(object):
 
     def sync_conformer_provenance(self):
         """
-        Make ``conformer_levels``, ``conformer_logs``, ``conformer_input_options`` and ``conformer_energy_sources``
-        the same length as ``conformers``.
+        Make ``conformer_levels``, ``conformer_logs``, ``conformer_input_options``, ``conformer_arc_releases`` and
+        ``conformer_energy_sources`` the same length as ``conformers``.
         Missing entries (an older restart, or conformers added without a record) become ``None``,
         which stands for "not recorded"; entries beyond the last conformer are dropped.
         """
         n_conformers = len(self.conformers)
-        for attr in ('conformer_levels', 'conformer_logs', 'conformer_input_options', 'conformer_energy_sources'):
+        for attr in ('conformer_levels', 'conformer_logs', 'conformer_input_options', 'conformer_arc_releases',
+                     'conformer_energy_sources'):
             values = getattr(self, attr, None)
             values = list(values) if isinstance(values, (list, tuple)) else list()
             setattr(self, attr, (values + [None] * n_conformers)[:n_conformers])
 
     def reset_conformer_provenance(self):
         """
-        Forget the provenance of every conformer: no optimization level, no log, no input options, no energy source.
+        Forget the provenance of every conformer: no optimization level, no log, no input options, no ARC release, no
+        energy source.
         Call it when ``conformers`` is replaced wholesale.
         """
         self.conformer_levels = list()
         self.conformer_logs = list()
         self.conformer_input_options = list()
+        self.conformer_arc_releases = list()
         self.conformer_energy_sources = list()
         self.sync_conformer_provenance()
 
@@ -1617,16 +1628,19 @@ class ARCSpecies(object):
                                         level: Level | dict | None,
                                         log_path: str | None = None,
                                         input_options: str | None = None,
+                                        arc_release: dict | None = None,
                                         ):
         """
         Record the level of the conformer optimization job that produced the geometry of a conformer,
-        the log that geometry was parsed from, and the options the job wrote into its input deck.
+        the log that geometry was parsed from, the options the job wrote into its input deck, and the ARC that ran it.
 
         Args:
             index (int): The conformer index.
             level (Level | dict, optional): The level of the job, or ``None`` if the geometry was not optimized.
             log_path (str, optional): The path of the optimization log, ``None`` if it is not known.
             input_options (str, optional): The options of the job's input deck, ``None`` if they are not known.
+            arc_release (dict, optional): The version and git commit of the ARC that ran the job, ``None`` if they
+                                          are not known.
         """
         self.sync_conformer_provenance()
         if 0 <= index < len(self.conformers):
@@ -1634,6 +1648,7 @@ class ARCSpecies(object):
             self.conformer_logs[index] = log_path if isinstance(log_path, str) and log_path else None
             self.conformer_input_options[index] = input_options \
                 if isinstance(input_options, str) and input_options else None
+            self.conformer_arc_releases[index] = arc_release
 
     def record_conformer_energy_source(self,
                                        index: int,
@@ -1641,6 +1656,7 @@ class ARCSpecies(object):
                                        level: Level | dict | None = None,
                                        force_field: str | None = None,
                                        input_options: str | None = None,
+                                       arc_release: dict | None = None,
                                        ):
         """
         Record where the energy of a conformer came from.
@@ -1652,6 +1668,8 @@ class ARCSpecies(object):
             force_field (str, optional): The force field and backend that computed a force-field energy.
             input_options (str, optional): The options the job that computed an electronic energy wrote into its
                                            input deck, stored under ``'input_options'`` when given.
+            arc_release (dict, optional): The version and git commit of the ARC that ran the job that computed an
+                                          electronic energy, stored under ``'arc_release'`` when given.
         """
         self.sync_conformer_provenance()
         if 0 <= index < len(self.conformers):
@@ -1660,6 +1678,8 @@ class ARCSpecies(object):
                 source['force_field'] = force_field
             if isinstance(input_options, str) and input_options:
                 source['input_options'] = input_options
+            if arc_release is not None:
+                source['arc_release'] = arc_release
             self.conformer_energy_sources[index] = source if kind is not None or force_field is not None else None
 
     def get_cheap_conformer(self):
@@ -2674,6 +2694,7 @@ class ARCSpecies(object):
                 self.conformer_levels.extend([None] * len(xyzs))
                 self.conformer_logs.extend([None] * len(xyzs))
                 self.conformer_input_options.extend([None] * len(xyzs))
+                self.conformer_arc_releases.extend([None] * len(xyzs))
                 self.conformer_energy_sources.extend([None] * len(xyzs))
             else:
                 for xyz, energy in zip(xyzs, energies):

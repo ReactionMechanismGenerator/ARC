@@ -28,7 +28,7 @@ from jsonschema.validators import validator_for
 
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, IRC_NOT_CONFIRMED_CAUSES, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_caution)
-from arc.common import ARC_PATH, ARC_TESTING_PATH, get_logger, read_yaml_file
+from arc.common import ARC_PATH, ARC_TESTING_PATH, get_logger, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
@@ -45,6 +45,7 @@ SCAN_LOG = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out')
 ORCA_SCAN_LOG = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'cc.txt')
 RESTART_YML = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'restart.yml')
 OPT_LOG = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+STABILITY_LOG = os.path.join(ARC_TESTING_PATH, 'stability', 'stable_unrestricted_doublet_ts.out')
 FREQ_LOG = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
 DOCUMENTS_WITHOUT_RING_AND_ROTOR_KEYS = os.path.join(ARC_TESTING_PATH, 'output_yml')
 ARKANE_PROVENANCE = ArkaneProvenance('3.3.0', '6b1368de6c19204c7ce4fda6fbecb05da4a0fe0e')
@@ -1261,7 +1262,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
     species and TS records, ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
     rotor, the new ``schema_version``, ``skipped_ts_methods`` on TS records, and ``optical_isomers_cause``,
     ``ring_check_dropped_bonds``, ``harmonic_fallback_torsions``, ``n_harmonic_fallback_torsions`` and
-    ``n_ring_torsions`` on each statmech.
+    ``n_ring_torsions`` on each statmech. The ``job_arc_releases`` of the document, and ``conformer_arc_releases`` and
+    ``conformer_energy_arc_releases`` of its records, state null for every job, since the fixtures record no ARC.
 
     The earlier documents were written from the same fixtures. The run-time header values (``arc_git_commit``,
     ``arc_version``, ``datetime_completed`` and the evidence ``document_id``) are nulled in both.
@@ -1308,6 +1310,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
                 else ('is_cyclic', 'internal_rotors', 'sp_energy_method_taken', 'ess_native_logs')
             if 'conformers' in record:
                 keys += ('conformer_ess_native_log',)
+                for key in ('conformer_arc_releases', 'conformer_energy_arc_releases'):
+                    self.assertEqual(record.pop(key), [None] * len(record['conformers']))
             stripped = {key: record.pop(key) for key in keys}
             if record['is_ts']:
                 stripped['skipped_ts_methods'] = record.pop('skipped_ts_methods')
@@ -1322,6 +1326,7 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             self.assertEqual(statmech.pop('n_harmonic_fallback_torsions'), len(fallback))
             self.assertEqual(statmech.pop('n_ring_torsions'), 0)
             added.append(stripped)
+        self.assertEqual(set(document.pop('job_arc_releases').values()) - {None}, set())
         self.assert_equal_documents(self.without_run_time_values(document), expected)
         return added
 
@@ -1982,6 +1987,61 @@ class TestArkaneAppliedExportsValidate(SchemaAssertionMixin, unittest.TestCase):
         self.assert_valid(document)
 
 
+class TestEveryStatedLogHasAnArcRelease(unittest.TestCase):
+    """``job_arc_releases`` has a key for every log the document names, wherever it names it."""
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def add_log(self, name: str, source: str = OPT_LOG) -> str:
+        """Copy a log into a job folder of its own and return its path."""
+        path = os.path.join(self.project_directory, 'calcs', name, 'output.out')
+        os.makedirs(os.path.dirname(path))
+        save_yaml_file(os.path.join(os.path.dirname(path), 'arc_release.yml'),
+                       {'arc_version': '1.1.0', 'arc_git_commit': 'a' * 40})
+        shutil.copyfile(source, path)
+        return path
+
+    def stated_files(self, node: Any) -> set[str]:
+        """Every string in a part of the document, whatever its key, that is the path of a file of the run."""
+        if isinstance(node, dict):
+            return set().union(*(self.stated_files(value) for value in node.values()))
+        if isinstance(node, list):
+            return set().union(*(self.stated_files(value) for value in node))
+        return {node} if isinstance(node, str) and node \
+            and os.path.isfile(os.path.join(self.project_directory, node)) else set()
+
+    def test_every_log_path_in_the_document_is_a_key(self):
+        """Logs of jobs, IRCs, used, rejected and unresolved scans, and the stability analysis are all keys."""
+        species, ts = make_rich_species(), make_transition_state()
+        rotors = species.rotors_dict
+        rotors[0]['scan_path'] = self.add_log('scan_used', SCAN_LOG)
+        rotors[2]['scan_path'] = self.add_log('scan_rejected', SCAN_LOG)
+        rotors[3] = {'success': None, 'scan': [4, 5, 6, 7], 'pivots': [5, 6], 'symmetry': None, 'type': 'HinderedRotor',
+                     'scan_path': self.add_log('scan_unresolved', SCAN_LOG), 'dimensions': 1, 'invalidation_reason': ''}
+        for guess in ts.ts_guesses:
+            guess.log_path = self.add_log('gsm')
+        logs = {key: self.add_log(f'species_{key}', FREQ_LOG if key == 'freq' else OPT_LOG)
+                for key in ('geo', 'geo_coarse', 'freq', 'sp', 'composite')}
+        logs['stability'] = self.add_log('stability', STABILITY_LOG)
+        ts_logs = {'geo': self.add_log('ts_opt'), 'irc': [self.add_log('irc_f'), self.add_log('irc_r')],
+                   'irc_directions': ['forward', 'reverse']}
+        document = build_output_document(
+            project_directory=self.project_directory, species_dict={'sBuOH': species, 'TS0': ts},
+            output_dict={'sBuOH': {'convergence': True, 'paths': logs, 'job_types': {'opt': True, 'rotors': True}},
+                         'TS0': {'convergence': True, 'paths': ts_logs, 'job_types': {'opt': True, 'irc': True}}},
+            reactions=[make_reaction()], opt_level=Level(method='wb97xd', basis='def2tzvp', software='gaussian'))
+        releases = document.pop('job_arc_releases')
+        record = document['species'][0]
+        self.assertIn('source_log', record['statmech']['rejected_torsions'][0])
+        self.assertIn('source_log', record['statmech']['unresolved_torsions'][0])
+        self.assertIsNotNone(record['wavefunction_stability']['log'])
+        self.assertEqual(len(self.stated_files(document)), 13)
+        self.assertEqual(self.stated_files(document) - set(releases), set())
+        self.assertNotIn(None, releases.values())
+
+
 class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase):
     """The schema must reject the mistakes it exists to catch.
 
@@ -2208,6 +2268,25 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         for key in ('conformers', 'conformer_energies', 'conformers_isotopes'):
             del document['species'][0][key]
         self.assert_invalid(document, 'conformer_ess_software')
+
+    def test_the_arc_release_keys_are_optional_nullable_and_closed(self):
+        """A document without them validates; an entry is null or states both keys; the conformer lists go together"""
+        release = {'arc_version': '1.1.0', 'arc_git_commit': None}
+        document = copy.deepcopy(self.document)
+        del document['job_arc_releases']
+        for key in ('conformer_arc_releases', 'conformer_energy_arc_releases'):
+            del document['species'][0][key]
+        self.assert_valid(document)
+        document['job_arc_releases'] = {'calcs/Species/H2/opt_a1/output.out': release,
+                                        'calcs/Species/H2/sp_a2/output.out': None}
+        document['species'][0]['conformer_arc_releases'] = [release, None]
+        self.assert_invalid(document, 'conformer_energy_arc_releases')
+        document['species'][0]['conformer_energy_arc_releases'] = [None, release]
+        self.assert_valid(document)
+        document['job_arc_releases'] = {'calcs/Species/H2/opt_a1/output.out': {'arc_git_commit': 'a' * 40}}
+        self.assert_invalid(document, 'arc_version')
+        document['job_arc_releases'] = {'calcs/Species/H2/opt_a1/output.out': {**release, 'branch': 'main'}}
+        self.assert_invalid(document, 'branch')
 
     def test_an_unknown_ts_adapters_source_is_rejected(self):
         """The ts_adapters source vocabulary is closed."""
@@ -2802,6 +2881,8 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         del self.species['conformer_ess_software']
         del self.species['conformer_ess_version']
         del self.species['conformer_ess_native_log']
+        del self.species['conformer_arc_releases']
+        del self.species['conformer_energy_arc_releases']
         self.assert_invalid(self.document, 'conformer_levels')
         self.species['conformer_levels'] = None
         self.assert_invalid(self.document, 'conformer_energy_kind')

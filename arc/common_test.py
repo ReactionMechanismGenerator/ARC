@@ -198,6 +198,61 @@ class TestCommon(unittest.TestCase):
         self.assertIsInstance(git_commit[0], str)
         self.assertIsInstance(git_commit[1], str)
 
+    def test_the_arc_release_is_read_once(self):
+        """Test that the ARC commit is the one of the first call, also in the log header, after the checkout moved"""
+        common.get_arc_git_head.cache_clear()
+        self.addCleanup(common.get_arc_git_head.cache_clear)
+        with patch('arc.common.get_git_commit', side_effect=[('a' * 40, 'date'), ('b' * 40, 'date')]):
+            with self.assertLogs('arc', level='INFO') as logs:
+                common.log_header(project='release_test')
+            self.assertIn('a' * 40, '\n'.join(logs.output))
+            self.assertEqual(common.get_arc_release(), {'arc_version': common.VERSION, 'arc_git_commit': 'a' * 40})
+
+    def test_an_unreadable_arc_commit_is_none(self):
+        """Test that ARC without a readable git HEAD states its version and a null commit"""
+        common.get_arc_git_head.cache_clear()
+        self.addCleanup(common.get_arc_git_head.cache_clear)
+        with patch('arc.common.get_git_commit', return_value=('', '')):
+            self.assertEqual(common.get_arc_release(), {'arc_version': common.VERSION, 'arc_git_commit': None})
+
+    def test_read_arc_release(self):
+        """Test reading the ARC release beside a log, and that a missing, broken or foreign record reads as None"""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        log = os.path.join(folder, 'output.out')
+        path = os.path.join(folder, common.ARC_RELEASE_FILENAME)
+        self.assertIsNone(common.read_arc_release(None))
+        self.assertIsNone(common.read_arc_release(log))
+        with open(log, 'w') as f:
+            f.write('log')
+        os.utime(log, (4e9, 4e9))
+        self.assertIsNone(common.read_arc_release(log))
+        for content, expected in [
+            ("{arc_version: '1.1.0', arc_git_commit: abc}", {'arc_version': '1.1.0', 'arc_git_commit': 'abc'}),
+            ("{arc_version: '1.1.0', arc_git_commit: null}", {'arc_version': '1.1.0', 'arc_git_commit': None}),
+            ('{arc_version: null}', None), ('[1, 2]', None), ('{unclosed: [', None), ('', None),
+        ]:
+            with self.subTest(content=content):
+                with open(path, 'w') as f:
+                    f.write(content)
+                self.assertEqual(common.read_arc_release(log), expected)
+
+    def test_a_log_older_than_the_record_has_no_arc_release(self):
+        """Test that the record of a job that has not written its log yet is not given to the earlier log beside it"""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        log, path = (os.path.join(folder, name) for name in ('output.out', common.ARC_RELEASE_FILENAME))
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'b' * 40}
+        common.save_yaml_file(path, release)
+        self.assertIsNone(common.read_arc_release(log))
+        with open(log, 'w') as f:
+            f.write('log')
+        for log_time, expected in [(1000, None), (2000, release), (3000, release)]:
+            with self.subTest(log_time=log_time):
+                os.utime(path, (2000, 2000))
+                os.utime(log, (log_time, log_time))
+                self.assertEqual(common.read_arc_release(log), expected)
+
     def test_get_git_branch(self):
         """Test the get_git_branch() function"""
         git_branch = common.get_git_branch()

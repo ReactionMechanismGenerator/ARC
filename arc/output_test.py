@@ -47,6 +47,7 @@ from arc.output import (
     _get_log_stated_isotopes,
     _get_conformer_ess,
     _get_ess_native_logs,
+    _get_job_arc_releases,
     _get_ess_software,
     _get_reversible,
     _get_sp_energy_method_taken,
@@ -310,6 +311,29 @@ class TestParseThermoDataBlock(unittest.TestCase):
         result = parse_thermo_data_block(block)
         self.assertAlmostEqual(result['H298'], -108.9, places=1)
         self.assertAlmostEqual(result['S298'], 218.4, places=1)
+
+
+class TestGetJobArcReleases(unittest.TestCase):
+    """Tests for _get_job_arc_releases."""
+
+    def test_every_exported_log_is_a_key_and_an_unrecorded_one_is_null(self):
+        """Opt, coarse opt, NEB, IRC and scan logs are keyed by their exported path; nothing fills a missing record."""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'a' * 40}
+        for log in ('opt/output.out', 'irc_f/output.out', 'scan/output.out', 'neb/input.log'):
+            path = os.path.join(project_directory, 'calcs', log)
+            save_yaml_file(os.path.join(os.path.dirname(path), 'arc_release.yml'), release)
+            with open(path, 'w') as f:
+                f.write('log')
+        records = [{'opt_log': 'calcs/opt/output.out', 'coarse_opt_log': 'calcs/coarse/output.out', 'freq_log': None,
+                    'rotor_scans': [{'source_log': 'calcs/scan/output.out'}, {'source_log': None}]},
+                   {'opt_log': 'calcs/opt/output.out', 'neb_log': 'calcs/neb/input.log',
+                    'irc_logs': ['calcs/irc_f/output.out', 'calcs/irc_r/output.out', None]}]
+        self.assertEqual(_get_job_arc_releases(records, project_directory),
+                         {'calcs/opt/output.out': release, 'calcs/coarse/output.out': None,
+                          'calcs/scan/output.out': release, 'calcs/neb/input.log': release,
+                          'calcs/irc_f/output.out': release, 'calcs/irc_r/output.out': None})
 
 
 class TestGetRmgPyGitCommit(unittest.TestCase):
@@ -4510,8 +4534,8 @@ class TestWriteOutputYml(unittest.TestCase):
 
     @patch('arc.output._compute_point_groups', return_value={})
     @patch('arc.output._get_arkane_provenance', return_value=('3.3.0', 'abc123'))
-    @patch('arc.output.get_git_commit', return_value=('def456', '2026-01-01'))
-    def test_writes_file_atomically(self, mock_arc_git, mock_arkane_provenance, mock_pg):
+    @patch('arc.output.get_arc_release', return_value={'arc_version': '1.1.0', 'arc_git_commit': 'def456'})
+    def test_writes_file_atomically(self, mock_arc_release, mock_arkane_provenance, mock_pg):
         from arc.common import read_yaml_file
         spc = self._make_spc_mock()
         species_dict = {'CH4': spc}
@@ -8333,6 +8357,33 @@ class TestLatentExports(unittest.TestCase):
                          ['Gaussian 09, Revision D.01', 'ORCA 5.0.4', None, None, None])
         self.assertEqual(result['conformer_ess_native_log'], [None] * 5)
         self.assertEqual(len(result['conformer_ess_software']), len(result['conformers']))
+
+    def test_each_conformer_states_the_arc_that_ran_its_jobs(self):
+        """Test that the ARC releases recorded at parsing are exported, and not the one now in the job's folder"""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        releases = [{'arc_version': '1.1.0', 'arc_git_commit': commit * 40} for commit in 'ab']
+        later_release = {'arc_version': '1.1.0', 'arc_git_commit': 'c' * 40}
+        logs = list()
+        for name in ('recorded', 'unrecorded'):
+            save_yaml_file(os.path.join(project_directory, name, 'arc_release.yml'), later_release)
+            logs.append(shutil.copy(os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out'),
+                                    os.path.join(project_directory, name, 'output.out')))
+        spc = TestSpcToDict._make_spc_mock(self)
+        spc.conformers = [spc.final_xyz] * 4
+        spc.conformer_energies = [0.0, 1.0, None, 3.0]
+        spc.conformer_logs = logs
+        spc.conformer_arc_releases = [releases[0], None]
+        source = {'kind': 'electronic_kj_mol', 'level': None}
+        spc.conformer_energy_sources = [{**source, 'arc_release': releases[1]}, source,
+                                        {**source, 'arc_release': releases[1]}, None]
+        result = self._species_dict(spc, project_directory=project_directory)
+        self.assertEqual(result['conformer_arc_releases'], [releases[0], None, None, None])
+        self.assertEqual(result['conformer_energy_arc_releases'], [releases[1], None, None, None])
+        spc.conformers = list()
+        result = self._species_dict(spc, project_directory=project_directory)
+        self.assertNotIn('conformer_arc_releases', result)
+        self.assertNotIn('conformer_energy_arc_releases', result)
 
     def test_a_relative_conformer_log_resolves_against_the_project_directory(self):
         """Test that a log path relative to the project directory is read"""
