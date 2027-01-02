@@ -39,6 +39,7 @@ from arc.job.trsh import trsh_job_on_server, trsh_job_queue
 from arc.job.ssh import SSHClient, queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client, get_default_pool
 from arc.job.trsh import determine_ess_status
+from arc.job.trsh.base import DEFAULT_SERVER_NODE_MEMORY_GB
 from arc.species.vectors import calculate_dihedral_angle
 
 if TYPE_CHECKING:
@@ -809,6 +810,9 @@ class JobAdapter(ABC):
     def set_cpu_and_mem(self):
         """
         Set cpu and memory based on ESS and cluster software.
+        A job troubleshooted for memory, on a server that does not define its node memory, is capped as for a node of
+        ``DEFAULT_SERVER_NODE_MEMORY_GB``. An Orca job is not, since its memory remedy keeps the memory of the failed
+        job and lowers the number of cpu cores.
         This is not an abstract method and should not be overwritten.
         """
         max_cpu = servers[self.server].get('cpus', None) if self.server is not None else 8  # Max cpus per node on server
@@ -818,6 +822,8 @@ class JobAdapter(ABC):
             job_cpu_cores = max_cpu
         self.cpu_cores = self.cpu_cores or job_cpu_cores
         max_mem = servers[self.server].get('memory', None) if self.server is not None else 32.0  # Max memory per node in GB.
+        if max_mem is None and 'memory' in (self.ess_trsh_methods or list()) and 'orca' not in self.job_adapter:
+            max_mem = DEFAULT_SERVER_NODE_MEMORY_GB
         job_max_server_node_memory_allocation = default_job_settings.get('job_max_server_node_memory_allocation', 0.95)
         if max_mem is not None and self.job_memory_gb > max_mem * job_max_server_node_memory_allocation:
             node_str = f' on {self.server}' if self.server is not None else ''

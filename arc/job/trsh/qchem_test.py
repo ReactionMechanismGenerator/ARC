@@ -29,7 +29,7 @@ from arc.job.trsh import (REMEDIES_KEY,
                           get_qchem_history_remedies,
                           qchem_method_has_analytic_hessian,
                           )
-from arc.job.trsh.qchem import determine_qchem_status
+from arc.job.trsh.qchem import QCHEM_MIN_JOB_MEMORY_GB, determine_qchem_status
 from arc.level import Level
 from arc.testing.qchem_outputs import QCHEM_CHAIN_SCAN, qchem_chain_failures, qchem_irc_truncations
 
@@ -537,17 +537,48 @@ class TestQChemTroubleshooter(unittest.TestCase):
             self.assertTrue(results[1].couldnt_trsh)
             self.assertEqual(methods, ['memory'])
 
-    def test_a_memory_requested_too_high_does_not_raise_the_memory(self):
-        """Test that the failure that reports a request above what the job used keeps the memory and the remedies"""
-        methods = ['scf_algorithm=DIIS_GDM']
-        context = make_context(['Memory'], methods, error='Memory requested is too high, used only 3.1 GB.')
-        result = QChemTroubleshooter(context).troubleshoot()
-        self.assertEqual(result.memory, 16)
-        self.assertFalse(result.couldnt_trsh)
-        self.assertEqual(methods, ['scf_algorithm=DIIS_GDM'])
-        self.assertEqual(remedies_of(result), {'software': 'qchem', 'scf_algorithm': 'DIIS_GDM',
-                                               'max_scf_cycles': 200})
-        self.assertEqual(run_passes([['Memory']], error='Memory requested is too high.')[0][0].memory, 16)
+    def test_a_memory_requested_too_high_lowers_the_memory_once(self):
+        """Test that a request reported as too high lowers the memory, keeping the remedies, and only once"""
+        error = 'Memory requested is too high, used only 3.162 GB.'
+        results, methods = run_passes([['SCF'], ['Memory'], ['Memory']], memory_gb=32, error=error)
+        self.assertEqual([result.couldnt_trsh for result in results], [False, False, True])
+        self.assertAlmostEqual(results[1].memory, 4.5 * 3.162, places=2)
+        self.assertEqual(remedies_of(results[1]), remedies_of(results[0]))
+        self.assertEqual(methods, ['scf_algorithm=DIIS_GDM', 'memory_lowered'])
+
+    def test_a_memory_requested_too_high_is_halved_without_a_usable_used_amount(self):
+        """Test that the memory is halved if no used amount is reported, or if it is not low enough to be used"""
+        for error in ['Memory requested is too high.', 'Memory requested is too high, used only 3.162 GB.']:
+            with self.subTest(error=error):
+                results, _ = run_passes([['Memory']], memory_gb=14, error=error)
+                self.assertFalse(results[0].couldnt_trsh)
+                self.assertEqual(results[0].memory, 7)
+
+    def test_a_memory_requested_too_high_is_refused_if_it_cannot_be_lowered_above_the_used_amount(self):
+        """Test that a job whose used memory leaves no lower request above it is refused"""
+        results, methods = run_passes([['Memory']], memory_gb=6,
+                                      error='Memory requested is too high, used only 3.162 GB.')
+        self.assertTrue(results[0].couldnt_trsh)
+        self.assertEqual(methods, list())
+
+    def test_a_memory_requested_too_high_is_not_lowered_below_the_least_job_memory(self):
+        """Test that a very small used amount lowers the memory to the least job memory, not to the reported use"""
+        results, methods = run_passes([['Memory']], memory_gb=32,
+                                      error='Memory requested is too high, used only 0.005 GB.')
+        self.assertFalse(results[0].couldnt_trsh)
+        self.assertEqual(results[0].memory, QCHEM_MIN_JOB_MEMORY_GB)
+        self.assertEqual(methods, ['memory_lowered'])
+
+    def test_a_memory_requested_too_high_after_an_increase_is_lowered_once(self):
+        """Test that alternating memory failures end"""
+        methods = list()
+        memory_gb, couldnt_trsh = 16, list()
+        for error in ['Insufficient job memory.', 'Memory requested is too high.'] * 2:
+            result = QChemTroubleshooter(make_context(['Memory'], methods, error=error,
+                                                      memory_gb=memory_gb)).troubleshoot()
+            memory_gb = result.memory
+            couldnt_trsh.append(result.couldnt_trsh)
+        self.assertEqual(couldnt_trsh, [False, False, False, True])
 
     def test_a_rung_the_user_overrides_is_skipped(self):
         """Test that the SCF ladder moves past the rungs whose variables the user sets, instead of resubmitting an

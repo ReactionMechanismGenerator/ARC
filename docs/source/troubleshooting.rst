@@ -66,6 +66,9 @@ context, and calls its ``troubleshoot()`` method, which runs these steps in orde
    remedies of Q-Chem and Gaussian and the memory estimate of the Orca remedy read.
    The Molpro remedy reads the ``memory`` key of the setting itself
    (``get_declared_max_job_memory_gb``), so it sees that the server defines none.
+   A job troubleshooted for memory (``memory`` is in its ``ess_trsh_methods``) is
+   written for such a server as for a node of 64 GB (``JobAdapter.set_cpu_and_mem``).
+   An Orca job is not, since the Orca remedy keeps the memory of the failed job.
 2. ``refuse_finished_job()``. A job that finished without an error (the status is
    ``done`` and there are no keywords), which a check of its results failed, for
    example the negative frequency check of a stable species, is not resubmitted with
@@ -180,7 +183,9 @@ the existing troubleshooters do not all follow this form:
   whether or not their marker is in the list. The Q-Chem branch appends ``memory``
   each time and the Molpro branch appends its stack marker; both set
   ``couldnt_trsh`` when the memory of a node cannot be raised any further, and
-  otherwise the number of passes is bounded by ``max_ess_trsh``.
+  otherwise the number of passes is bounded by ``max_ess_trsh``. A Q-Chem or Molpro
+  failure that reports a request as too high is the exception: ``lower_memory``
+  appends ``memory_lowered`` and applies only once.
 * ``remedy_cartesian`` and ``remedy_nosymm`` in Gaussian have an ``elif``, and
   ``remedy_int_accuracy`` an ``else``, that re-adds the keyword and clears
   ``couldnt_trsh`` when the marker is already in the list (see `Adding a remedy`_).
@@ -492,8 +497,12 @@ the SCF ladder, a ``MaxOptCycles`` failure the next rung of the geometry ladder:
 * ``Memory``: the job memory is doubled, up to 95% of the node memory of the server
   (the ``job_max_server_node_memory_allocation`` setting). The adapter writes
   ``MEM_TOTAL`` as 90% of the job memory, in MB, so the Q-Chem memory follows the
-  job memory. A failure that reports ``Memory requested is too high`` does not
-  change the memory.
+  job memory. A failure that reports ``Memory requested is too high`` lowers the
+  memory instead, once per job: to 4.5 times the memory the report says was used,
+  or to half the job memory if no used amount is given or 4.5 times it is not
+  lower, but to no less than 2 GB. The job is not troubleshooted if the new memory
+  would not be lower than the job memory or not exceed the used amount, or if the
+  failure repeats.
 * An ``InputError`` (``Illegal rem input``) is refused, since resubmitting the input
   repeats it. An ``Unknown`` failure, and an ``SCF`` or ``MaxOptCycles`` failure
   whose ladder is exhausted, end the troubleshooting.
@@ -710,7 +719,9 @@ another up.
   processes is reduced to the number that fits, and the job is not troubleshooted if
   not even one process fits. If the server defines no node memory, the memory of the
   failed job is the limit. A failure that reports ``Memory requested is too high``
-  does not change the memory. The number of processes only goes down across passes.
+  lowers the memory instead, as for Q-Chem, but to no less than what one process
+  needs with 100 MW of stack, or with the stack per process of an earlier
+  increase if that is larger. The number of processes only goes down across passes.
 * The first submission of a Molpro job never requests more than the job memory. The
   adapter writes ``memory,<stack>,m;``, the stack per process, which is what the job
   memory allows after the 300 MW per process, at least 100 MW
@@ -810,10 +821,17 @@ In ``GaussianTroubleshooter.apply_remedies()``:
   or ``calcall`` rungs, and those already recorded in the history are left out of
   its opt options. A field that is set only on the pass that records its marker is
   absent from the next retry.
-* ``apply_remedies()`` builds ``logger_info`` phrases from the markers anywhere in
-  the history, so a remedy recorded on an earlier pass is logged again and a remedy
-  without a phrase is not logged. Nothing is logged when the pass ends with
-  ``all_attempted``.
+* ``apply_remedies()`` builds ``logger_info`` phrases, mostly from the markers
+  anywhere in the history, so a remedy recorded on an earlier pass is logged
+  again. The ``opt=cartesian`` phrase is built from the opt options of the pass, and the
+  checkfile phrase from ``remove_checkfile``. ``remedy_memory`` and
+  ``remedy_memory_headroom`` have no phrase and log their own lines. A remedy with
+  neither, as the ``int=grid=300590`` and ``guess=INDO`` rungs of
+  ``remedy_inaccurate_quadrature``, is not logged.
+  When the pass ends with ``all_attempted`` the phrases are not logged. An info
+  line says that all possible troubleshooting methods were already attempted, and
+  ``report_couldnt_trsh()`` logs an error, ``Could not troubleshoot ...``, that
+  names the methods tried.
 
 A marker that the adapter acts on is read in the adapter, as the Gaussian adapter
 does for ``no_tight`` and ``cc_maxcyc=<N>``.

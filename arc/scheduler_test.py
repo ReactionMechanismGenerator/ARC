@@ -56,7 +56,8 @@ from arc.job.pipe.pipe_coordinator import PipeCoordinator, PipedJobView
 from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
 from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
 from arc.job.ssh import SSHClient
-from arc.job.trsh import GaussianRemedies, MolproRemedies, QChemRemedies, determine_ess_status, trsh_ess_job
+from arc.job.trsh import (GaussianRemedies, MolproRemedies, QChemRemedies, determine_ess_status,
+                          determine_job_log_memory_issues, trsh_ess_job)
 from arc.testing.qchem_outputs import qchem_irc_truncations
 from arc.level import Level, get_freq_level_for_composite_method
 from arc.output import (EnergyCorrections, _get_conformer_arc_releases, _get_internal_rotors, _rxn_to_dict, _spc_to_dict,
@@ -4027,16 +4028,16 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.sched1.check_all_done(label=label)
         self.assertTrue(self.sched1.output[label]['convergence'])
 
-    def test_errored_orbitals_job_is_still_rerun_on_memory_error(self):
+    def test_errored_orbitals_job_is_still_rerun_on_server_time_limit(self):
         """Test that the stability diagnostic did not change how an errored orbitals job is handled"""
         for job_type, expected_rerun in [('orbitals', True), ('stability', False)]:
             job = MagicMock()
             job.job_type = job_type
             job.job_name = f'{job_type}_a1'
             job.job_id = 1
-            job.job_memory_gb = 14
-            job.job_status = ['done', {'status': 'errored', 'keywords': ['memory'],
-                                       'error': 'Insufficient job memory'}]
+            job.max_job_time = 24
+            job.job_status = ['done', {'status': 'errored', 'keywords': ['ServerTimeLimit'],
+                                       'error': 'Job killed by the server'}]
             self.sched1.running_jobs['C2H6'] = [job.job_name]
             with patch.object(self.sched1, '_run_a_job') as run_a_job:
                 self.sched1.end_job(job=job, label='C2H6', job_name=job.job_name)
@@ -14622,8 +14623,8 @@ class TestScanSoftwareStamp(unittest.TestCase):
         sched.run_job.assert_not_called()
         self.assertIs(rotor['success'], False)
 
-    def test_end_job_does_not_resubmit_a_reactive_ring_rejection_on_insufficient_memory(self):
-        """A restored scan of a rejected reactive-ring rotor that fails for memory is not resubmitted by end_job(),
+    def test_end_job_does_not_resubmit_a_reactive_ring_rejection_on_server_time_limit(self):
+        """A restored scan of a rejected reactive-ring rotor that runs out of time is not resubmitted by end_job(),
         neither as a scan nor as a directed scan, and the job still leaves running_jobs."""
         from arc.scheduler import Scheduler
 
@@ -14648,8 +14649,9 @@ class TestScanSoftwareStamp(unittest.TestCase):
                 sched.run_job = lambda **kwargs: Scheduler.run_job(sched, **kwargs)
 
                 job = MagicMock()
-                job.job_status = ['errored', {'status': 'errored', 'keywords': ['memory'],
-                                              'error': 'Insufficient job memory.'}]
+                job.job_status = ['errored', {'status': 'errored', 'keywords': ['ServerTimeLimit'],
+                                              'error': 'Job killed by the server'}]
+                job.max_job_time = 24
                 job.job_type = job_type
                 job.directed_scan_type = directed_scan_type
                 job.job_adapter = 'gaussian'
@@ -19071,6 +19073,73 @@ class TestSpReusesOptOutput(unittest.TestCase):
                 else:
                     try_pipe.assert_not_called()
                 run_sp_job.assert_called_once_with('CH3')
+
+
+class TestMemoryRequestedTooHigh(unittest.TestCase):
+    """
+    Contains unit tests of a job whose job log reports that the requested memory is too high.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """A scheduler with one species."""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_scheduler_memory_')
+        cls.addClassCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        cls.output_path = os.path.join(project_directory, 'output.out')
+        with open(cls.output_path, 'w') as f:
+            f.write('output')
+        cls.spc = ARCSpecies(label='HOOH', smiles='OO', compute_thermo=False)
+        cls.spc.initial_xyz = cls.spc.final_xyz = cls.spc.get_xyz()
+        cls.sched = Scheduler(project='test_memory_too_high', ess_settings={'qchem': ['server2'],
+                                                                            'molpro': ['server2']},
+                              species_list=[cls.spc], opt_level=Level(repr=default_levels_of_theory['opt']),
+                              project_directory=project_directory, testing=True,
+                              job_types=initialize_job_types())
+        cls.sched.trsh_ess_jobs = True
+
+    def run_failures(self, job_adapter: str, job_log: str, rounds: int = 4) -> list:
+        """
+        Fail a job with the job log again and again, resubmitting it as the scheduler does.
+
+        Returns:
+            list: The memory of each resubmission.
+        """
+        keywords, error, line = determine_job_log_memory_issues(job_log=job_log)
+        job = MagicMock(job_adapter=job_adapter, job_type='opt', job_name='opt_a1', server='server2',
+                        ess_trsh_methods=list(), fine=False, job_memory_gb=32, cpu_cores=8, checkfile=None,
+                        torsions=None, dihedrals=None, directed_scan_type=None, rotor_index=None, args=dict(),
+                        constraints=None, xyz=self.spc.get_xyz(), execution_type='incore',
+                        local_path_to_output_file=self.output_path)
+        submitted = list()
+        self.sched.output['HOOH']['errors'] = ''
+        with patch.object(self.sched, 'run_job') as run_job, patch.object(self.sched, 'save_restart_dict'):
+            for _ in range(rounds):
+                job.job_status = ['done', {'status': 'errored', 'keywords': list(keywords), 'error': error,
+                                           'line': line}]
+                self.sched.running_jobs['HOOH'] = [job.job_name]
+                run_job.reset_mock()
+                self.assertTrue(self.sched.end_job(job=job, label='HOOH', job_name=job.job_name))
+                run_job.assert_not_called()
+                self.sched.troubleshoot_ess(label='HOOH', job=job, level_of_theory=Level(method='wb97xd',
+                                                                                         basis='def2tzvp'))
+                if not run_job.called:
+                    break
+                run_job.assert_called_once()
+                job.job_memory_gb = run_job.call_args.kwargs['memory']
+                submitted.append(job.job_memory_gb)
+        return submitted
+
+    def test_the_job_is_resubmitted_once_with_less_memory(self):
+        """Test that a request reported as too high is lowered once and then given up"""
+        warning = 'using less than 20 percent of requested'
+        for job_log, memory in [(f'      3162  -  MemoryUsage of job (MB)\n{warning}', 4.5 * 3.162),
+                                (warning, 16)]:
+            for job_adapter in ['qchem', 'molpro']:
+                with self.subTest(job_adapter=job_adapter, job_log=job_log):
+                    submitted = self.run_failures(job_adapter=job_adapter, job_log=job_log)
+                    self.assertEqual(len(submitted), 1)
+                    self.assertAlmostEqual(submitted[0], memory, places=2)
+                    self.assertIn('Could not troubleshoot opt for HOOH', self.sched.output['HOOH']['errors'])
 
 
 if __name__ == '__main__':

@@ -23,7 +23,8 @@ import unittest.mock
 
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
 from arc.imports import settings
-from arc.job.trsh import (MOLPRO_TRSH_LEVEL_SHIFT,
+from arc.job.trsh import (MOLPRO_MIN_STACK_MW,
+                          MOLPRO_TRSH_LEVEL_SHIFT,
                           REMEDIES_KEY,
                           MolproRemedies,
                           MolproTroubleshooter,
@@ -471,6 +472,36 @@ class TestMolproTroubleshooter(MolproTrshTestCase):
         results, _ = run_passes([['Memory']], error='Additional memory required', memory_gb=42, cpu_cores=12)
         self.assertEqual(remedies_of(results[0])['memory_mw_per_process'], 600)
 
+    def test_a_memory_requested_too_high_lowers_the_memory_once(self):
+        """Test that a request reported as too high lowers the memory, and only once"""
+        for error, memory in [('Memory requested is too high, used only 3.162 GB.', 4.5 * 3.162),
+                              ('Memory requested is too high.', 16)]:
+            with self.subTest(error=error):
+                results, methods = run_passes([['Memory']] * 2, error=error, memory_gb=32)
+                self.assertEqual([result.couldnt_trsh for result in results], [False, True])
+                self.assertAlmostEqual(results[0].memory, memory, places=2)
+                self.assertEqual(methods, ['memory_lowered'])
+
+    def test_a_memory_requested_too_high_is_not_lowered_below_what_one_process_needs(self):
+        """Test that the memory stops at what one process needs, and that a job that has no more than that is refused"""
+        results, _ = run_passes([['Memory']], error='Memory requested is too high.', memory_gb=5)
+        self.assertFalse(results[0].couldnt_trsh)
+        self.assertAlmostEqual(results[0].memory, molpro_job_memory_gb(MOLPRO_MIN_STACK_MW, 1))
+        results, methods = run_passes([['Memory']], error='Memory requested is too high.', memory_gb=2.9)
+        self.assertTrue(results[0].couldnt_trsh)
+        self.assertEqual(results[0].memory, 2.9)
+        self.assertEqual(methods, list())
+
+    def test_a_memory_requested_too_high_leaves_one_process_the_stack_of_the_history(self):
+        """Test that the memory is not lowered below what one process needs for the stack Molpro reported needing"""
+        context = make_context(['Memory'], ['molpro_stack_mw=1200'],
+                               error='Memory requested is too high, used only 1.5 GB.', memory_gb=89.5, cpu_cores=8)
+        result = MolproTroubleshooter(context).troubleshoot()
+        self.assertFalse(result.couldnt_trsh)
+        self.assertAlmostEqual(result.memory, molpro_job_memory_gb(1200, 1))
+        self.assertEqual(molpro_stack_mw_per_process(result.memory, 1), 1200)
+        self.assertEqual(remedies_of(result)['memory_mw_per_process'], 1200)
+
     def test_the_processes_are_reduced_when_the_memory_does_not_fit_on_the_node(self):
         """Test that a stack that needs more than the node allows reduces the number of processes"""
         _, keywords, error, _ = status('insufficient_memory_3.out')
@@ -631,19 +662,12 @@ class TestMolproTroubleshooter(MolproTrshTestCase):
         self.assertGreaterEqual(results[0].memory, molpro_job_memory_gb(1200, 4))
         self.assertLessEqual(results[0].memory, SERVER_NODE_MEMORY_GB * 0.95)
 
-    def test_a_memory_requested_too_high_does_not_raise_the_memory(self):
-        """Test that the failure that reports a request above what the job used does not raise the memory, and
-        keeps the remedies of the history"""
-        error = 'Memory requested is too high, used only 3.1 GB.'
-        results, methods = run_passes([['Memory']], error=error)
-        self.assertEqual(results[0].memory, 16)
-        self.assertEqual(results[0].cpu_cores, 8)
-        self.assertFalse(results[0].couldnt_trsh)
-        self.assertEqual(results[0].trsh_keyword, '')
-        self.assertEqual(methods, list())
-        context = make_context(['Memory'], ['hf_shift', 'molpro_stack_mw=400'], error=error)
+    def test_a_memory_requested_too_high_keeps_the_remedies_of_the_history(self):
+        """Test that lowering the memory of a request reported as too high keeps the remedies of the history"""
+        context = make_context(['Memory'], ['hf_shift', 'molpro_stack_mw=400'],
+                               error='Memory requested is too high, used only 3.1 GB.')
         result = MolproTroubleshooter(context).troubleshoot()
-        self.assertEqual(result.memory, 16)
+        self.assertAlmostEqual(result.memory, 4.5 * 3.1, places=2)
         self.assertEqual(remedies_of(result), {'software': 'molpro', 'shift_closed': -1.0, 'shift_open': -0.5,
                                                'memory_mw_per_process': 400})
 

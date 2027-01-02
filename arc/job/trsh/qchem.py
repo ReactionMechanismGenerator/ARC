@@ -28,6 +28,7 @@ QCHEM_TRSH_SCF_CYCLES = 200
 QCHEM_TRSH_THRESH = 14
 QCHEM_TRSH_HESSIAN_RECOMPUTE_CYCLES = 5
 QCHEM_TRSH_MEMORY_FACTOR = 2
+QCHEM_MIN_JOB_MEMORY_GB = 2
 
 QCHEM_SCF_ALGORITHM_MARKER = 'scf_algorithm='
 QCHEM_SCF_GUESS_MARKER = 'scf_guess=SAP'
@@ -431,8 +432,8 @@ class QChemTroubleshooter(ESSTroubleshooter):
     their variables, if the job has constraints or the user sets ``GEOM_OPT_DRIVER OPTIMIZE`` (``$geom_opt``), or if
     the user sets ``GEN_SCFMAN`` (``SCF_GUESS``). A ``Memory`` failure
     doubles the job memory, which the adapter writes as ``MEM_TOTAL``, up to the memory a job may request on the
-    server; a ``Memory`` failure that reports that the requested memory is too high does not change the memory. An
-    ``InputError`` is refused.
+    server; a ``Memory`` failure that reports that the requested memory is too high lowers it instead (see
+    ``lower_memory``), to no less than ``QCHEM_MIN_JOB_MEMORY_GB``. An ``InputError`` is refused.
 
     The remedies of every rung attempted so far are returned, rebuilt from the troubleshooting history, and the
     cycle limits never decrease.
@@ -480,7 +481,10 @@ class QChemTroubleshooter(ESSTroubleshooter):
         """
         keywords = self.context.job_status['keywords']
         if 'Memory' in keywords:
-            applied = 'too high' in self.context.job_status['error'] or self.remedy_memory()
+            if 'too high' in self.context.job_status['error']:
+                applied = self.lower_memory(min_memory_gb=QCHEM_MIN_JOB_MEMORY_GB)
+            else:
+                applied = self.remedy_memory()
         elif 'MaxOptCycles' in keywords:
             applied = self.remedy_geometry()
         elif 'SCF' in keywords:

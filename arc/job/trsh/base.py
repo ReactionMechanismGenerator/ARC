@@ -16,6 +16,7 @@ A job adapter without ESS troubleshooting is instead listed in ``ADAPTERS_WITHOU
 """
 
 import dataclasses
+import re
 from abc import ABC, abstractmethod
 from typing import Callable, ClassVar, NamedTuple
 
@@ -38,6 +39,9 @@ _registered_ess_troubleshooters = dict()
 
 
 DEFAULT_SERVER_NODE_MEMORY_GB = 64
+MEMORY_LOWERED_MARKER = 'memory_lowered'
+JOB_MEMORY_PER_USED_MEMORY = 4.5
+USED_MEMORY_PATTERN = re.compile(r'used only ([\d.]+) GB')
 
 
 def get_declared_max_job_memory_gb(server: str | None) -> float | None:
@@ -380,6 +384,37 @@ class ESSTroubleshooter(ABC):
         if server is None or server not in servers:
             return None
         return self.node_memory_gb * default_job_settings.get('job_max_server_node_memory_allocation', 0.95)
+
+    def lower_memory(self, min_memory_gb: float = 0) -> bool:
+        """
+        Lower the job memory after a failure that reports that the requested memory is too high, once per
+        troubleshooting history. The new memory is ``JOB_MEMORY_PER_USED_MEMORY`` times the memory the report says
+        was used, if that lowers the job memory, and half the job memory otherwise, but not less than
+        ``min_memory_gb``. It has to be lower than the job memory and stay above the used memory.
+
+        Args:
+            min_memory_gb (float, optional): The least job memory in GB the ESS can run with.
+
+        Returns:
+            bool: Whether the memory was lowered.
+        """
+        context = self.context
+        match = USED_MEMORY_PATTERN.search(context.job_status['error'])
+        used = float(match.group(1)) if match is not None else None
+        memory = context.memory_gb / 2
+        if used is not None and JOB_MEMORY_PER_USED_MEMORY * used < context.memory_gb:
+            memory = JOB_MEMORY_PER_USED_MEMORY * used
+        memory = max(memory, min_memory_gb)
+        if MEMORY_LOWERED_MARKER in self.ess_trsh_methods or memory >= context.memory_gb \
+                or (used is not None and memory <= used):
+            logger.error(f'Not lowering the {context.memory_gb} GB of memory of the {context.job_type} job of '
+                         f'{context.label} again or further, although it was reported as too high.')
+            return False
+        self.ess_trsh_methods.append(MEMORY_LOWERED_MARKER)
+        self.memory = memory
+        logger.info(f'Troubleshooting {context.job_type} job in {context.software} for {context.label} '
+                    f'using memory: {memory:.2f} GB instead of {context.memory_gb} GB')
+        return True
 
     def refuse_finished_job(self) -> bool:
         """

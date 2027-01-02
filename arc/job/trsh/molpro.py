@@ -507,8 +507,9 @@ class MolproTroubleshooter(ESSTroubleshooter):
     itself. The job memory is at most the memory a job may request on the server, or the memory of the failed job if
     the server does not define its node memory. Beyond that the number of processes is reduced to the number that
     fits, and the job is not troubleshooted if not even one process fits. A ``Memory`` failure that reports that the
-    requested memory is too high does not change the memory. The number of processes only decreases across the
-    passes.
+    requested memory is too high lowers the memory instead (see ``lower_memory``), to no less than one process needs
+    with the larger of ``MOLPRO_MIN_STACK_MW`` and the stack memory per process that the history records. The number
+    of processes only decreases across the passes.
 
     An ``MCSCFUnconverged``, ``CCUnconverged`` or ``UnreasonableNorm`` failure, and an ``OptUnconverged`` failure
     that the numerical Hessian does not apply to, are not troubleshooted.
@@ -570,7 +571,11 @@ class MolproTroubleshooter(ESSTroubleshooter):
         if processes is not None:
             self.cpu_cores = min(self.cpu_cores, processes)
         if 'Memory' in keywords:
-            applied = 'too high' in self.context.job_status['error'] or self.remedy_memory()
+            if 'too high' in self.context.job_status['error']:
+                stack = get_molpro_history_remedies(self.ess_trsh_methods).get('memory_mw_per_process') or 0
+                applied = self.lower_memory(min_memory_gb=molpro_job_memory_gb(max(stack, MOLPRO_MIN_STACK_MW), 1))
+            else:
+                applied = self.remedy_memory()
         elif 'HFUnconverged' in keywords or 'Unconverged' in keywords:
             applied = self.remedy_hf()
         elif 'KSUnconverged' in keywords:

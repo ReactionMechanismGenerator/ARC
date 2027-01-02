@@ -2355,22 +2355,6 @@ class Scheduler(object):
                 self.running_jobs[label].pop(self.running_jobs[label].index(job_name))
             return False
 
-        if job.job_status[1]['status'] == 'errored' and len(job.job_status[1]['keywords']) == 1 \
-                and job.job_status[1]['keywords'][0].lower() == 'memory':
-            original_mem = job.job_memory_gb
-            if 'insufficient job memory' in job.job_status[1]['error'].lower():
-                job.job_memory_gb *= 3
-                logger.warning(f'Job {job.job_name} errored because of insufficient memory. '
-                               f'Was {original_mem} GB, rerunning job with {job.job_memory_gb} GB.')
-                self._run_a_job(job=job, label=label)
-            elif 'memory requested is too high' in job.job_status[1]['error'].lower():
-                used_mem = None
-                if 'used only' in job.job_status[1]['error']:
-                    used_mem = int(job.job_status[1]['error'][-2])
-                logger.warning(f'Job {job.job_name} errored because the requested memory is too high. '
-                               f'Was {original_mem} GB, rerunning job with {job.job_memory_gb} GB.')
-                job.job_memory_gb = used_mem * 4.5 if used_mem is not None else job.job_memory_gb * 0.5
-                self._run_a_job(job=job, label=label)
         if job.job_status[1]['status'] == 'errored' and job.job_status[1]['keywords'] == ['ServerTimeLimit']:
                 logger.warning(f'Job {job.job_name} errored because of a server time limit. '
                                f'Rerunning job with {job.max_job_time * 2} hours.')

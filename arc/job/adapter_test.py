@@ -463,6 +463,27 @@ class TestJobAdapter(unittest.TestCase):
         self.assertAlmostEqual(job.job_memory_gb, 256 * 0.95)
         self.assertIn('max_total_job_memory', job.job_status[1]['keywords'])
 
+    def test_set_cpu_and_mem_on_a_server_without_node_memory(self):
+        """Test that only a job troubleshooted for memory, other than an Orca job, is capped as for a 64 GB node."""
+        job = GaussianAdapter(execution_type='queue',
+                              job_type='opt',
+                              level=Level(method='cbs-qb3'),
+                              project='test',
+                              project_directory=os.path.join(self.scratch_dir, 'test_JobAdapter'),
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
+                              server='server2',
+                              testing=True,
+                              )
+        no_memory = {key: value for key, value in servers['server2'].items() if key != 'memory'}
+        for adapter, methods, expected_memory in [('gaussian', ['trsh_attempt', 'memory'], 64 * 0.95),
+                                                  ('gaussian', ['trsh_attempt'], 100),
+                                                  ('gaussian', None, 100),
+                                                  ('orca', ['trsh_attempt', 'memory'], 100)]:
+            with self.subTest(adapter=adapter, methods=methods), patch.dict(servers, {'server2': no_memory}):
+                job.job_adapter, job.ess_trsh_methods, job.job_memory_gb = adapter, methods, 100
+                job.set_cpu_and_mem()
+                self.assertAlmostEqual(job.job_memory_gb, expected_memory)
+
 
 class TestDirectedScanSurvivesTheRestartFile(unittest.TestCase):
     """A job rebuilt from restart.yml keeps what its resubmission or its end reads: scan type and queue."""
