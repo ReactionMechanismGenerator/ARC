@@ -18935,6 +18935,208 @@ class TestGaussianRestartGeometry(unittest.TestCase):
             self.assertIsNone(self.sched.get_restart_xyz(label='matching', job=self.job()))
 
 
+class TestQChemTSRestartGeometry(unittest.TestCase):
+    """
+    Contains unit tests for restarting a Q-Chem transition state optimization that ran out of cycles from its last
+    geometry, with the remedies that the troubleshooting returns.
+
+    The log is that of a transition state search whose maximum gradient is seven times the limit at its last step.
+    """
+
+    LOG = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'ts_max_cycles_near_converged.out')
+
+    def setUp(self):
+        """Build a TS with one guess and a scheduler whose submissions are recorded."""
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        self.last_xyz = parser.parse_geometry(log_file_path=self.LOG)
+        with open(self.LOG) as f:
+            content = f.read()
+        self.drifted_log = os.path.join(scratch, 'drifted.out')
+        with open(self.drifted_log, 'w') as f:
+            f.write(content.replace('2.09195591e-03', '2.06636847e-01'))
+        self.guess_xyz = str_to_xyz("""C      -0.21138296   -0.83819699   -0.54450166
+                                       C      -0.09542912   -0.06140155    0.27950847
+                                       O       0.23389971   -1.08202946    1.04064345
+                                       H      -0.59201735   -0.41223788   -1.23110092
+                                       H      -0.93291605   -1.67385948   -0.76390791
+                                       H      -0.45535693   -0.01185179    0.97069991
+                                       H       0.49703893   -1.21038568    0.04596192""")
+        self.ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.guess_xyz, multiplicity=1)
+        self.ts.initial_xyz = self.guess_xyz
+        self.ts.ts_guesses = [SimpleNamespace(conformer_index=5, get_xyz=lambda: self.guess_xyz)]
+        self.stable = ARCSpecies(label='stable', smiles='CC=O', multiplicity=1)
+        self.stable.initial_xyz = self.guess_xyz
+        self.sched = Scheduler.__new__(Scheduler)
+        self.sched.trsh_ess_jobs, self.sched.trsh_rotors = True, True
+        self.sched.species_dict = {'TS0': self.ts, 'stable': self.stable}
+        self.sched.output = {'TS0': {'errors': ''}, 'stable': {'errors': ''}}
+        self.sched.running_jobs = {'TS0': list(), 'stable': list()}
+        self.sched.run_job = MagicMock()
+        self.sched.save_restart_dict = MagicMock()
+
+    def job(self, job_type='conf_opt', keywords=('MaxOptCycles',), path=None, methods=None, args=None):
+        """A stand-in for a failed Q-Chem job."""
+        return SimpleNamespace(job_adapter='qchem', job_type=job_type, job_name=f'{job_type}_5', server=None,
+                               job_status=[None, {'status': 'errored', 'keywords': list(keywords), 'error': 'e',
+                                                  'line': 'l'}],
+                               ess_trsh_methods=methods if methods is not None else list(), fine=False,
+                               job_memory_gb=14, cpu_cores=8, checkfile=None, torsions=None, dihedrals=None,
+                               directed_scan_type=None, rotor_index=None, irc_direction=None,
+                               args=args or dict(), constraints=None,
+                               run_multi_species=False, level=Level(method='wb97x-d3', basis='def2-svp'),
+                               local_path_to_output_file=path or self.LOG, xyz=self.guess_xyz)
+
+    def troubleshoot(self, job, label='TS0', conformer=5):
+        """Troubleshoot a job and return the arguments of the job that replaces it."""
+        self.sched.run_job.reset_mock()
+        self.sched.troubleshoot_ess(label=label, job=job, level_of_theory=job.level, conformer=conformer)
+        return self.sched.run_job.call_args.kwargs
+
+    def test_a_search_close_to_convergence_restarts_from_its_last_geometry(self):
+        """Test the geometry and the remedies of the job that replaces a failed one, for each job type"""
+        for job_type, conformer in (('conf_opt', 5), ('opt', None), ('optfreq', None)):
+            with self.subTest(job_type=job_type):
+                submitted = self.troubleshoot(self.job(job_type=job_type), conformer=conformer)
+                self.assertEqual(submitted['xyz'], self.last_xyz)
+                self.assertEqual(submitted['conformer'], conformer)
+                self.assertEqual(submitted['trsh']['remedies'],
+                                 {'software': 'qchem', 'geom_opt_max_cycles': 200,
+                                  'geom_opt_initial_hessian': 'EXACT', 'geom_opt_recompute_hessian_cycles': 5})
+
+    def test_a_drifted_search_restarts_from_the_original_guess(self):
+        """Test that a large last gradient leaves the geometry and the first rung of the ladder unchanged"""
+        submitted = self.troubleshoot(self.job(path=self.drifted_log))
+        self.assertEqual(submitted['xyz'], self.guess_xyz)
+        self.assertEqual(submitted['trsh']['remedies'], {'software': 'qchem', 'geom_opt_max_cycles': 200})
+
+    def test_a_restart_that_drifts_goes_back_to_the_original_guess(self):
+        """Test a restart followed by a failure with a large gradient, which takes the first rung of the ladder"""
+        methods = list()
+        self.assertEqual(self.troubleshoot(self.job(methods=methods))['xyz'], self.last_xyz)
+        submitted = self.troubleshoot(self.job(methods=methods, path=self.drifted_log))
+        self.assertEqual(submitted['xyz'], self.guess_xyz)
+        self.assertEqual(submitted['trsh']['remedies'], {'software': 'qchem', 'geom_opt_max_cycles': 200})
+
+    def resubmit(self, submitted, keywords, job_type='conf_opt', conformer=5, path=None):
+        """Fail a submitted job and return the arguments of the job that replaces it."""
+        job = self.job(job_type=job_type, keywords=keywords, path=path, methods=submitted['ess_trsh_methods'],
+                       args={'trsh': submitted['trsh']})
+        job.xyz, job.job_memory_gb = submitted['xyz'], submitted['memory']
+        return self.troubleshoot(job, conformer=conformer)
+
+    def test_a_restarted_job_that_fails_for_memory_or_scf_keeps_its_geometry(self):
+        """Test that the replacement has the restart geometry, the remedies of the restart and the new remedy, and
+        that it uses up no restart"""
+        restart = {'software': 'qchem', 'geom_opt_max_cycles': 200, 'geom_opt_initial_hessian': 'EXACT',
+                   'geom_opt_recompute_hessian_cycles': 5}
+        for job_type, conformer in (('conf_opt', 5), ('opt', None)):
+            with self.subTest(job_type=job_type):
+                first = self.troubleshoot(self.job(job_type=job_type), conformer=conformer)
+                memory = self.resubmit(first, ['Memory'], job_type, conformer)
+                self.assertEqual(memory['xyz'], self.last_xyz)
+                self.assertEqual(memory['memory'], 28)
+                self.assertEqual(memory['trsh']['remedies'], restart)
+                for algorithm in ('DIIS_GDM', 'ADIIS_DIIS'):
+                    memory = self.resubmit(memory, ['SCF'], job_type, conformer)
+                    self.assertEqual(memory['xyz'], self.last_xyz)
+                    self.assertEqual(memory['trsh']['remedies'],
+                                     dict(restart, scf_algorithm=algorithm, max_scf_cycles=200))
+                self.assertEqual(memory['ess_trsh_methods'].count('restart=last_geometry'), 1)
+                with patch('arc.scheduler.get_qchem_ts_restart_xyz', return_value=self.guess_xyz):
+                    second = self.resubmit(memory, ['MaxOptCycles'], job_type, conformer)
+                self.assertEqual(second['ess_trsh_methods'].count('restart=last_geometry'), 2)
+                back = self.resubmit(memory | {'ess_trsh_methods': ['restart=last_geometry', 'memory']},
+                                     ['MaxOptCycles'], job_type, conformer, path=self.drifted_log)
+                self.assertEqual(back['xyz'], self.guess_xyz)
+                self.assertEqual(back['trsh']['remedies'], {'software': 'qchem', 'geom_opt_max_cycles': 200})
+                later = self.resubmit(back, ['Memory'], job_type, conformer)
+                self.assertEqual(later['xyz'], self.guess_xyz)
+                self.assertEqual(later['trsh']['remedies'], {'software': 'qchem', 'geom_opt_max_cycles': 200})
+
+    def test_a_job_that_was_not_restarted_does_not_keep_its_geometry(self):
+        """Test that a memory and an SCF failure of a first job start from the geometry the species holds"""
+        for keywords in (['Memory'], ['SCF']):
+            with self.subTest(keywords=keywords):
+                job = self.job(keywords=keywords)
+                job.xyz = self.last_xyz
+                self.assertEqual(self.troubleshoot(job)['xyz'], self.guess_xyz)
+
+    def test_a_restarted_job_keeps_its_geometry_after_a_restart_of_arc(self):
+        """Test a memory failure of a restarted job that was written to a YAML file and restored from it"""
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        submitted = self.troubleshoot(self.job())
+        job = job_factory(job_adapter='qchem', project='test', project_directory=scratch, job_type='conf_opt',
+                          conformer=5, species=[self.ts], level=Level(method='wb97x-d3', basis='def2-svp'),
+                          ess_settings={'qchem': ['server1']}, server='server1', job_memory_gb=14,
+                          args={'keyword': dict(), 'block': dict(), 'trsh': submitted['trsh']},
+                          ess_trsh_methods=submitted['ess_trsh_methods'], xyz=submitted['xyz'], testing=True)
+        path = os.path.join(scratch, 'running_job.yml')
+        save_yaml_file(path=path, content=job.as_dict())
+        content = read_yaml_file(path)
+        for key in ('restricted_used', 'input_options'):
+            content.pop(key, None)
+        self.assertEqual(content.pop('species_labels'), ['TS0'])
+        restored = job_factory(**content, species=[self.ts], testing=True)
+        restored.job_status[1].update(status='errored', keywords=['Memory'], error='e', line='l')
+        resubmitted = self.troubleshoot(restored)
+        self.assertTrue(almost_equal_coords_lists(resubmitted['xyz'], self.last_xyz))
+        self.assertEqual(resubmitted['trsh'], submitted['trsh'])
+        self.assertEqual(resubmitted['memory'], 28)
+
+    def test_the_restarts_are_limited(self):
+        """Test that the third failure with a usable geometry starts from the original guess"""
+        methods = list()
+        geometries = [self.troubleshoot(self.job(methods=methods))['xyz'] for _ in range(3)]
+        self.assertEqual(geometries, [self.last_xyz, self.last_xyz, self.guess_xyz])
+
+    def test_the_variables_of_the_user_do_not_prevent_a_restart(self):
+        """Test that a restart is made although the user sets the variables of both of its remedies"""
+        user = {'keyword': {'user': 'GEOM_OPT_MAX_CYCLES 80\nINITIAL_HESSIAN READ'}}
+        self.assertEqual(self.troubleshoot(self.job(args=user))['xyz'], self.last_xyz)
+
+    def test_other_failures_and_species_do_not_restart(self):
+        """Test that another failure of a TS, and a stable species, start from the geometry the species holds"""
+        self.assertEqual(self.troubleshoot(self.job(keywords=('SCF',)))['xyz'], self.guess_xyz)
+        self.assertIsNone(self.sched.get_qchem_restart_xyz('stable', self.job(job_type='opt'), self.guess_xyz))
+        self.assertIsNone(self.sched.get_qchem_restart_xyz('TS0', self.job(job_type='scan'), self.guess_xyz))
+        self.assertIsNone(self.sched.get_qchem_restart_xyz('TS0', self.job(path='no_such_file'), self.guess_xyz))
+
+    def test_a_geometry_of_other_atoms_or_with_colliding_atoms_is_not_used(self):
+        """Test that the atoms and their order must be those of the guess, and that none may collide"""
+        job = self.job()
+        self.assertEqual(self.sched.get_qchem_restart_xyz('TS0', job, self.guess_xyz), self.last_xyz)
+        reordered = {key: value[::-1] for key, value in self.last_xyz.items()}
+        fewer = {key: value[:-1] for key, value in self.last_xyz.items()}
+        colliding = dict(self.last_xyz, coords=((0.0, 0.0, 0.0), (0.0, 0.0, 0.05)) + self.last_xyz['coords'][2:])
+        for xyz in (reordered, fewer, colliding):
+            with patch('arc.scheduler.get_qchem_ts_restart_xyz', return_value=xyz):
+                self.assertIsNone(self.sched.get_qchem_restart_xyz('TS0', job, self.guess_xyz))
+
+    def test_a_geometry_that_fell_apart_is_not_used(self):
+        """Test a small last gradient at the separated CH3 and CHO that another search for this TS drifted to"""
+        separated = str_to_xyz("""C       0.8136035868     1.9812628182     1.4773892103
+                                  C       0.2919512553    -0.7590372844    -0.8989758293
+                                  O      -0.8983930449    -0.7072485964    -0.7832638333
+                                  H      -0.3031402901     2.0085586098     1.4181832926
+                                  H       0.8860839180     0.0855693050    -1.3265497843
+                                  H       0.8894902475    -1.6479823960    -0.5820628314
+                                  H       1.0651833973     1.7054443137     0.4229605354""")
+        with patch('arc.scheduler.get_qchem_ts_restart_xyz', return_value=separated):
+            submitted = self.troubleshoot(self.job())
+        self.assertEqual(submitted['xyz'], self.guess_xyz)
+        self.assertEqual(submitted['trsh']['remedies'], {'software': 'qchem', 'geom_opt_max_cycles': 200})
+
+    def test_a_loose_bimolecular_ts_is_used(self):
+        """Test that the TS of H + C2H4, with a partial bond of 2.08 Angstroms, is restarted from"""
+        cases = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'yml_testing', 'ts_graph_bonds.yml'))
+        loose = str_to_xyz(cases['TS8']['ts_xyz'])
+        guess = dict(loose, coords=tuple(tuple(0.95 * value for value in row) for row in loose['coords']))
+        with patch('arc.scheduler.get_qchem_ts_restart_xyz', return_value=loose):
+            self.assertEqual(self.sched.get_qchem_restart_xyz('TS0', self.job(), guess), loose)
+
+
 class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
     """
     Contains unit tests for what Scheduler.troubleshoot_ess() does with the job it troubleshoots: the geometry

@@ -52,6 +52,8 @@ from arc.species.species import (REACTIVE_RING_INVALIDATION_REASON,
                                  check_label,
                                  check_xyz,
                                  colliding_atoms,
+                                 get_widest_gap,
+                                 is_held_together,
                                  cyclic_index_i_minus_1,
                                  cyclic_index_i_plus_1,
                                  cyclic_prominence,
@@ -6011,6 +6013,70 @@ class TestTsAdapterFailuresPersistence(unittest.TestCase):
         species_dict = ARCSpecies(label='TS0', is_ts=True).as_dict()
         species_dict.pop('ts_adapter_failures', None)
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_adapter_failures, list())
+
+
+class TestIsHeldTogether(unittest.TestCase):
+    """
+    Contains unit tests for recognizing a transition state geometry that fell apart
+    """
+
+    TIGHT = {'symbols': ('C', 'H', 'H'), 'isotopes': (12, 1, 1),
+             'coords': ((0.0, 0.0, 0.0), (0.0, 0.0, 1.1), (1.1, 0.0, 0.0))}
+
+    def stretch(self, distance, symbol='H'):
+        """Move the last atom of the tight geometry to a distance from the carbon, as an atom of an element."""
+        return {'symbols': ('C', 'H', symbol), 'isotopes': self.TIGHT['isotopes'],
+                'coords': self.TIGHT['coords'][:2] + ((distance, 0.0, 0.0),)}
+
+    def test_the_widest_gap(self):
+        """Test the ratio and the distance of the longest edge that connects the atoms"""
+        ratio, distance = get_widest_gap(self.stretch(5.0))
+        self.assertAlmostEqual(distance, 5.0)
+        self.assertAlmostEqual(ratio, 5.0 / 1.07, places=5)
+        self.assertEqual(get_widest_gap({'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.0),)}),
+                         (0.0, 0.0))
+        self.assertIsNone(get_widest_gap(self.stretch(2.0, symbol='Fe')))
+
+    def test_loose_transition_states(self):
+        """Test that the loosest TSs of several families are in one piece relative to a tight guess"""
+        cases = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'yml_testing', 'ts_graph_bonds.yml'))
+        geometries = {label: str_to_xyz(cases[label]['ts_xyz']) for label in ('TS4', 'TS5', 'TS6', 'TS7', 'TS8')}
+        for path in (('freq', 'TS_C2H5O2_HO2_elimination_wrong_saddle.log'), ('composite', 'TS0_composite_2043.out'),
+                     ('freq', 'TS_C2H5Cl_HCl_elimination_second_saddle.log'), ('freq', 'TS_CH3SH_OH.log')):
+            geometries[path[-1]] = parse_geometry(os.path.join(ARC_TESTING_PATH, *path))
+        for label, xyz in geometries.items():
+            with self.subTest(label=label):
+                self.assertTrue(is_held_together(xyz, reference_xyz=self.TIGHT))
+
+    def test_geometries_that_fell_apart(self):
+        """Test a hydrogen atom that left its radical, and two molecules 3.7 Angstroms from each other"""
+        for path in (('composite', 'C3H7', 'TS4.log'), ('TS_confs', 'TS0_conf_1.out')):
+            with self.subTest(path=path):
+                xyz = parse_geometry(os.path.join(ARC_TESTING_PATH, *path))
+                self.assertFalse(is_held_together(xyz, reference_xyz=self.TIGHT))
+
+    def test_fragments_that_just_separated(self):
+        """Test the CH3 and CHO of a drifted transition state search at a C-C distance of 3.1 Angstroms"""
+        xyz = str_to_xyz("""C       0.65734720    1.76104310    1.10108172
+                             C       0.20029502   -0.78572920   -0.66294797
+                             O      -0.98342490   -0.49068475   -0.78408923
+                             H      -0.39777736    1.58267534    1.53019855
+                             H       0.90865206    0.51897140   -1.06640293
+                             H       0.91494856   -1.80466667   -0.44671278
+                             H       1.44473849    1.88495756    0.05655339""")
+        ratio, distance = get_widest_gap(xyz)
+        self.assertGreater(ratio, 2.0)
+        self.assertLess(distance, 3.2)
+        self.assertFalse(is_held_together(xyz, reference_xyz=self.TIGHT))
+
+    def test_the_limits(self):
+        """Test that a gap must exceed the ratio, the distance and the gap of the reference to be refused"""
+        self.assertTrue(is_held_together(self.stretch(2.9), reference_xyz=self.TIGHT))
+        self.assertFalse(is_held_together(self.stretch(3.1), reference_xyz=self.TIGHT))
+        self.assertTrue(is_held_together(self.stretch(3.1, symbol='Cl'), reference_xyz=self.TIGHT))
+        self.assertTrue(is_held_together(self.stretch(3.1), reference_xyz=self.stretch(3.2)))
+        self.assertFalse(is_held_together(self.stretch(3.3), reference_xyz=self.stretch(3.2)))
+        self.assertFalse(is_held_together(self.stretch(1.5, symbol='Fe'), reference_xyz=self.TIGHT))
 
 
 if __name__ == '__main__':

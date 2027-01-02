@@ -120,6 +120,12 @@ Field                     Meaning
                           ``False``.
 ``is_ts``                 Whether the species is a transition state. Defaults to
                           ``False``.
+``job_args``              The ``args`` of the failed job, which holds the keywords
+                          and blocks of the user. Defaults to ``None``.
+``has_constraints``       Whether the job had constraints. Defaults to ``False``.
+``has_restart_geometry``  Whether the scheduler has a geometry of the failed job
+                          that the next job can start from. Only Q-Chem reads it.
+                          Defaults to ``False``.
 ========================  ======================================================
 
 ``TrshResult``
@@ -467,10 +473,11 @@ strings single words; the initial Hessian and the coordinates must be options of
 Q-Chem 6.1.
 
 The remedies accumulate. Every rung that was attempted is recorded as a marker in
-``ess_trsh_methods``, and ``get_qchem_history_remedies()`` rebuilds the remedies of
-all of them on every pass, so a rung for one failure persists across the rungs for
-another, and the cycle limits only go up. An ``SCF`` failure takes the next rung of
-the SCF ladder, a ``MaxOptCycles`` failure the next rung of the geometry ladder:
+``ess_trsh_methods``, and ``get_qchem_history_remedies()`` rebuilds the remedies
+of all of them on every pass, so a rung for one failure persists across the rungs
+for another, and the cycle limits of the rungs only go up. An ``SCF`` failure
+takes the next rung of the SCF ladder, a ``MaxOptCycles`` failure the next rung of
+the geometry ladder:
 
 * ``SCF``, in order: ``SCF_ALGORITHM DIIS_GDM`` with ``MAX_SCF_CYCLES 200``;
   ``ADIIS_DIIS``; ``LS_DIIS``; ``DIIS_GDM`` with ``SCF_GUESS SAP``; and
@@ -494,6 +501,22 @@ the SCF ladder, a ``MaxOptCycles`` failure the next rung of the geometry ladder:
   constraints or sets ``GEOM_OPT_DRIVER OPTIMIZE`` (the ``$geom_opt`` rungs), or
   if the user sets ``GEN_SCFMAN`` (the ``SAP`` guess). The troubleshooting ends if
   no rung remains.
+* A ``MaxOptCycles`` failure of an ``opt``, ``conf_opt`` or ``optfreq`` job of a
+  transition state restarts from the last geometry of the job instead of taking a rung
+  if the maximum gradient there is at most 10 times the convergence limit that the
+  output prints next to it, the atoms are those of the original guess, none collide, and
+  the geometry is in one piece (``Scheduler.get_qchem_restart_xyz``). It is not in one
+  piece if the widest gap between its atoms is more than 2 times the sum of their
+  covalent radii, more than 3 Angstroms, and wider than in the original guess
+  (``is_held_together``). The restarted job has the cycle limit and the
+  exact Hessian of the geometry ladder, as far as they apply to the job, in addition to
+  the remedies of the history. The restart is recorded as ``restart=last_geometry``, not
+  as rungs, at most twice per history. A restarted job that fails with ``Memory`` or
+  ``SCF`` is resubmitted from the geometry it started from, with the remedies of the
+  restart and the new one (``Scheduler.keeps_input_geometry``), and does not count as
+  another restart. A ``MaxOptCycles`` failure whose last geometry does not qualify goes
+  back to the original guess and the next rung of its ladder, without the remedies of
+  the restart.
 * ``Memory``: the job memory is doubled, up to 95% of the node memory of the server
   (the ``job_max_server_node_memory_allocation`` setting). The adapter writes
   ``MEM_TOTAL`` as 90% of the job memory, in MB, so the Q-Chem memory follows the
