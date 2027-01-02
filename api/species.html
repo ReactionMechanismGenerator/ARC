@@ -462,15 +462,12 @@ between which distances and dihedrals of these pivots must be
 preserved. Used for identification of rotors which break a TS.</p></li>
 <li><p><strong>fragments</strong> (<em>list</em><em>[</em><em>list</em><em>[</em><em>int</em><em>]</em><em>] </em><em>| </em><em>None</em>) – Fragments represented by this species, i.e., as in a VdW well or a TS.
 Entries are atom index lists of all atoms in a fragment, each list represents a different fragment.</p></li>
-<li><p><strong>active</strong> (<em>dict</em><em>, </em><em>optional</em>) – The active orbitals. Possible keys are:
-‘occ’ (list[int]): The occupied orbitals.
-‘closed’ (list[int]): The closed-shell orbitals.
+<li><p><strong>active</strong> (<em>dict</em><em>, </em><em>optional</em>) – The active space of a multireference sp. ARC does not choose one. Possible keys are:
+‘occ’ (list[int]): The occupied orbitals per irrep, closed and active (Molpro).
+‘closed’ (list[int]): The closed-shell orbitals per irrep (Molpro).
 ‘frozen’ (list[int]): The frozen orbitals.
 ‘core’ (list[int]): The core orbitals.
-‘e_o’ (tuple[int, int]): The number of active electrons, determined by the total number
-of electrons minus the core electrons (2 e’s per heavy atom), and the number of active
-orbitals, determined by the number of closed-shell orbitals and active orbitals
-(w/o core orbitals).</p></li>
+‘e_o’ (list[int]): The numbers of active electrons and of active orbitals.</p></li>
 <li><p><strong>irc_label</strong> (<em>str</em><em>, </em><em>optional</em>) – The label of an original <code class="docutils literal notranslate"><span class="pre">ARCSpecies</span></code> object (a TS) for which an IRC job was spawned.
 The present species object instance represents a geometry optimization job of the IRC
 result in one direction.</p></li>
@@ -1433,7 +1430,7 @@ Entries are atom index lists of all atoms in a fragment, each list represents a 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="arc.species.species.ARCSpecies.active">
 <span class="sig-name descname"><span class="pre">active</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.active" title="Link to this definition"></a></dt>
-<dd><p>The active orbitals. See description in Args.</p>
+<dd><p>The active space that the user gave. See description in Args.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>dict</p>

@@ -487,9 +487,15 @@ filesystem paths, shell commands, and queue names.</p>
 </section>
 <section id="multireference-methods-mrci">
 <h2>Multireference Methods (MRCI)<a class="headerlink" href="#multireference-methods-mrci" title="Link to this heading"></a></h2>
-<p>To request a multireference calculation such as MRCI, specify any of the
-following on <code class="docutils literal notranslate"><span class="pre">sp_level</span></code>. A “simple” MRCI computation:</p>
+<p>A multireference calculation such as MRCI needs a level on <code class="docutils literal notranslate"><span class="pre">sp_level</span></code> and an active
+space for each species. ARC does not choose the space, since the energy depends on it.
+A “simple” MRCI computation:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">sp_level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MRCI/cc-pVTZ</span>
+
+<span class="nt">species</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">label</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">HNO</span>
+<span class="w">    </span><span class="nt">smiles</span><span class="p">:</span><span class="w"> </span><span class="s">'N=O'</span>
+<span class="w">    </span><span class="nt">active</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt">e_o</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">12</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">9</span><span class="p p-Indicator">],</span><span class="nt"> occ</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">9</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">2</span><span class="p p-Indicator">],</span><span class="nt"> closed</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">2</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">]}</span>
 </pre></div>
 </div>
 <p>Explicitly correlated (F12) calculations improve basis-set convergence and are
@@ -497,6 +503,11 @@ only available through Molpro:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">sp_level</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MRCI-F12</span>
 <span class="w">  </span><span class="nt">basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cc-pVTZ-F12</span>
+
+<span class="nt">species</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">label</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">HNO</span>
+<span class="w">    </span><span class="nt">smiles</span><span class="p">:</span><span class="w"> </span><span class="s">'N=O'</span>
+<span class="w">    </span><span class="nt">active</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt">e_o</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">12</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">9</span><span class="p p-Indicator">],</span><span class="nt"> occ</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">9</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">2</span><span class="p p-Indicator">],</span><span class="nt"> closed</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">2</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">]}</span>
 </pre></div>
 </div>
 <p>You can also specify a chain of jobs (supported in Molpro and Orca) so that the
@@ -505,31 +516,63 @@ MRCI calculation on CASSCF orbitals:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">sp_level</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MP2_CASSCF_MRCI</span>
 <span class="w">  </span><span class="nt">basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">aug-cc-pVTZ</span>
+<span class="w">  </span><span class="nt">software</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">molpro</span>
+
+<span class="nt">species</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">label</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">O2</span>
+<span class="w">    </span><span class="nt">smiles</span><span class="p">:</span><span class="w"> </span><span class="s">'[O][O]'</span>
+<span class="w">    </span><span class="nt">active</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt">e_o</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">6</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">4</span><span class="p p-Indicator">],</span><span class="nt"> occ</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">3</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">2</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">],</span><span class="nt"> closed</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">3</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">2</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0</span><span class="p p-Indicator">]}</span>
 </pre></div>
 </div>
 <p>This chain, separated by underscores, performs an HF calculation (by default, no
 need to specify), an MP2 calculation, then a CASSCF calculation, and finally an
-MRCI calculation on the CASSCF orbitals. Requesting an MRCI job causes ARC to first
-automatically spawn a Molpro CCSD/cc-pVDZ job to identify the active space for the
-MRCI calculation. If the subsequent job is spawned in Orca, the active space is
-used; if it is spawned in Molpro, the entire space is currently considered (the
-active space is not determined explicitly). It is therefore recommended to set the
-<code class="docutils literal notranslate"><span class="pre">levels_ess</span></code> dict in settings so that <code class="docutils literal notranslate"><span class="pre">MRCI</span></code> jobs run in Orca, and <code class="docutils literal notranslate"><span class="pre">F12</span></code> and
-<code class="docutils literal notranslate"><span class="pre">CCSD</span></code> jobs run in Molpro.</p>
-<p>ARC extracts active-space parameters from the Molpro CCSD output file to guide the
-subsequent calculation:</p>
-<ul>
-<li><p><strong>Active electrons</strong> are obtained by subtracting the net charge and the core
-electrons (estimated as 2 per heavy atom) from the total nuclear charge:</p>
-<div class="math">
-<p><img src="_images/math/465b34285162376bd5961bb8d754432f6f5d222c.png" alt="N_{active} = Z_{total} - Q_{net} - (2 \times N_{heavy})"/></p>
-</div></li>
-<li><p><strong>Active orbitals</strong> are determined by summing the counts of “closed-shell” and
-“active” orbitals reported in the output.</p></li>
+MRCI calculation on the CASSCF orbitals. By the default settings, <code class="docutils literal notranslate"><span class="pre">MRCI</span></code> and
+<code class="docutils literal notranslate"><span class="pre">MRCI-F12</span></code> jobs with no <code class="docutils literal notranslate"><span class="pre">software</span></code> run in Molpro; a chain with <code class="docutils literal notranslate"><span class="pre">CASSCF</span></code> and no
+<code class="docutils literal notranslate"><span class="pre">software</span></code> goes to CFOUR and is refused. In Orca a multireference single point needs a
+chain with <code class="docutils literal notranslate"><span class="pre">casscf</span></code> before <code class="docutils literal notranslate"><span class="pre">mrci</span></code>; <code class="docutils literal notranslate"><span class="pre">MRCI</span></code> alone runs in Molpro.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">active</span></code> argument of a species has these keys:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">e_o</span></code>: the number of active electrons and the number of active orbitals. Orca needs
+only this key.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">occ</span></code> (Molpro): the occupied orbitals of each irreducible representation, closed and
+active together.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">closed</span></code> (Molpro): the closed orbitals of each irreducible representation.</p></li>
 </ul>
-<p>The active-space routine returns a dictionary containing the <code class="docutils literal notranslate"><span class="pre">'e_o'</span></code> tuple
-(electrons, orbitals) alongside lists of occupied (<code class="docutils literal notranslate"><span class="pre">'occ'</span></code>) and closed-shell
-(<code class="docutils literal notranslate"><span class="pre">'closed'</span></code>) orbitals per irreducible representation.</p>
+<p>The run stops at the start, and names each species with its reason, if a space is missing
+or cannot be. A TS is listed under <code class="docutils literal notranslate"><span class="pre">species</span></code> with <code class="docutils literal notranslate"><span class="pre">is_ts</span></code> and <code class="docutils literal notranslate"><span class="pre">active</span></code>, also when
+its coordinates stand in the reaction. With no <code class="docutils literal notranslate"><span class="pre">multiplicity</span></code> it takes that of its
+reaction. An Orca method with <code class="docutils literal notranslate"><span class="pre">mrci</span></code>
+takes its space from <code class="docutils literal notranslate"><span class="pre">active</span></code>, not from a <code class="docutils literal notranslate"><span class="pre">%casscf</span></code> block in <code class="docutils literal notranslate"><span class="pre">args</span></code>. The fragments of
+a <code class="docutils literal notranslate"><span class="pre">bde</span></code> calculation are made during the run, so <code class="docutils literal notranslate"><span class="pre">bdes</span></code> cannot be combined with a
+multireference level that the species or a smaller fragment would run at. With adaptive
+levels, a multireference level for larger species only is no obstacle.</p>
+<p>What to know about the space:</p>
+<ul class="simple">
+<li><p>In Molpro the electrons of <code class="docutils literal notranslate"><span class="pre">e_o</span></code> are used for ARC’s checks only; the program takes
+them from the charge and <code class="docutils literal notranslate"><span class="pre">closed</span></code>. With an element after Ar, ARC does not check them.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">occ</span></code> and <code class="docutils literal notranslate"><span class="pre">closed</span></code> hold only for the axes of the coordinates that Molpro gets, since
+it keeps these axes. A planar geometry that is turned a little off them gives C1. Read
+“Point group” in the output.</p></li>
+<li><p>ARC names no state symmetry; Molpro’s multireference steps take the state of the
+Hartree-Fock step. For an open-shell species whose candidates for the open orbital lie
+close (for example a TS), the job can end normally in another state. Read the state
+label in the output.</p></li>
+<li><p>Read the natural occupation of each active orbital in the output. Above about 1.98 or
+under about 0.02, an orbital does no work in the space.</p></li>
+<li><p>ARC warns if a space is one determinant: the electrons of one spin fill all of the active
+orbitals or none, and those of the other spin leave at most one electron or one hole.
+The multireference step is then a single-reference calculation. This can be right for a
+species that holds its share of a balanced space, like H with 1 electron in 1 orbital.</p></li>
+</ul>
+<p>Equal counts of electrons and orbitals on both sides of a reaction are not equal orbitals.
+Use the whole valence space, or show by the occupations that the orbitals are the same.</p>
+<p><code class="docutils literal notranslate"><span class="pre">examples/Reactions/MRCI/input.yml</span></code> shows the input of a reaction, OH + H2 &lt;=&gt; H2O + H.
+Its space is the whole valence space, 9 electrons in 7 orbitals, for the reactants, the
+products and the TS. Molpro itself was not run for this example. The numbers of water rest
+on C2 along z and the molecule in the yz plane, as in the standard orientation of Gaussian;
+in the xz plane <code class="docutils literal notranslate"><span class="pre">occ</span></code> is <code class="docutils literal notranslate"><span class="pre">[4,</span> <span class="pre">2,</span> <span class="pre">1,</span> <span class="pre">0]</span></code>. Read “Point group” and the orbital table of the
+output before you trust the numbers. MRCI is not size-consistent, so a barrier from separate
+reactants is not usable: compute both reactants in one job, far apart, with the same space.</p>
 </section>
 <section id="which-energy-arc-reads-from-a-molpro-output">
 <span id="molpro-energies"></span><h2>Which energy ARC reads from a Molpro output<a class="headerlink" href="#which-energy-arc-reads-from-a-molpro-output" title="Link to this heading"></a></h2>
@@ -625,6 +668,8 @@ keys for the heavy-atom ranges and tuple keys for grouped job types. In an
 </pre></div>
 </div>
 <p>Cover the full heavy-atom range without gaps.</p>
+<p>A bond dissociation energy needs one level for the species, its fragments and the H atom,
+so ARC refuses <code class="docutils literal notranslate"><span class="pre">bdes</span></code> if they do not all fall in one range.</p>
 </section>
 <section id="memory-cpus-and-wall-time">
 <h2>Memory, CPUs, and Wall Time<a class="headerlink" href="#memory-cpus-and-wall-time" title="Link to this heading"></a></h2>
