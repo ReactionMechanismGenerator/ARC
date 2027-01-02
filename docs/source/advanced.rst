@@ -497,8 +497,14 @@ versions read these energies with Arkane.) Where they did, the energy is now low
   triple zeta basis set.
 * For MRCI, by the size of the Davidson correction, 66.93 kJ/mol in the hydrazine output we compared.
 
-Do not combine old and new energies, e.g. in a reaction energy. A project that is restarted with a
-newer version keeps the single-point energies that it already read.
+These are total electronic energies of one species. Most of the difference cancels in a reaction energy
+if all its energies come from one version. Do not combine old and new energies. The corrections that
+``output.yml`` lists belong to the energies that ARC reads now, not to older ones.
+
+If a project of an older version is restarted, ARC reads each stored single-point energy again from its
+output. If the two differ, ARC uses the energy of the output, and a warning gives both. If an older
+version read the energy from a Molpro optimization output, ARC runs one single-point job for that
+species, after a warning. The energies of the points of a directed rotor scan are not read again.
 
 If the single-point level equals the optimization level, ARC usually reads the energy from the
 optimization output. At a Molpro level it runs a separate single-point job instead, since a Molpro
