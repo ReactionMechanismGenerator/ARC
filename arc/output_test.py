@@ -1321,6 +1321,22 @@ class TestJobInputXyz(unittest.TestCase):
             self.assertEqual(self.spc_to_dict({key: log})['opt_input_xyz'], xyz_to_str(self.shifted(0.2)))
         self.assertIsNone(self.spc_to_dict({'geo': ''})['opt_input_xyz'])
 
+    def test_an_atom_has_no_opt_input(self):
+        """The single point log an atom has as its 'geo' path does not give an optimization input."""
+        folder = os.path.join(self.project_directory, 'calcs', 'Species', 'H', 'sp_a1')
+        os.makedirs(folder)
+        log = os.path.join(folder, 'input.log')
+        with open(os.path.join(folder, 'input.gjf'), 'w') as f:
+            f.write('#P wb97xd/def2tzvp\n\nH\n\n0 2\nH 0.0 0.0 0.0\n\n')
+        with open(log, 'w') as f:
+            f.write(' Entering Gaussian System, Link 0=g16\n Atom     1 has atomic number  1 and mass   1.00783\n')
+        species = ARCSpecies(label='H', smiles='[H]', xyz='H 0.0 0.0 0.0')
+        self.assertIsNotNone(_get_job_input_xyz(log, ('H',), self.project_directory))
+        record = _spc_to_dict(species, {'H': {'convergence': True, 'paths': {'geo': log, 'sp': log},
+                                              'job_types': {'sp': True}}}, self.project_directory)
+        self.assertIsNone(record['opt_input_xyz'])
+        self.assertIsNone(record['opt_input_xyz_isotopes'])
+
 
 class TestParseSpinDiagnostic(unittest.TestCase):
     """Tests for _parse_spin_diagnostic (output.yml S**2 plumbing)."""

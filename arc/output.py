@@ -3267,7 +3267,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     # ── opt input/output geometry semantics ────────────────────────────────
     symbols = tuple(xyz['symbols']) if xyz is not None else None
     d['opt_input_xyz'] = _get_job_input_xyz(paths.get('geo') or paths.get('composite') or None, symbols,
-                                            project_directory)
+                                            project_directory) if not is_mono else None
     d['opt_input_xyz_isotopes'] = fine_opt_isotopes if d['opt_input_xyz'] is not None else None
     if coarse_final_xyz is not None:
         # Real two-stage opt with parseable coarse output.
