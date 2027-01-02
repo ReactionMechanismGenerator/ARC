@@ -23,7 +23,7 @@ from arc.job.pipe.pipe_run import (
     ingest_completed_task,
 )
 from arc.job.pipe.pipe_state import (
-    TASK_FAMILY_TO_JOB_TYPE, PipeRunState, TaskState, TaskSpec,
+    ROTOR_SCAN_1D_TASK_FAMILY, TASK_FAMILY_TO_JOB_TYPE, PipeRunState, TaskState, TaskSpec,
     TaskStateRecord, read_task_state, update_task_state,
 )
 
@@ -32,9 +32,10 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 
-pipe_settings = settings['pipe_settings']
+pipe_settings, rotor_scan_resolution = settings['pipe_settings'], settings['rotor_scan_resolution']
 
-SPECIES_LEAF_FAMILIES = ('species_sp', 'species_freq')
+SPECIES_LEAF_FAMILIES = ('species_sp', 'species_freq', ROTOR_SCAN_1D_TASK_FAMILY)
+UNFINISHED_STATUSES = (TaskState.PENDING.value, TaskState.CLAIMED.value, TaskState.RUNNING.value)
 SUBMIT_FALLBACK_DELAY = 600
 
 
@@ -46,19 +47,41 @@ class PipedJobView:
     ``local_path_to_output_file`` from the job they are handed, so a piped task can be validated
     by the very same code path as an individually submitted job without materializing a full
     ``JobAdapter``. ``level`` and ``job_status`` are provided so the view stays usable if those
-    checks grow to consult them. Job-resubmitting troubleshooting is not reachable through this
+    checks grow to consult them. ``troubleshoot_ess()`` is not reachable through this
     view, which is why ``post_freq_actions()`` and not ``check_freq_job()`` is the shared entry
     point: the former is the whole success path, the latter also owns the failure path.
+
+    Given a task specification, the view also carries the attributes that
+    ``Scheduler.check_scan_job()`` and ``Scheduler.troubleshoot_scan_job()`` read from a scan job.
+    ``torsions`` are 0-indexed, and ``xyz`` is the geometry the scan started from.
 
     Args:
         output_file (str): Path to the task's canonical output file.
         level (Level, optional): The level of theory the task ran at.
+        spec (TaskSpec, optional): The specification of a ``rotor_scan_1d`` task.
+        is_ts (bool, optional): Whether the task's species is a TS.
     """
 
-    def __init__(self, output_file: str, level: Level | None = None):
+    def __init__(self,
+                 output_file: str,
+                 level: Level | None = None,
+                 spec: TaskSpec | None = None,
+                 is_ts: bool = False,
+                 ):
         self.local_path_to_output_file = output_file
         self.level = level
         self.job_status = ['done', {'status': 'done'}]
+        if spec is not None:
+            payload = spec.input_payload
+            self.job_name = spec.task_id
+            self.job_type = TASK_FAMILY_TO_JOB_TYPE[spec.task_family]
+            self.job_adapter = spec.engine
+            self.species_label = spec.owner_key
+            self.is_ts = is_ts
+            self.rotor_index = spec.ingestion_metadata['rotor_index']
+            self.torsions = payload['torsions']
+            self.xyz = payload['xyz']
+            self.scan_res = payload.get('scan_res', rotor_scan_resolution)
 
 
 class PipeCoordinator:
@@ -86,6 +109,7 @@ class PipeCoordinator:
         self._last_pipe_summary: dict[str, str] = {}
         self._submit_failures: dict[str, tuple[int, float]] = {}
         self._handed_tasks: dict[str, set[str]] = {}
+        self._abandoned_scan_pipes: set[str] = set()
 
     def should_use_pipe(self, tasks: list[TaskSpec]) -> bool:
         """
@@ -227,7 +251,7 @@ class PipeCoordinator:
                 worker = state.claimed_by or '?'
                 status = state.status
                 fc = state.failure_class or ''
-            except (FileNotFoundError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError):
                 worker, status, fc = '?', '?', ''
             lines.append(f'{task_id:<30} {worker:<8} {status:<20} {fc}')
         try:
@@ -344,6 +368,9 @@ class PipeCoordinator:
         if left and attempts < 3 * max_attempts:
             self._submit_failures[pipe_key] = (attempts, self._submit_failures[pipe_key][1])
             return
+        for spec, _ in pending:
+            if spec.task_id not in handed and spec.task_family == ROTOR_SCAN_1D_TASK_FAMILY:
+                self._invalidate_rotor(pipe, spec, 'The scan could not be started as a standalone job')
         self._forget_pipe(pipe_key)
         try:
             pipe.status = PipeRunState.FAILED
@@ -370,6 +397,11 @@ class PipeCoordinator:
         max_consecutive_failures = 3
         for pipe_key in list(self.active_pipes.keys()):
             pipe = self.active_pipes[pipe_key]
+            if pipe_key in self._abandoned_scan_pipes:
+                logger.info(f'Pipe run {pipe.run_id}: its rotor scans belong to a previous geometry, '
+                            f'removing it from active pipes.')
+                self._forget_pipe(pipe_key)
+                continue
             if pipe_key in self._submit_failures:
                 attempts, first_failure = self._submit_failures[pipe_key]
                 max_attempts = max(1, pipe_settings.get('max_attempts', 3))
@@ -397,6 +429,12 @@ class PipeCoordinator:
                         pipe._save_run_metadata()
                     except Exception as e:
                         logger.debug(f'Pipe run {run_id}: best-effort FAILED persist failed: {e}')
+                    if any(task.task_family == ROTOR_SCAN_1D_TASK_FAMILY for task in pipe.tasks):
+                        try:
+                            self.ingest_pipe_results(pipe)
+                        except Exception as e:
+                            logger.error(f'Pipe run {run_id}: could not recover its rotor scans: '
+                                         f'{type(e).__name__}: {e}')
                     self._forget_pipe(pipe_key)
                 continue
             self._pipe_poll_failures.pop(pipe_key, None)
@@ -430,6 +468,30 @@ class PipeCoordinator:
         self._pipe_poll_failures.pop(pipe_key, None)
         self._last_pipe_summary.pop(pipe_key, None)
 
+    def abandon_rotor_scans(self, label: str) -> None:
+        """
+        Disown the active rotor scan runs of a species whose jobs are being deleted.
+
+        The remaining tasks of such a run are neither ingested nor handed to the Scheduler, and the
+        run is removed from ``active_pipes`` on the next poll. Its pending, claimed and running tasks are
+        marked CANCELLED on disk, so no worker claims them and, also after a restart, they do not hold
+        the rotor. Its queue workers are not deleted: a scan that already runs ends unused.
+
+        Args:
+            label (str): The species label.
+        """
+        for pipe_key, pipe in self.active_pipes.items():
+            if pipe_key in self._abandoned_scan_pipes or not any(
+                    task.task_family == ROTOR_SCAN_1D_TASK_FAMILY and task.owner_key == label for task in pipe.tasks):
+                continue
+            self._abandoned_scan_pipes.add(pipe_key)
+            for spec in pipe.tasks:
+                try:
+                    if read_task_state(pipe.pipe_root, spec.task_id).status in UNFINISHED_STATUSES:
+                        update_task_state(pipe.pipe_root, spec.task_id, TaskState.CANCELLED, ended_at=time.time())
+                except (OSError, ValueError, KeyError) as e:
+                    logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: could not cancel the scan: {e}')
+
     def ingest_pipe_results(self, pipe: PipeRun) -> None:
         """
         Ingest results from a terminal pipe run.
@@ -442,22 +504,34 @@ class PipeCoordinator:
         Ejected tasks will complete through the Scheduler's normal
         pipeline, and the Scheduler's main loop will trigger the
         next workflow steps when all conformer jobs are done.
+        A rotor scan that did not complete for any reason but a
+        cancellation is run again once as a standalone job.
         """
         # Write a task summary mapping tasks to workers and outcomes.
         self._write_task_summary(pipe)
         ejected_count = 0
         for spec in pipe.tasks:
+            is_scan = spec.task_family == ROTOR_SCAN_1D_TASK_FAMILY
+            if pipe.pipe_root in self._abandoned_scan_pipes:
+                logger.info(f'Pipe run {pipe.run_id}: not using the remaining rotor scans, '
+                            f'since the jobs of {spec.owner_key} were deleted.')
+                break
             try:
                 state = read_task_state(pipe.pipe_root, spec.task_id)
-            except (FileNotFoundError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError):
                 logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                              f'could not read state, skipping.')
+                if is_scan:
+                    self._log_scan_left_for_restart(pipe, spec, 'its task state could not be read')
                 continue
             if state.status == TaskState.COMPLETED.value:
                 ingest_completed_task(pipe.run_id, pipe.pipe_root, spec, state,
                                       self.sched.species_dict, self.sched.output)
                 if spec.task_family in SPECIES_LEAF_FAMILIES:
                     self._finalize_species_leaf_task(pipe, spec, state)
+            elif is_scan and state.status != TaskState.CANCELLED.value:
+                self._rerun_scan(pipe, spec, state)
+                ejected_count += 1
             elif state.status == TaskState.FAILED_ESS.value:
                 self._eject_to_scheduler(pipe, spec, state)
                 ejected_count += 1
@@ -476,7 +550,8 @@ class PipeCoordinator:
 
     def _finalize_species_leaf_task(self, pipe: PipeRun, spec: TaskSpec, state: TaskStateRecord) -> None:
         """
-        Run the Scheduler's post-job checks for a completed ``species_sp`` / ``species_freq`` task.
+        Run the Scheduler's post-job checks for a completed ``species_sp`` / ``species_freq`` /
+        ``rotor_scan_1d`` task.
 
         Per-task ingestion records the parsed results, but the ``output[label]['job_types']``
         success flags are owned by the Scheduler's post-job logic, which also performs the QA that
@@ -496,6 +571,10 @@ class PipeCoordinator:
         convergence gate the ingestion helpers apply is repeated here before any success flag
         can be set.
 
+        A rotor scan goes through ``Scheduler.check_scan_job()``, which judges the rotor and spawns
+        any troubleshooting as a standalone job. A scan without a converged output is run again as a
+        standalone job. A rotor whose scan raised before it was judged is invalidated.
+
         Args:
             pipe (PipeRun): The owning pipe run.
             spec (TaskSpec): The completed task's specification.
@@ -506,21 +585,17 @@ class PipeCoordinator:
             logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                            f'species "{label}" not in species_dict, not finalizing.')
             return
-        attempt_dir = get_task_attempt_dir(pipe.pipe_root, spec.task_id, state.attempt_index)
-        try:
-            output_file = find_output_file(attempt_dir, spec.engine, spec.task_id)
-        except Exception as e:
-            logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
-                         f'output lookup failed while finalizing: {type(e).__name__}: {e}')
+        is_scan = spec.task_family == ROTOR_SCAN_1D_TASK_FAMILY
+        rotor = self._get_scanned_rotor(pipe, spec) if is_scan else None
+        if is_scan and rotor is None:
             return
+        output_file = self._find_converged_output(pipe, spec, state)
         if output_file is None:
-            logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
-                           f'no output file found, not finalizing {spec.task_family} for {label}.')
+            if is_scan:
+                self._rerun_scan(pipe, spec, state)
             return
-        if not check_ess_convergence(pipe.run_id, spec, output_file, label):
-            return
-        level = Level(repr=spec.level) if spec.level else None
         try:
+            level = Level(repr=spec.level) if spec.level else None
             if spec.task_family == 'species_sp':
                 self.sched.post_sp_actions(label=label, sp_path=output_file, level=level)
             elif spec.task_family == 'species_freq':
@@ -528,9 +603,126 @@ class PipeCoordinator:
                 self.sched.post_freq_actions(label=label,
                                              job=PipedJobView(output_file, level),
                                              vibfreqs=vibfreqs)
+            elif is_scan:
+                self.sched.check_scan_job(label=label,
+                                          job=PipedJobView(output_file, level, spec=spec,
+                                                           is_ts=self.sched.species_dict[label].is_ts))
         except Exception as e:
             logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                          f'could not finalize {spec.task_family} for {label}: {type(e).__name__}: {e}')
+            if is_scan and rotor['scan_path'] != output_file and pipe.pipe_root not in self._abandoned_scan_pipes:
+                rotor['scan_path'] = output_file
+                self._invalidate_rotor(pipe, spec, f'Could not process the scan ({type(e).__name__}: {e})')
+
+    def _get_scanned_rotor(self, pipe: PipeRun, spec: TaskSpec) -> dict | None:
+        """
+        Get the ``rotors_dict`` entry that a ``rotor_scan_1d`` task scans.
+
+        Args:
+            pipe (PipeRun): The owning pipe run.
+            spec (TaskSpec): The task's specification.
+
+        Returns:
+            dict | None: The rotor, or ``None`` (logged) if the species does not have it.
+        """
+        rotor_index = (spec.ingestion_metadata or dict()).get('rotor_index')
+        species = self.sched.species_dict.get(spec.owner_key)
+        rotor = (getattr(species, 'rotors_dict', None) or dict()).get(rotor_index)
+        if rotor is None:
+            logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: rotor_index={rotor_index} '
+                           f'not found in the rotors_dict of species "{spec.owner_key}", skipping.')
+        return rotor
+
+    def _invalidate_rotor(self, pipe: PipeRun, spec: TaskSpec, reason: str) -> None:
+        """
+        Mark the rotor of a ``rotor_scan_1d`` task as unsuccessful.
+
+        Args:
+            pipe (PipeRun): The owning pipe run.
+            spec (TaskSpec): The task's specification.
+            reason (str): The reason to add to the rotor's ``invalidation_reason``.
+        """
+        rotor = self._get_scanned_rotor(pipe, spec)
+        if rotor is not None:
+            logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: not using the rotor: {reason}.')
+            rotor['success'] = False
+            rotor['invalidation_reason'] += f'{reason}; '
+
+    def _rerun_scan(self, pipe: PipeRun, spec: TaskSpec, state: TaskStateRecord) -> None:
+        """
+        Run the scan of a ``rotor_scan_1d`` task again as a standalone job.
+
+        An unfinished task is first marked CANCELLED, which fails while a worker holds it under a live
+        lease. If it fails, no job is started: the scan is used if it completed in the meantime, and
+        otherwise the rotor is left as it is for a restart.
+        If the standalone job could not be started, the rotor is invalidated.
+
+        Args:
+            pipe (PipeRun): The owning pipe run.
+            spec (TaskSpec): The task's specification.
+            state (TaskStateRecord): The task's state record.
+        """
+        if self._get_scanned_rotor(pipe, spec) is None:
+            return
+        if state.status in UNFINISHED_STATUSES:
+            now = time.time()
+            try:
+                update_task_state(pipe.pipe_root, spec.task_id, TaskState.CANCELLED, ended_at=now,
+                                  lease_expired_before=None if state.status == TaskState.PENDING.value else now)
+            except (OSError, ValueError, KeyError) as e:
+                try:
+                    state = read_task_state(pipe.pipe_root, spec.task_id)
+                except (OSError, ValueError, KeyError) as read_error:
+                    logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: could not read state: {read_error}')
+                if state.status == TaskState.COMPLETED.value:
+                    self._finalize_species_leaf_task(pipe, spec, state)
+                else:
+                    self._log_scan_left_for_restart(pipe, spec, f'its task could not be cancelled ({e})')
+                return
+        if not self._eject_to_scheduler(pipe, spec, state):
+            self._invalidate_rotor(pipe, spec, 'The scan could not be started as a standalone job')
+
+    def _log_scan_left_for_restart(self, pipe: PipeRun, spec: TaskSpec, reason: str) -> None:
+        """
+        Log that the rotor of a ``rotor_scan_1d`` task has no result and is left for a restart.
+
+        Args:
+            pipe (PipeRun): The owning pipe run.
+            spec (TaskSpec): The task's specification.
+            reason (str): Why the scan was neither used nor run again.
+        """
+        rotor = self._get_scanned_rotor(pipe, spec)
+        if rotor is not None:
+            logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: the scan of rotor {rotor.get("pivots")} of '
+                         f'{spec.owner_key} was neither used nor run again, since {reason}. '
+                         f'A restart will pick it up once no worker holds it.')
+
+    @staticmethod
+    def _find_converged_output(pipe: PipeRun, spec: TaskSpec, state: TaskStateRecord) -> str | None:
+        """
+        Get the output file of a completed task if its ESS job converged.
+
+        Args:
+            pipe (PipeRun): The owning pipe run.
+            spec (TaskSpec): The completed task's specification.
+            state (TaskStateRecord): The completed task's state record.
+
+        Returns:
+            str | None: The output file path, or ``None`` (logged) if it is missing or did not converge.
+        """
+        label = spec.owner_key
+        attempt_dir = get_task_attempt_dir(pipe.pipe_root, spec.task_id, state.attempt_index)
+        try:
+            output_file = find_output_file(attempt_dir, spec.engine, spec.task_id)
+        except Exception as e:
+            logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
+                         f'output lookup failed while finalizing: {type(e).__name__}: {e}')
+            return None
+        if output_file is None:
+            logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
+                           f'no output file found, not finalizing {spec.task_family} for {label}.')
+            return None
+        return output_file if check_ess_convergence(pipe.run_id, spec, output_file, label) else None
 
     def _post_ingest_pipe_run(self, pipe: PipeRun) -> None:
         """
@@ -543,8 +735,8 @@ class PipeCoordinator:
           - conf_sp: determine most stable conformer (sp_flag), then run opt job
 
         Other families (species_sp, species_freq, irc, rotor_scan_1d) are
-        leaf jobs with no batch-level post-processing. The species_sp and
-        species_freq families are finalized per task instead, in
+        leaf jobs with no batch-level post-processing. The species_sp,
+        species_freq and rotor_scan_1d families are finalized per task instead, in
         ``_finalize_species_leaf_task``.
         """
         if not pipe.tasks:
