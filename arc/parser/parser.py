@@ -4,19 +4,16 @@ A module for parsing information from various files.
 
 import os
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
 
-from arc.common import get_angle_in_180_range, get_logger
+from arc.common import get_angle_in_180_range, get_logger, is_str_int
 from arc.exceptions import ConverterError, InputError, ParserError
 from arc.parser.factory import ess_factory
 from arc.species.converter import str_to_xyz
-
-if TYPE_CHECKING:
-    from arc.species.species import ARCSpecies
 
 logger = get_logger()
 
@@ -83,7 +80,7 @@ def parse_xyz_from_file(log_file_path: str) -> dict[str, tuple] | None:
     - .gjf: Gaussian input file
     - .out or .log: ESS output file (Gaussian, Molpro, Orca, QChem, TeraChem) - calls parse_geometry()
     - .yml or .yaml files
-    - other: Molpro or QChem input file
+    - other: Molpro, QChem or Orca input file
 
     Args:
         log_file_path (str): The file path.
@@ -117,7 +114,7 @@ def parse_xyz_from_file(log_file_path: str) -> dict[str, tuple] | None:
                 break
             else:
                 splits = line.split()
-                if len(splits) == 2 and all([s.isdigit() for s in splits]):
+                if len(splits) == 2 and all(is_str_int(s) for s in splits):
                     start_parsing = True
     elif file_extension in ['.yml', '.yaml']:
         ess_adapter = ess_factory(log_file_path=log_file_path, ess_adapter='yaml')
@@ -125,13 +122,12 @@ def parse_xyz_from_file(log_file_path: str) -> dict[str, tuple] | None:
     else:
         record = False
         for line in lines:
-            if '$end' in line or '}' in line:
+            atom_line = line.split('}')[0]
+            if record and len(atom_line.split()) == 4:
+                relevant_lines.append(f'{atom_line.rstrip()}\n')
+            if '$end' in line or '}' in line or record and line.strip() == '*':
                 break
-            if record and len(line.split()) == 4:
-                relevant_lines.append(line)
-            elif '$molecule' in line:
-                record = True
-            elif 'geometry={' in line:
+            if '$molecule' in line or 'geometry={' in line or line.lower().replace(' ', '').startswith('*xyz'):
                 record = True
         if not relevant_lines:
             raise ParserError(f'Could not parse xyz coordinates from file {log_file_path}')
@@ -944,77 +940,3 @@ def process_conformers_file(conformers_path: str) -> tuple[list[dict[str, tuple]
         else:
             line_index += 1
     return xyzs, energies
-
-
-def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[int] | tuple[int, int]] | None:
-    """
-    Parse the active space (electrons and orbitals) from a Molpro CCSD output file.
-
-    Args:
-        sp_path (str): The path to the sp job output file.
-        species (ARCSpecies): The species to consider.
-
-    Returns:
-        dict[str, list[int] | tuple[int, int]] | None:
-            The active orbitals. Possible keys are:
-                 'occ' (list[int]): The occupied orbitals.
-                 'closed' (list[int]): The closed-shell orbitals.
-                 'frozen' (list[int]): The frozen orbitals.
-                 'core' (list[int]): The core orbitals.
-                 'e_o' (tuple[int, int]): The number of active electrons, determined by the total number
-                 of electrons minus the core electrons (2 e's per heavy atom), and the number of active
-                 orbitals, determined by the number of closed-shell orbitals and active orbitals
-                 (w/o core orbitals).
-    """
-    if not os.path.isfile(sp_path):
-        raise InputError(f'Could not find file {sp_path}')
-    if not determine_ess(sp_path) == 'molpro':
-        return None
-    active = dict()
-    num_heavy_atoms = sum([1 for symbol in species.get_xyz()['symbols'] if symbol not in ['H', 'D', 'T']])
-    nuclear_charge, total_closed_shell_orbitals, total_active_orbitals = None, None, None
-    core_orbitals, closed_shell_orbitals, active_orbitals = None, None, None
-    with open(sp_path, 'r') as f:
-        lines = f.readlines()
-    for line in lines:
-        if 'NUCLEAR CHARGE:' in line:
-            #  NUCLEAR CHARGE:                   32
-            nuclear_charge = int(line.split()[-1])
-        if 'Number of core orbitals:' in line:
-            # Number of core orbitals:           1 (   1   0   0   0   0   0   0   0 )
-            # Number of core orbitals:           3 (   3 )
-            core_orbitals = line.split('(')[-1].split(')')[0].split()
-        if 'Number of closed-shell orbitals:' in line:
-            #  Number of closed-shell orbitals:  11 (   9   2 )
-            #  Number of closed-shell orbitals:   8 (   8 )
-            closed_shell_orbitals = line.split('(')[-1].split(')')[0].split()
-            total_closed_shell_orbitals = int(line.split('(')[0].split()[-1])
-        if 'Number of active' in line and 'orbitals' in line:
-            #  Number of active  orbitals:        2 (   1   1 )
-            #  Number of active  orbitals:        2 (   2 )
-            active_orbitals = line.split('(')[-1].split(')')[0].split()
-            total_active_orbitals = int(line.split('(')[0].split()[-1])
-        if None not in [nuclear_charge, total_closed_shell_orbitals, total_active_orbitals,
-                        core_orbitals, closed_shell_orbitals, active_orbitals]:
-            break
-    if nuclear_charge is None:
-        return None
-    active_space_electrons = nuclear_charge - species.charge - 2 * num_heavy_atoms
-    if (total_closed_shell_orbitals is None) ^ (total_active_orbitals is None):
-        num_active_space_orbitals = total_closed_shell_orbitals or total_active_orbitals
-    else:
-        num_active_space_orbitals = total_closed_shell_orbitals + total_active_orbitals
-    active['e_o'] = (active_space_electrons, num_active_space_orbitals)
-    if core_orbitals is not None:
-        active['occ'] = [int(c) for c in core_orbitals]
-        if closed_shell_orbitals is not None:
-            active['closed'] = [int(c) for c in closed_shell_orbitals]
-            for i in range(len(closed_shell_orbitals)):
-                active['occ'][i] += int(closed_shell_orbitals[i])
-                if active_orbitals is not None:
-                    active['occ'][i] += int(active_orbitals[i])
-        if active_orbitals is not None and int(active_orbitals[0]) == 0:
-            # No 1st irrep is suggested to be active.
-            # We should therefore add another active orbital to the 1st irrep.
-            active['occ'][0] += 1
-    return active

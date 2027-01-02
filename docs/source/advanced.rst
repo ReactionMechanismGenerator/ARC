@@ -415,12 +415,18 @@ filesystem paths, shell commands, and queue names.
 Multireference Methods (MRCI)
 -----------------------------
 
-To request a multireference calculation such as MRCI, specify any of the
-following on ``sp_level``. A "simple" MRCI computation:
+A multireference calculation such as MRCI needs a level on ``sp_level`` and an active
+space for each species. ARC does not choose the space, since the energy depends on it.
+A "simple" MRCI computation:
 
 .. code-block:: yaml
 
    sp_level: MRCI/cc-pVTZ
+
+   species:
+     - label: HNO
+       smiles: 'N=O'
+       active: {e_o: [12, 9], occ: [9, 2], closed: [2, 0]}
 
 Explicitly correlated (F12) calculations improve basis-set convergence and are
 only available through Molpro:
@@ -431,6 +437,11 @@ only available through Molpro:
      method: MRCI-F12
      basis: cc-pVTZ-F12
 
+   species:
+     - label: HNO
+       smiles: 'N=O'
+       active: {e_o: [12, 9], occ: [9, 2], closed: [2, 0]}
+
 You can also specify a chain of jobs (supported in Molpro and Orca) so that the
 MRCI calculation uses the orbitals of the previous job. For example, to perform an
 MRCI calculation on CASSCF orbitals:
@@ -440,31 +451,65 @@ MRCI calculation on CASSCF orbitals:
    sp_level:
      method: MP2_CASSCF_MRCI
      basis: aug-cc-pVTZ
+     software: molpro
+
+   species:
+     - label: O2
+       smiles: '[O][O]'
+       active: {e_o: [6, 4], occ: [3, 1, 1, 0, 2, 1, 1, 0], closed: [3, 0, 0, 0, 2, 0, 0, 0]}
 
 This chain, separated by underscores, performs an HF calculation (by default, no
 need to specify), an MP2 calculation, then a CASSCF calculation, and finally an
-MRCI calculation on the CASSCF orbitals. Requesting an MRCI job causes ARC to first
-automatically spawn a Molpro CCSD/cc-pVDZ job to identify the active space for the
-MRCI calculation. If the subsequent job is spawned in Orca, the active space is
-used; if it is spawned in Molpro, the entire space is currently considered (the
-active space is not determined explicitly). It is therefore recommended to set the
-``levels_ess`` dict in settings so that ``MRCI`` jobs run in Orca, and ``F12`` and
-``CCSD`` jobs run in Molpro.
+MRCI calculation on the CASSCF orbitals. By the default settings, ``MRCI`` and
+``MRCI-F12`` jobs with no ``software`` run in Molpro; a chain with ``CASSCF`` and no
+``software`` goes to CFOUR and is refused. In Orca a multireference single point needs a
+chain with ``casscf`` before ``mrci``; ``MRCI`` alone runs in Molpro.
 
-ARC extracts active-space parameters from the Molpro CCSD output file to guide the
-subsequent calculation:
+The ``active`` argument of a species has these keys:
 
-* **Active electrons** are obtained by subtracting the net charge and the core
-  electrons (estimated as 2 per heavy atom) from the total nuclear charge:
+* ``e_o``: the number of active electrons and the number of active orbitals. Orca needs
+  only this key.
+* ``occ`` (Molpro): the occupied orbitals of each irreducible representation, closed and
+  active together.
+* ``closed`` (Molpro): the closed orbitals of each irreducible representation.
 
-  .. math:: N_{active} = Z_{total} - Q_{net} - (2 \times N_{heavy})
+The run stops at the start, and names each species with its reason, if a space is missing
+or cannot be. A TS is listed under ``species`` with ``is_ts`` and ``active``, also when
+its coordinates stand in the reaction. With no ``multiplicity`` it takes that of its
+reaction. An Orca method with ``mrci``
+takes its space from ``active``, not from a ``%casscf`` block in ``args``. The fragments of
+a ``bde`` calculation are made during the run, so ``bdes`` cannot be combined with a
+multireference level that the species or a smaller fragment would run at. With adaptive
+levels, a multireference level for larger species only is no obstacle.
 
-* **Active orbitals** are determined by summing the counts of "closed-shell" and
-  "active" orbitals reported in the output.
+What to know about the space:
 
-The active-space routine returns a dictionary containing the ``'e_o'`` tuple
-(electrons, orbitals) alongside lists of occupied (``'occ'``) and closed-shell
-(``'closed'``) orbitals per irreducible representation.
+* In Molpro the electrons of ``e_o`` are used for ARC's checks only; the program takes
+  them from the charge and ``closed``. With an element after Ar, ARC does not check them.
+* ``occ`` and ``closed`` hold only for the axes of the coordinates that Molpro gets, since
+  it keeps these axes. A planar geometry that is turned a little off them gives C1. Read
+  "Point group" in the output.
+* ARC names no state symmetry; Molpro's multireference steps take the state of the
+  Hartree-Fock step. For an open-shell species whose candidates for the open orbital lie
+  close (for example a TS), the job can end normally in another state. Read the state
+  label in the output.
+* Read the natural occupation of each active orbital in the output. Above about 1.98 or
+  under about 0.02, an orbital does no work in the space.
+* ARC warns if a space is one determinant: the electrons of one spin fill all of the active
+  orbitals or none, and those of the other spin leave at most one electron or one hole.
+  The multireference step is then a single-reference calculation. This can be right for a
+  species that holds its share of a balanced space, like H with 1 electron in 1 orbital.
+
+Equal counts of electrons and orbitals on both sides of a reaction are not equal orbitals.
+Use the whole valence space, or show by the occupations that the orbitals are the same.
+
+``examples/Reactions/MRCI/input.yml`` shows the input of a reaction, OH + H2 <=> H2O + H.
+Its space is the whole valence space, 9 electrons in 7 orbitals, for the reactants, the
+products and the TS. Molpro itself was not run for this example. The numbers of water rest
+on C2 along z and the molecule in the yz plane, as in the standard orientation of Gaussian;
+in the xz plane ``occ`` is ``[4, 2, 1, 0]``. Read "Point group" and the orbital table of the
+output before you trust the numbers. MRCI is not size-consistent, so a barrier from separate
+reactants is not usable: compute both reactants in one job, far apart, with the same space.
 
 .. _molpro_energies:
 
@@ -581,6 +626,9 @@ When using ARC from Python, pass regular Python tuples:
 
 Cover the full heavy-atom range without gaps.
 
+A bond dissociation energy needs one level for the species, its fragments and the H atom,
+so ARC refuses ``bdes`` if they do not all fall in one range.
+
 Memory, CPUs, and Wall Time
 ---------------------------
 
@@ -644,6 +692,24 @@ Use ``ess_settings`` to override global software routing for a project:
 
 The order matters when a list is supplied; ARC tries the listed servers in
 priority order.
+
+A level of theory that does not state its ``software`` runs in one of the
+programs in ``ess_settings``: the one ``levels_ess`` in settings assigns to its
+method or basis, or else the preferred one of those ``data/ess_methods.yml`` lists
+the method for. Names that differ only in hyphens are the same method, and ARC
+writes the method as the chosen program spells it, e.g., ``wb97xd3`` becomes
+``wb97x-d3`` in ORCA. The atom energy and bond corrections and the frequency
+scale factor are those of the chosen program. If no program in ``ess_settings``
+has the method, ARC assigns another program and logs a warning that the jobs
+cannot run. If ARC knows no program for the method, it logs a warning and tries
+one in ``ess_settings``. A stated ``software`` is never changed, also when
+restarting a project. A ``Level`` object built in Python gets its software when it
+is built, which counts as stated.
+
+No job runs at ``arkane_level_of_theory``. If it does not state its ``software``, it
+gets a program of ``ess_settings`` only if Arkane has the energy corrections for it
+there. Otherwise ARC chooses the program regardless of ``ess_settings``, and logs a
+warning that names it if its corrections are used.
 
 Current supported ESS keys include ``cfour``, ``gaussian``, ``mockter``,
 ``molpro``, ``orca``, ``qchem``, ``terachem``, ``onedmin``, ``xtb``,

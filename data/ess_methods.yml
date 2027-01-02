@@ -91,6 +91,39 @@ orca:  # see https://cec.mpg.de/fileadmin/media/Forschung/ORCA/orca_manual_4_0_1
   - dlpno-mp2
   - dlpno-mp2-f12
   - dlpno-mp2-f12/d
+orca_in_run:  # further ORCA methods, for which ORCA is chosen only if it is in the ess_settings of the run
+  - hf
+  - mp2
+  - ccsd
+  - ccsd(t)
+  - QCISD
+  - QCISD(T)
+  - blyp
+  - bp86
+  - pbe
+  - revpbe
+  - tpss
+  - b97m-v
+  - b3lyp
+  - b3pw91
+  - bhandhlyp
+  - pbe0
+  - tpssh
+  - m06
+  - m06l
+  - m062x
+  - pw6b95
+  - cam-b3lyp
+  - wb97
+  - wb97x
+  - wb97x-d3
+  - wb97x-d3bj
+  - wb97x-d4
+  - wb97x-v
+  - wb97m-v
+  - wb97m-d3bj
+  - wb97m-d4
+  - b2plyp
 qchem:  # see http://www.q-chem.com/qchem-website/manual/qchem51_manual/sect-XCfuncs.html for more info on qchem methods
   - B97-D3
   - DFT_D D3_BJ

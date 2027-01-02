@@ -8,12 +8,13 @@ This module contains unit tests for the arc.scheduler module
 import contextlib
 import copy
 import csv
+import itertools
 import logging
 import shlex
 import tempfile
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ import arc.job.adapters.ts.kinbot_ts as kinbot_ts
 import arc.job.adapters.ts.rits_ts as rits_ts
 import arc.job.adapters.ts.xtb_gsm as xtb_gsm
 import arc.parser.parser as parser
+import arc.scheduler as scheduler
 import arc.settings.settings as repo_settings
 from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDPOINT_OPT_NOT_CONVERGED,
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, TS_IRC_NOT_CONFIRMED_MARKER,
@@ -52,6 +54,7 @@ from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_stat
 from arc.job.ssh import SSHClient
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
+from arc.main import ARC
 from arc.output import _spc_to_dict, _statmech_to_dict, write_output_yml
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
@@ -64,10 +67,12 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE, Scheduler, SchedulerError,
                            exception_summary_line, get_conformer_isomorphism_trsh_history, get_conformer_trsh_levels,
                            get_level_name, get_respawned_conformer_trsh_methods, irc_ended_usably,
-                           is_conformer_isomorphism_trsh_exhausted, outage_record, species_has_freq, species_has_geo,
-                           species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
+                           is_conformer_isomorphism_trsh_exhausted, is_multireference_form_served, outage_record,
+                           species_has_freq, species_has_geo, species_has_sp, species_has_sp_and_freq,
+                           tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
+from arc.settings.settings import levels_ess as stock_levels_ess
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
@@ -6075,6 +6080,22 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         job_adapter_5 = self.sched1.deduce_job_adapter(level=level_5, job_type=job_type_5)
         self.assertEqual(job_adapter_5, 'terachem')
 
+    def test_deduce_job_adapter_from_the_ess_settings(self):
+        """Test that deduce_job_adapter() and the level of a submitted job follow the programs of the run,
+        and leave a stated software"""
+        level = Level(repr='wb97x-d3/def2-tzvp')
+        level.software, level.compatible_ess = None, None
+        with patch.object(self.sched1, 'ess_settings', {'gaussian': ['local'], 'orca': ['local']}):
+            self.assertEqual(self.sched1.deduce_job_adapter(level=level, job_type='opt'), 'orca')
+            self.assertEqual(self.sched1.deduce_job_adapter(level=Level(repr='wb97x-d3/def2-tzvp'), job_type='opt'),
+                             'qchem')
+            with patch('arc.scheduler.job_factory', side_effect=InterruptedError) as factory:
+                with self.assertRaises(InterruptedError):
+                    self.sched1.run_job(label='methylamine', xyz=self.spc1.get_xyz(), job_type='opt',
+                                        level_of_theory='wb97xd3/def2-tzvp')
+        self.assertEqual(factory.call_args.kwargs['job_adapter'], 'orca')
+        self.assertEqual(str(factory.call_args.kwargs['level']), 'wb97x-d3/def2-tzvp, software: orca')
+
     def test_check_scan_job(self):
         """Test the check_scan_job() method."""
         self.job4.job_status[1]['status'] = 'done'
@@ -6583,14 +6604,11 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         main_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
         sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
         no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
-        active_by_path = {main_path: {'e_o': (14, 9)}, sol_path: {'e_o': (2, 2)}, no_sol_path: {'e_o': (4, 4)}}
         solvated_scheme_level = scheme_level.copy()
         solvated_scheme_level.solvation_method = sp_level.solvation_method
         solvated_scheme_level.solvent = sp_level.solvent
         with patch.object(sched, 'run_sp_job') as run_sp_job, \
-                patch.object(sched, 'check_spin_contamination') as spin_check, \
-                patch('arc.scheduler.parser.parse_active_space',
-                      side_effect=lambda sp_path, species: active_by_path[sp_path]):
+                patch.object(sched, 'check_spin_contamination') as spin_check:
             sched.post_sp_actions(label=label, sp_path=main_path, level=sp_level)
             self.assertEqual(run_sp_job.call_count, 2)
             main = (sched.species_dict[label].e_elect, sched.species_dict[label].t1,
@@ -6697,8 +6715,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         with patch.object(sched, 'run_sp_job') as run_sp_job, \
                 patch.object(sched, 'run_opt_job'), \
                 patch.object(sched, 'check_spin_contamination'), \
-                patch.object(sched, 'check_rxn_e0_by_spc', side_effect=sched.switch_ts) as e0_check, \
-                patch('arc.scheduler.parser.parse_active_space', return_value={}):
+                patch.object(sched, 'check_rxn_e0_by_spc', side_effect=sched.switch_ts) as e0_check:
             sched.post_sp_actions(label=label, sp_path=first_path, level=sp_level)
             self.assertEqual(e0_check.call_count, 1)
             self.assertEqual(sched.species_dict[label].chosen_ts, 1)
@@ -6971,7 +6988,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sched = Scheduler(project=f'test_{name}',
                           ess_settings=self.ess_settings,
                           project_directory=self.make_project_directory(name),
-                          species_list=[ARCSpecies(label=label, smiles='CN')],
+                          species_list=[ARCSpecies(label=label, smiles='CN', active=self._METHYLAMINE_SPACE)],
                           freq_scale_factor=1.0,
                           opt_level=opt_level,
                           sp_level=sp_level,
@@ -7054,9 +7071,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         """Test that a solvated scheme level that equals the opt level stores the opt output as sp_sol"""
         self._assert_scheme_sp_reuses_the_opt_output(solvated=True)
 
-    def _run_mrci_precursor(self, name, scheme_level):
+    def _run_mrci_sp(self, name, scheme_level):
         """
-        Run an MRCI sp up to the return of its CCSD precursor, and assert that only the MRCI job follows it.
+        Ask for an MRCI sp, and assert that the MRCI job is the only one that runs, with no CCSD job before it.
 
         Args:
             name (str): The project directory name prefix.
@@ -7070,35 +7087,30 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sp_level = Level(method='MRCI', basis='cc-pVTZ', software='molpro', **solvation)
         sched, label, run_levels = self._make_scheme_sp_scheduler(
             name=name, sp_level=sp_level, opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'))
-        precursor_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
-
         sched.run_sp_job(label=label)
-        self.assertEqual([level.method for level in run_levels], ['ccsd'])
-        self._return_sp_job(sched, label, level=run_levels[0], path=precursor_path)
-
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
-        self.assertEqual(sched.output[label]['paths']['sp'], precursor_path)
+        self.assertEqual([level.method for level in run_levels], ['mrci'])
+        self.assertEqual(sched.output[label]['paths']['sp'], '')
         self.assertFalse(sched.output[label]['job_types']['sp'])
         self.assertIsNone(sched.species_dict[label].e_elect)
         return sched, label, sp_level, run_levels
 
     def _assert_scheme_sps_do_not_rerun_mrci(self, sol_first):
         """
-        Assert that the scheme sps of an MRCI sp are not taken for its CCSD precursor.
+        Assert that no CCSD job runs before an MRCI sp, and that its scheme sps do not lead to another MRCI job.
 
         Args:
             sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
         """
         scheme_level = Level(method='wb97xd', basis='def2-TZVP', software='gaussian')
-        sched, label, sp_level, run_levels = self._run_mrci_precursor(
+        sched, label, sp_level, run_levels = self._run_mrci_sp(
             name=f'mrci_scheme_sp_{"sol" if sol_first else "no_sol"}_first', scheme_level=scheme_level)
         mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
         sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
         no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
 
         self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
-        scheme_sps = [(run_levels[2], sol_path), (run_levels[3], no_sol_path)]
+        self.assertEqual([level.method for level in run_levels], ['mrci', 'wb97xd', 'wb97xd'])
+        scheme_sps = [(run_levels[1], sol_path), (run_levels[2], no_sol_path)]
         self.assertEqual([level.solvation_method for level, _ in scheme_sps], ['smd', None])
         for level, path in (scheme_sps if sol_first else scheme_sps[::-1]):
             self._return_sp_job(sched, label, level=level, path=path)
@@ -7107,27 +7119,27 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(sched.output[label]['paths']['sp_sol'], sol_path)
         self.assertEqual(sched.output[label]['paths']['sp_no_sol'], no_sol_path)
         self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
+        self.assertEqual([level.method for level in run_levels], ['mrci', 'wb97xd', 'wb97xd'])
 
     def test_scheme_sps_do_not_rerun_an_mrci_sp_sol_first(self):
-        """Test that the solvated then the gas-phase scheme sp are not taken for the precursor of an MRCI sp"""
+        """Test that the solvated then the gas-phase scheme sp are not taken for the CCSD job of an earlier version"""
         self._assert_scheme_sps_do_not_rerun_mrci(sol_first=True)
 
     def test_scheme_sps_do_not_rerun_an_mrci_sp_no_sol_first(self):
-        """Test that the gas-phase then the solvated scheme sp are not taken for the precursor of an MRCI sp"""
+        """Test that the gas-phase then the solvated scheme sp are not taken for the CCSD job of an earlier version"""
         self._assert_scheme_sps_do_not_rerun_mrci(sol_first=False)
 
-    def test_the_ccsd_precursor_of_an_mrci_sp_with_a_scheme_level_is_followed_by_the_mrci_job(self):
-        """Test that a solvation scheme level leaves the CCSD precursor of an MRCI sp recognized"""
-        self._run_mrci_precursor(name='mrci_precursor_scheme',
-                                 scheme_level=Level(method='wb97xd', basis='def2-TZVP', software='gaussian'))
+    def test_an_mrci_sp_with_a_scheme_level_runs_no_ccsd_job(self):
+        """Test that an MRCI sp with a solvation scheme level runs the MRCI job, and no CCSD job before it"""
+        self._run_mrci_sp(name='mrci_sp_scheme',
+                          scheme_level=Level(method='wb97xd', basis='def2-TZVP', software='gaussian'))
 
-    def test_the_ccsd_precursor_of_an_mrci_sp_without_a_scheme_level_is_followed_by_the_mrci_job(self):
-        """Test that an MRCI sp without a solvation scheme level runs its precursor, then the MRCI job, and no more"""
-        sched, label, sp_level, run_levels = self._run_mrci_precursor(name='mrci_precursor', scheme_level=None)
+    def test_an_mrci_sp_without_a_scheme_level_runs_no_ccsd_job(self):
+        """Test that an MRCI sp without a solvation scheme level runs the MRCI job, and no more"""
+        sched, label, sp_level, run_levels = self._run_mrci_sp(name='mrci_sp', scheme_level=None)
         mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
         self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
+        self.assertEqual([level.method for level in run_levels], ['mrci'])
         self.assertEqual(sched.output[label]['paths']['sp'], mrci_path)
         self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
 
@@ -7687,6 +7699,46 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
         # Verify rotors convergence flag preserved as True (not blanket-reset to False).
         self.assertTrue(sched.output[ts_label]['job_types']['rotors'])
+
+    def test_deleting_a_ts_irc_species_keeps_the_shared_species_list(self):
+        """Test that cleaning up a TS's IRC species edits the species list ARC shares in place"""
+        ts_xyz = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        spc = ARCSpecies(label='NH3', smiles='N', compute_thermo=False)
+        ts_spc = ARCSpecies(label='TS_shared', is_ts=True, xyz=ts_xyz, multiplicity=1, charge=0, compute_thermo=False)
+        species = [spc, ts_spc]
+        project_directory = tempfile.mkdtemp(prefix='arc_test_shared_species_list_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='test_shared_species_list', ess_settings=self.ess_settings,
+                          species_list=species,
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=project_directory,
+                          testing=True,
+                          job_types=self.job_types1,
+                          )
+        self.assertIs(sched.species_list, species)
+        irc_spc = ARCSpecies(label='IRC_TS_shared_1', xyz=ts_xyz, compute_thermo=False, irc_label='TS_shared')
+        sched.species_list.append(irc_spc)
+        sched.species_dict[irc_spc.label] = irc_spc
+        sched.unique_species_labels.append(irc_spc.label)
+        sched.initialize_output_dict(label=irc_spc.label)
+        ts_spc.irc_label = irc_spc.label
+        sched.job_dict['TS_shared'] = dict()
+
+        sched.delete_all_species_jobs('TS_shared')
+
+        self.assertIs(sched.species_list, species)
+        self.assertEqual([s.label for s in species], ['NH3', 'TS_shared'])
+        self.assertTrue(all(s.label in sched.output for s in species))
+
+        later_spc = ARCSpecies(label='IRC_TS_shared_2', xyz=ts_xyz, compute_thermo=False, irc_label='TS_shared')
+        sched.species_list.append(later_spc)
+        self.assertIn(later_spc, species)
 
     @patch('arc.scheduler.Scheduler.run_opt_job')
     def test_switch_ts_rotors_reset(self, mock_run_opt):
@@ -8451,99 +8503,6 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(o_level.cabs, 'cc-pvtz-f12-cabs')
 
     @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_mrci_without_active_space_fails_cleanly(self, mock_run_job):
-        """An MRCI sp whose CCSD prelim is not from Molpro (so no active space) spawns no MRCI job and fails the sp."""
-        label = 'methylamine'
-        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        self.sched1.sp_level = mrci_level
-        self.sched1.job_dict[label]['sp'] = {'sp_a1': MagicMock()}
-        self.sched1.output[label]['paths']['sp'] = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca',
-                                                                'orca_successful_sp.log')
-        self.assertIsNone(self.sched1.species_dict[label].active)
-
-        with self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertIsNone(self.sched1.species_dict[label].active)
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn(label, cm.output[0])
-        self.assertIn('active space', cm.output[0])
-        self.assertIn('active space', self.sched1.output[label]['errors'])
-        self.assertFalse(self.sched1.output[label]['job_types']['sp'])
-        self.assertIsNone(self.sched1.species_dict[label].e_elect)
-        errors = self.sched1.output[label]['errors']
-
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertEqual(self.sched1.output[label]['errors'], errors)
-
-        self.sched1.check_all_done(label)
-        self.assertFalse(self.sched1.output[label]['convergence'])
-
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_mrci_conformer_sp_without_active_space_fails_cleanly(self, mock_run_job):
-        """An MRCI conformer sp with no active space spawns no conf_sp job and fails the species like the sp gate."""
-        label = 'methylamine'
-        species = self.sched1.species_dict[label]
-        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        self.sched1.job_types['conf_sp'] = True
-        self.sched1.conformer_sp_level = mrci_level
-        species.conformers = [species.get_xyz(generate=False)]
-        species.conformer_energies = [-250000.0]
-        self.assertIsNone(species.active)
-
-        with self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
-        mock_run_job.assert_not_called()
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn(label, cm.output[0])
-        self.assertIn('active space', cm.output[0])
-        self.assertIn('active space', self.sched1.output[label]['errors'])
-        self.assertIsNone(species.conformer_energies[0])
-        errors = self.sched1.output[label]['errors']
-
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
-        mock_run_job.assert_not_called()
-        self.assertEqual(self.sched1.output[label]['errors'], errors)
-
-    def test_lacks_active_space_with_no_level(self):
-        """With no level there is no multireference sp, so a species with no active space does not lack one."""
-        label = 'methylamine'
-        self.assertIsNone(self.sched1.species_dict[label].active)
-        self.assertFalse(self.sched1.lacks_active_space(label, None))
-
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_flush_pending_pipe_conf_sp_keeps_the_no_active_space_gate(self, mock_run_job):
-        """Pipe mode does not plan an MRCI conformer sp with no active space; one with an active space is still piped."""
-        no_active, with_active = 'methylamine', 'C2H6'
-        self.sched1.job_types['conf_sp'] = True
-        self.sched1.conformer_sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        for label in (no_active, with_active):
-            species = self.sched1.species_dict[label]
-            species.conformers = [species.get_xyz(generate=True)] * 2
-            species.conformer_energies = [-250000.0, -250001.0]
-        self.sched1.species_dict[with_active].active = {'occ': [5, 0, 2, 0, 5, 0, 2, 0], 'closed': [2, 0, 0, 0, 2, 0, 0, 0]}
-        self.assertIsNone(self.sched1.species_dict[no_active].active)
-        self.sched1._pending_pipe_conf_sp = {no_active: {0, 1}, with_active: {0, 1}}
-        try_pipe = MagicMock(side_effect=lambda label, indices: set(indices))
-
-        with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', try_pipe), \
-                self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1._flush_pending_pipe_conf_sp()
-        try_pipe.assert_called_once_with(with_active, [0, 1])
-        mock_run_job.assert_not_called()
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn(no_active, cm.output[0])
-        self.assertIn('active space', cm.output[0])
-        self.assertEqual(self.sched1.output[no_active]['errors'].count('active space'), 1)
-        self.assertEqual(self.sched1.species_dict[no_active].conformer_energies, [None, None])
-        self.assertNotIn('active space', self.sched1.output[with_active]['errors'])
-        self.assertEqual(self.sched1.species_dict[with_active].conformer_energies, [-250000.0, -250001.0])
-        self.assertFalse(self.sched1._pending_pipe_conf_sp)
-
-    @patch('arc.scheduler.Scheduler.run_job')
     def test_run_sp_job_conformer_gate_follows_adaptive_level(self, mock_run_job):
         """A conformer sp that adaptive levels run at DFT needs no active space, even if conformer_sp_level is MRCI."""
         label = 'methylamine'
@@ -8587,32 +8546,6 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertFalse(self.sched1._pending_pipe_conf_sp)
 
     @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_adaptive_mrci_sp_without_active_space_fails_cleanly(self, mock_run_job):
-        """An sp that adaptive levels run at MRCI, with no active space, spawns no job (not even the CCSD prelim,
-        which adaptive levels would also run at MRCI) and fails the sp of that species only."""
-        label = 'methylamine'
-        self.sched1.sp_level = Level(repr='b3lyp/6-31g(d)')
-        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz',
-                                                                    software='orca')}}
-        self.assertIsNone(self.sched1.species_dict[label].active)
-
-        with self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn('active space', cm.output[0])
-        self.assertIn('active space', self.sched1.output[label]['errors'])
-        self.assertFalse(species_has_sp(self.sched1.output[label]))
-        errors = self.sched1.output[label]['errors']
-
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertEqual(self.sched1.output[label]['errors'], errors)
-        for other in ['C2H6', 'CtripCO']:
-            self.assertNotIn('active space', self.sched1.output[other]['errors'])
-
-    @patch('arc.scheduler.Scheduler.run_job')
     def test_run_sp_job_adaptive_dft_sp_skips_the_mrci_branch(self, mock_run_job):
         """An sp that adaptive levels run at DFT needs no active space and no CCSD prelim, even if sp_level is MRCI."""
         label = 'methylamine'
@@ -8642,59 +8575,950 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         mock_run_sp_job.assert_not_called()
         mock_post_sp.assert_called_once()
 
+    def _start_at_levels(self, restart_dict=None, **levels):
+        """
+        Start a scheduler at the given levels.
+
+        Args:
+            restart_dict (dict, optional): A restart dictionary.
+            **levels: The arguments of the scheduler, on top of methylamine with an opt and an sp level at DFT.
+
+        Returns:
+            tuple: The scheduler (``None`` if the levels were refused), the ``InputError`` (``None`` if they were
+                   not), and the messages of the ERROR log records.
+        """
+        dft_level = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        sched, error, records, handler = None, None, list(), logging.Handler()
+        handler.emit = records.append
+        logging.getLogger('arc').addHandler(handler)
+        try:
+            sched = Scheduler(project='test_multireference_start', ess_settings=self.ess_settings,
+                              project_directory=self.project_directory, restart_dict=restart_dict, testing=True,
+                              **{'opt_level': dft_level, 'sp_level': dft_level, 'species_list': [self.spc1],
+                                 'job_types': self.job_types1, **levels})
+        except InputError as e:
+            error = e
+        finally:
+            logging.getLogger('arc').removeHandler(handler)
+        return sched, error, [record.getMessage() for record in records if record.levelno >= logging.ERROR]
+
+    def _assert_refused_at_start(self, *expected, **kwargs):
+        """
+        Assert that a scheduler refuses to start, with one ERROR record that has the text of the exception.
+
+        Args:
+            *expected (str): Texts that the message must hold.
+            **kwargs: The arguments of ``_start_at_levels()``.
+        """
+        sched, error, messages = self._start_at_levels(**kwargs)
+        self.assertIsNotNone(error, msg='InputError was not raised')
+        self.assertIsNone(sched)
+        self.assertEqual(messages, [str(error)])
+        for text in expected + ('active space', 'reads the energy of its last step', 'mp2_casscf_mrci-f12',
+                                'software: molpro', 'casscf_mrci', 'casscf_rs2c'):
+            self.assertIn(text, messages[0])
+
+    def _assert_allowed_at_start(self, **levels):
+        """
+        Assert that a scheduler starts at the given levels, with a right space for methylamine, and logs no ERROR.
+
+        Args:
+            **levels: The level arguments of the scheduler.
+        """
+        self.spc1.active = self._METHYLAMINE_SPACE
+        sched, error, messages = self._start_at_levels(**levels)
+        self.assertIsNone(error)
+        self.assertIsInstance(sched, Scheduler)
+        self.assertEqual(messages, list())
+
+    def test_start_refuses_a_multireference_opt_level(self):
+        """A geometry optimization at CASSCF in Molpro is refused at the start"""
+        self._assert_refused_at_start('casscf/cc-pvtz', 'opt job in molpro',
+                                      opt_level=Level(method='casscf', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_a_lone_rs2_sp_level(self):
+        """An sp at RS2 with no CASSCF part in Molpro is refused at the start"""
+        self._assert_refused_at_start('rs2/cc-pvtz', 'sp job in molpro',
+                                      sp_level=Level(method='rs2', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_an_orca_mrci_chain_with_no_casscf(self):
+        """An sp at MP2_MRCI in ORCA is refused at the start"""
+        self._assert_refused_at_start('mp2_mrci/cc-pvtz', 'sp job in orca',
+                                      sp_level=Level(method='mp2_mrci', basis='cc-pvtz', software='orca'))
+
+    def test_start_refuses_a_molpro_chain_with_casscf_last(self):
+        """An sp at MRCI_CASSCF in Molpro, with the MRCI before the CASSCF, is refused at the start"""
+        self._assert_refused_at_start('mrci_casscf/cc-pvtz', 'sp job in molpro',
+                                      sp_level=Level(method='mrci_casscf', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_a_level_that_the_settings_send_to_cfour(self):
+        """An sp at CASSCF_RS2 that names no program goes to CFOUR by the stock settings, and is refused"""
+        with patch('arc.level.levels_ess', stock_levels_ess):
+            level = Level(method='casscf_rs2', basis='cc-pvtz')
+            self.assertEqual(level.software, 'cfour')
+            self._assert_refused_at_start('casscf_rs2/cc-pvtz', 'sp job in cfour', 'levels_ess', sp_level=level)
+
+    def test_start_refuses_a_multireference_adaptive_level(self):
+        """An adaptive opt level at CASPT2 in Molpro is refused, and the allowed levels beside it are not named"""
+        dft_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        adaptive_levels = {(1, 5): {('opt', 'freq'): dft_level,
+                                    ('sp',): Level(method='casscf_rs2c', basis='cc-pvdz', software='molpro')},
+                           (6, 'inf'): {('opt', 'freq'): Level(method='caspt2', basis='cc-pvtz', software='molpro'),
+                                        ('sp',): dft_level}}
+        self.spc1.active = self._METHYLAMINE_SPACE
+        self._assert_refused_at_start('caspt2/cc-pvtz (opt job in molpro)', 'caspt2/cc-pvtz (freq job in molpro)',
+                                      adaptive_levels=adaptive_levels)
+        self.assertNotIn('cc-pvdz', str(self._start_at_levels(adaptive_levels=adaptive_levels)[1]))
+
+    def test_start_allows_an_adaptive_level_under_a_string_key(self):
+        """An adaptive CASSCF_MRCI level in Molpro under the plain string key 'sp' is judged as an sp, and allowed"""
+        self.spc1.active = self._METHYLAMINE_SPACE
+        self._assert_allowed_at_start(
+            adaptive_levels={(1, 'inf'): {'sp': Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')}})
+
+    def test_start_refuses_an_adaptive_level_under_a_string_key(self):
+        """An adaptive CASSCF_MRCI level in Molpro under the plain string key 'opt' is refused as an opt"""
+        self._assert_refused_at_start(
+            'levels: adaptive_levels casscf_mrci/cc-pvtz (opt job in molpro).',
+            adaptive_levels={(1, 'inf'): {'opt': Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')}})
+
+    def test_start_refuses_the_scheme_level_of_a_dictionary_sp_level(self):
+        """The solvation scheme level of an sp level that is given as a dictionary is judged, and refused at NEVPT2"""
+        self._assert_refused_at_start(
+            'levels: solvation_scheme_level nevpt2/cc-pvtz (sp job in orca).',
+            sp_level={'method': 'wb97xd', 'basis': 'def2tzvp', 'software': 'gaussian', 'solvation_method': 'smd',
+                      'solvent': 'water',
+                      'solvation_scheme_level': {'method': 'nevpt2', 'basis': 'cc-pvtz', 'software': 'orca'}})
+
+    def test_start_judges_each_level_as_its_job_type(self):
+        """Each level of the run is judged, and is named with the job type that runs at it"""
+        refused = Level(method='nevpt2', basis='cc-pvtz', software='orca')
+        scheme_sp_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd',
+                                solvent='water', solvation_scheme_level=refused)
+        run = {'species_list': [self.spc1, ARCSpecies(label='TS0', is_ts=True, xyz=self.spc1.get_xyz())],
+               'job_types': dict(self.job_types1, conf_sp=True, rotors=True)}
+        for argument, level, job_type in [('conformer_opt_level', refused, 'conf_opt'),
+                                          ('conformer_sp_level', refused, 'conf_sp'),
+                                          ('ts_guess_level', refused, 'conf_opt'),
+                                          ('opt_level', refused, 'opt'),
+                                          ('freq_level', refused, 'freq'),
+                                          ('scan_level', refused, 'scan'),
+                                          ('sp_level', refused, 'sp'),
+                                          ('sp_level', scheme_sp_level, 'sp')]:
+            with self.subTest(argument=argument, level=str(level)):
+                self._assert_refused_at_start(f'nevpt2/cc-pvtz ({job_type} job in orca)', **{argument: level}, **run)
+
+    def test_a_restart_at_a_refused_level_restores_no_job(self):
+        """A restart with running jobs is refused before the running jobs are restored"""
+        restart_dict = {'output': dict(), 'running_jobs': {'methylamine': [{'job_name': 'sp_a1', 'job_type': 'sp'}]}}
+        with patch('arc.scheduler.Scheduler.restore_running_jobs') as mock_restore:
+            self._assert_refused_at_start('rs2/cc-pvtz', 'sp job in molpro', restart_dict=restart_dict,
+                                          sp_level=Level(method='rs2', basis='cc-pvtz', software='molpro'))
+            mock_restore.assert_not_called()
+            self._assert_allowed_at_start(restart_dict=restart_dict)
+            mock_restore.assert_called_once()
+
+    def test_start_allows_molpro_mrci(self):
+        """An sp at MRCI in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mrci', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_molpro_mrci_f12(self):
+        """An sp at MRCI-F12 in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mrci-f12', basis='cc-pvtz-f12', software='molpro'))
+
+    def test_start_allows_molpro_casscf_mrci(self):
+        """An sp at CASSCF_MRCI in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_molpro_casscf_rs2(self):
+        """An sp at CASSCF_RS2 in Molpro, whose energy ARC does not read, is refused"""
+        self._assert_refused_at_start('levels: sp_level casscf_rs2/cc-pvtz (sp job in molpro).',
+                                      sp_level=Level(method='casscf_rs2', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_molpro_casscf_rs2c(self):
+        """An sp at CASSCF_RS2C in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='casscf_rs2c', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_a_molpro_chain_that_goes_on_after_mrci(self):
+        """An sp at CASSCF_MRCI_NEVPT2 in Molpro, whose reported energy would be of the MRCI step, is refused"""
+        self._assert_refused_at_start('levels: sp_level casscf_mrci_nevpt2/cc-pvtz (sp job in molpro).',
+                                      sp_level=Level(method='casscf_mrci_nevpt2', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_a_molpro_chain_that_goes_on_after_rs2(self):
+        """An sp at CASSCF_RS2_CASPT2 in Molpro is refused"""
+        self._assert_refused_at_start('levels: sp_level casscf_rs2_caspt2/cc-pvtz (sp job in molpro).',
+                                      sp_level=Level(method='casscf_rs2_caspt2', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_molpro_mp2_casscf_mrci(self):
+        """An sp at MP2_CASSCF_MRCI in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mp2_casscf_mrci', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_orca_mp2_casscf_mrci(self):
+        """An sp at MP2_CASSCF_MRCI in ORCA is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mp2_casscf_mrci', basis='cc-pvtz', software='orca'))
+
+    def test_start_needs_a_given_space_for_a_conformer_sp_and_an_adaptive_sp(self):
+        """Each species of the run, and the TS of each reaction, must hold an active space from the input"""
+        level = Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')
+        loaded = ARCSpecies(label='loaded', smiles='CC')
+        loaded.yml_path = 'loaded.yml'
+        for entry, levels in [('conformer_sp_level casscf_mrci/cc-pvtz (conf_sp job in molpro)',
+                               {'conformer_sp_level': level, 'job_types': dict(self.job_types1, conf_sp=True)}),
+                              ('adaptive_levels casscf_mrci/cc-pvtz (sp job in molpro)',
+                               {'adaptive_levels': {(1, 'inf'): {('sp',): level}}})]:
+            with self.subTest(entry=entry):
+                self._assert_allowed_at_start(**levels, species_list=[self.spc1, loaded])
+                for label, others in [('C2H6', {'species_list': [self.spc1, self.spc2]}),
+                                      ('TS0', {'rxn_list': [ARCReaction(r_species=[self.spc1], p_species=[self.spc1],
+                                                                        ts_label='TS0', family='H_Abstraction')]})]:
+                    error, messages = self._start_at_levels(**levels, **others)[1:]
+                    self.assertEqual(messages, [str(error)])
+                    self.assertIn(f'({entry}): {label}: no active space. ARC does not choose an active space',
+                                  str(error))
+
+    def test_start_judges_a_level_only_if_a_job_can_run_at_it(self):
+        """One MRCI level with only sp on starts, and is refused where an opt runs: by its key, or after another job"""
+        arc = ARC(project='test_one_level', project_directory=self.project_directory, species=[self.spc1],
+                  level_of_theory='MRCI/cc-pVTZ', specific_job_type='sp', compute_thermo=False, calc_freq_factor=False)
+        run = {'opt_level': arc.opt_level, 'sp_level': arc.sp_level, 'job_types': arc.job_types}
+        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
+            for species in (self.spc1, ARCSpecies(label='H', smiles='[H]',
+                                                  active={'e_o': [1, 1], 'occ': [1], 'closed': [0]})):
+                self._assert_allowed_at_start(**run, species_list=[species])
+        jobs = [Level(repr=call.kwargs['level_of_theory']).simple() for call in mock_run_job.call_args_list]
+        self.assertEqual(jobs, ['mrci/cc-pvtz'] * 2)
+        self.assertFalse(any('ccsd' in job for job in jobs))
+        for change in ({'job_types': dict(arc.job_types, opt=True)}, {'job_types': dict(arc.job_types, conf_opt=True)},
+                       {'species_list': [ARCSpecies(label='no_xyz', smiles='CC')]},
+                       {'species_list': [self.spc1, ARCSpecies(label='TS0', is_ts=True, xyz=self.spc1.get_xyz())]},
+                       {'rxn_list': [SimpleNamespace(reactants=['methylamine'], products=['methylamine'],
+                                                     ts_label='TS0')]}):
+            with self.subTest(change=str(change)):
+                self._assert_refused_at_start('levels: opt_level mrci/cc-pvtz (opt job in molpro).',
+                                              **{**run, **change})
+
+    def _run_with_no_opt(self, geometries=2, on=('sp',), running=None, note_in=None, attributes=None, **kwargs):
+        """
+        Get a run of methylamine with an opt and an sp level at MRCI, and with opt and conf_opt off.
+
+        Args:
+            geometries (int, optional): The number of geometries that are given for the species.
+            on (tuple, optional): The job types that are on.
+            running (dict, optional): A job that the restart file lists as running.
+            note_in (str, optional): The argument whose output has the note of a conformer troubleshooting round.
+            attributes (dict, optional): Attributes of the species.
+            **kwargs: More arguments of the scheduler, or other values for them.
+
+        Returns:
+            dict: The arguments of the scheduler.
+        """
+        mrci, dft = Level(method='mrci', basis='cc-pvtz', software='molpro'), Level(repr='b3lyp/6-31g(d)')
+        species = ARCSpecies(label='methylamine', smiles='CN', xyz=[self.spc1.get_xyz()] * geometries,
+                             active=self._METHYLAMINE_SPACE)
+        vars(species).update(attributes or dict())
+        run = {'opt_level': mrci, 'sp_level': mrci, 'freq_level': dft, 'scan_level': dft, 'species_list': [species],
+               'job_types': {key: key in on for key in initialize_job_types(specific_job_type='sp')}}
+        if running is not None:
+            run['restart_dict'] = {'running_jobs': {'methylamine': [{'job_name': 'a1', **running}]}}
+        if note_in is not None:
+            output = self._start_at_levels()[0].output
+            output['methylamine']['conformers'] = CONFORMER_ISOMORPHISM_TRSH_NOTE.format(level='wb97xd/def2tzvp')
+            run[note_in] = {'output': output} if note_in == 'restart_dict' else output
+        return {**run, **kwargs}
+
+    @patch('arc.scheduler.job_factory')
     @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_mrci_ts_conformer_sp_without_active_space_clears_its_energy(self, mock_run_job):
-        """An MRCI conformer sp of a TS with no active space spawns no job and clears that TS guess energy only."""
-        label = 'methylamine'
-        species = self.sched1.species_dict[label]
-        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        self.sched1.job_types['conf_sp'] = True
-        self.sched1.conformer_sp_level = mrci_level
-        species.is_ts = True
-        species.conformers = [species.get_xyz(generate=False)] * 2
-        species.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=-1.0 - i) for i in range(2)]
-        for i, tsg in enumerate(species.ts_guesses):
-            tsg.conformer_index = i
+    def test_start_refuses_an_opt_level_if_an_optimization_can_follow(self, _, __):
+        """Conformers that wait for a choice, other job types and a restart lead to an opt with opt and conf_opt off"""
+        dft, mrci = Level(repr='b3lyp/6-31g(d)'), Level(method='mrci', basis='cc-pvtz', software='molpro')
+        for run in ({'dont_gen_confs': ['methylamine']}, {'attributes': {'conformer_energies': [None, -1.0]}},
+                    {'geometries': 1, 'on': ('sp', 'rotors')}, {'geometries': 1, 'on': ('sp', 'freq')},
+                    {'running': {'job_type': 'conf_opt', 'conformer': 0}},
+                    {'geometries': 1, 'running': {'job_type': 'opt'}},
+                    {'geometries': 1, 'running': {'job_type': 'scan'}}, {'note_in': 'restart_dict'},
+                    {'geometries': 1, 'attributes': {'stability_pending_opt_job': 'opt_a1'}}, {'note_in': 'output'}):
+            for expected, levels in [
+                    ('opt_level mrci/cc-pvtz (opt', {}),
+                    ('conformer_opt_level mrci/cc-pvtz (conf_opt', {'opt_level': dft, 'conformer_opt_level': mrci}),
+                    ('adaptive_levels mrci/cc-pvtz (opt job in molpro), adaptive_levels mrci/cc-pvtz (conf_opt',
+                     {'opt_level': dft, 'adaptive_levels': {(1, 'inf'): {('opt', 'conf_opt'): mrci}}})]:
+                with self.subTest(expected=expected, run=str(run)):
+                    self._assert_refused_at_start(f'levels: {expected} job in molpro).',
+                                                  **self._run_with_no_opt(**levels, **run))
 
-        with self.assertLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=1)
-        mock_run_job.assert_not_called()
-        self.assertEqual(species.ts_guesses[0].energy, -1.0)
-        self.assertIsNone(species.ts_guesses[1].energy)
-
-    @patch('arc.scheduler.check_ts')
+    @patch('arc.scheduler.job_factory')
     @patch('arc.scheduler.Scheduler.run_job')
-    def test_mrci_sp_gate_keeps_ccsd_prelim_out_of_the_sp_path(self, mock_run_job, mock_check_ts):
-        """A CCSD prelim whose MRCI sp cannot run is not the species' sp, so the TS E0 check does not read it."""
-        label = 'methylamine'
-        self.sched1.sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        prelim_job = MagicMock()
-        prelim_job.level = Level(method='ccsd', basis='cc-pvdz')
-        prelim_job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca',
-                                                            'orca_successful_sp.log')
-        self.sched1.job_dict[label]['sp'] = {'sp_a1': prelim_job}
-        self.sched1.output[label]['paths']['freq'] = os.path.join(ARC_TESTING_PATH, 'freq', 'freq.out')
-        rxn = MagicMock()
-        rxn.reactants, rxn.products, rxn.ts_label = [label], list(), 'TS_not_in_output'
-        rxn.ts_species.ts_checks = {'E0': None}
-        self.sched1.rxn_list = [rxn]
+    def test_start_allows_an_opt_level_if_no_optimization_can_follow(self, _, __):
+        """Conformers that nobody asks about, a chosen or loaded geometry, and only safe jobs, on or running"""
+        chosen, listed = {'initial_xyz': self.spc1.get_xyz()}, {'dont_gen_confs': ['methylamine']}
+        for run in ({}, {'attributes': chosen, **listed}, {'attributes': {'final_xyz': self.spc1.get_xyz()}, **listed},
+                    {'attributes': {'yml_path': 'loaded.yml'}, **listed}, {'on': ('sp', 'onedmin', 'orbitals')},
+                    {'geometries': 1, 'note_in': 'restart_dict'}, {'attributes': chosen, 'note_in': 'restart_dict'},
+                    {'geometries': 1, 'running': {'job_type': 'sp'}}):
+            with self.subTest(run=str(run)):
+                self._assert_allowed_at_start(**self._run_with_no_opt(**run))
+        run = self._run_with_no_opt(opt_level=Level(repr='b3lyp/6-31g(d)'))
+        run['species_list'].append(ARCSpecies(label='TS0', is_ts=True, multiplicity=1, active=self._METHYLAMINE_SPACE))
+        self._assert_allowed_at_start(**{**run, 'conformer_opt_level': run['sp_level']})
 
-        self.sched1.output[label]['paths']['sp'] = prelim_job.local_path_to_output_file
-        self.sched1.check_rxn_e0_by_spc(label)
-        mock_check_ts.assert_called_once()
-        mock_check_ts.reset_mock()
-        self.sched1.output[label]['paths']['sp'] = ''
+    @patch('arc.scheduler.Scheduler.refuse_unserved_multireference_levels', return_value=list())
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_an_opt_follows_conformer_jobs_with_opt_and_conf_opt_off(self, mock_run_job, _):
+        """Given conformers, and a freq job with a negative frequency, lead to an opt job at the MRCI opt level"""
+        path, dft = os.path.join(ARC_TESTING_PATH, 'freq', 'Gaussian_neg_freq.out'), Level(repr='b3lyp/6-31g(d)')
+        for on, geometries in [(('sp',), 2), (('sp', 'freq'), 1)]:
+            species = ARCSpecies(label='spc', xyz=[parser.parse_geometry(path)] * geometries)
+            for job in (self.job3, self.job1):
+                job.job_status = ['done', {'status': 'done', 'keywords': [], 'error': '', 'line': ''}]
+                job.local_path_to_output_file = path
+            sched = self._start_at_levels(**self._run_with_no_opt(
+                on=on, species_list=[species], conformer_opt_level=dft, dont_gen_confs=['spc'] * (geometries - 1)))[0]
+            sched.testing = False
+            sched.check_freq_job('spc', self.job3) if 'freq' in on else sched.run_conformer_jobs()
+            self.assertNotIn('opt', [call.kwargs['job_type'] for call in mock_run_job.call_args_list])
+            sched.job_dict['spc']['conf_opt'], sched.running_jobs = {0: self.job1}, {'spc': ['conf_opt_0']}
+            sched.schedule_jobs()
+            self.assertIsNotNone(species.conformer_energies[0])
+            self.assertIn(('opt', 'mrci/cc-pvtz, software: molpro'), [
+                (call.kwargs['job_type'], str(call.kwargs['level_of_theory'])) for call in mock_run_job.call_args_list])
+            mock_run_job.reset_mock()
 
-        with self.assertLogs('arc', level='ERROR'):
-            self.sched1.check_sp_job(label=label, job=prelim_job)
-        mock_run_job.assert_not_called()
-        self.assertFalse(species_has_sp(self.sched1.output[label]))
-        self.sched1.check_rxn_e0_by_spc(label)
-        mock_check_ts.assert_not_called()
+    def test_start_allows_an_orca_level_with_a_casscf_block_from_the_user(self):
+        """SC-NEVPT2 in ORCA is refused, but starts with one WARNING if its args hold a %casscf block"""
+        level = {'method': 'sc-nevpt2', 'basis': 'cc-pvtz', 'software': 'orca'}
+        self._assert_refused_at_start('levels: sp_level sc-nevpt2/cc-pvtz (sp job in orca).', sp_level=level)
+        level['args'] = {'block': {'space': '%CASSCF\n nel 4\n norb 4\nend'}}
+        other = {**level, 'method': 'nevpt2'}
+        for levels, is_tested in (({'sp_level': level}, True), ({'sp_level': other}, False),
+                                  ({'sp_level': level, 'freq_level': Level(repr=other)}, False)):
+            with self.subTest(levels=str(levels)), self.assertLogs('arc', level='WARNING') as cm:
+                self._assert_allowed_at_start(**{**levels, 'sp_level': Level(repr=levels['sp_level'])})
+            messages = [r.getMessage() for r in cm.records
+                        if r.levelno == logging.WARNING and '%casscf' in r.getMessage()]
+            self.assertEqual(len(messages), 1)
+            for text in (f'sp_level {levels["sp_level"]["method"]}/cc-pvtz', 'active space'):
+                self.assertIn(text, messages[0])
+            self.assertIs('no test of the energy' in messages[0], not is_tested)
 
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label)
-        self.assertFalse(species_has_sp(self.sched1.output[label]))
+    def test_start_names_the_argument_of_each_refused_level(self):
+        """Two arguments with one refused level give two entries, and a TS guess level is judged only with a TS"""
+        refused = Level(method='nevpt2', basis='cc-pvtz', software='orca')
+        self._assert_allowed_at_start(ts_guess_level=refused)
+        self._assert_refused_at_start(
+            'levels: ts_guess_level nevpt2/cc-pvtz (conf_opt job in orca), opt_level nevpt2/cc-pvtz (opt job in orca).',
+            species_list=[self.spc1, ARCSpecies(label='TS0', is_ts=True, xyz=self.spc1.get_xyz())],
+            ts_guess_level=refused, opt_level=refused)
+
+    def test_start_does_not_judge_other_programs(self):
+        """Multireference levels in Gaussian and in Q-Chem start with no error, for an opt and for an sp"""
+        for software in ('gaussian', 'qchem'):
+            level = Level(method='casscf', basis='cc-pvtz', software=software)
+            self._assert_allowed_at_start(opt_level=level, sp_level=level)
+
+    def test_start_allows_a_multireference_solvation_scheme_level(self):
+        """A solvation scheme level in a form that is allowed for an sp is allowed"""
+        self._assert_allowed_at_start(
+            sp_level=Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd',
+                           solvent='water', solvation_scheme_level=Level(method='casscf_rs2c', basis='cc-pvtz',
+                                                                         software='molpro')))
+
+    def test_start_allows_single_reference_levels(self):
+        """Levels with no multireference method in Molpro and in ORCA are allowed for every job type"""
+        self._assert_allowed_at_start(opt_level=Level(method='wb97x-d3', basis='def2-tzvp', software='orca'),
+                                      freq_level=Level(method='mp2', basis='cc-pvtz', software='molpro'),
+                                      sp_level=Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', software='molpro'))
+
+    def test_start_does_not_judge_the_irc_level(self):
+        """An IRC level at a multireference method is not judged, since every IRC job runs in Gaussian"""
+        self._assert_allowed_at_start(irc_level=Level(method='casscf', basis='cc-pvtz', software='molpro'))
+
+    def test_the_refusal_gives_the_reason_and_the_served_methods(self):
+        """The whole text of the refusal, for one level in each program"""
+        reason = ('ARC serves a multireference method only when it writes its active space and reads the energy of its '
+                  'last step. The served methods, as sp jobs, are in molpro: mrci, mrci-f12, '
+                  'casscf_mrci, casscf_mrci-f12, mp2_casscf_mrci, mp2_casscf_mrci-f12, casscf_rs2c, mp2_casscf_rs2c; '
+                  'in orca: casscf_mrci, mp2_casscf_mrci. Use "software: molpro" with a casscf_mrci or a casscf_rs2c '
+                  'single point.')
+        cfour = ' If no software is given, the settings (levels_ess) choose CFOUR for a method that holds casscf.'
+        for method, software, ending in [('casscf_rs2', 'molpro', ''),
+                                         ('casscf_nevpt2', 'orca', ''),
+                                         ('casscf', 'cfour', cfour)]:
+            with self.subTest(method=method, software=software):
+                error = self._start_at_levels(sp_level=Level(method=method, basis='cc-pvtz', software=software))[1]
+                self.assertEqual(str(error), f'Cannot run at these multireference levels: sp_level {method}/cc-pvtz '
+                                             f'(sp job in {software}). {reason}{ending}')
+
+    _METHYLAMINE_SPACE = {'e_o': [4, 4], 'occ': [9, 2], 'closed': [6, 1]}
+    _MRCI = Level(method='mrci', basis='cc-pvtz', software='molpro')
+
+    def _start_only_sp(self, *species, **kwargs):
+        """
+        Start a scheduler that has only sp jobs to run, with ``run_job()`` patched.
+
+        Args:
+            *species (ARCSpecies): The species of the run.
+            **kwargs: The arguments of ``_start_at_levels()``. A job type set in 'on' is on too.
+
+        Returns:
+            tuple: The text of the refusal (``None`` if the run starts), and the methods of the jobs asked for.
+        """
+        on = {'sp', 'conf_sp'} | kwargs.pop('on', set())
+        job_types = {job_type: job_type in on for job_type in {'onedmin', *self.job_types1} | on}
+        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
+            error, messages = self._start_at_levels(species_list=list(species), job_types=job_types, **kwargs)[1:]
+        self.assertEqual(messages, list() if error is None else [str(error)])
+        return None if error is None else str(error), \
+            [Level(repr=call.kwargs['level_of_theory']).method for call in mock_run_job.call_args_list]
+
+    def test_start_refuses_a_multireference_level_with_no_active_space(self):
+        """A run with no active space stops before any job, whichever argument gives the level, in both programs"""
+        for method, software in [('mrci', 'molpro'), ('casscf_mrci', 'orca')]:
+            level = Level(method=method, basis='cc-pvtz', software=software)
+            scheme = Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd',
+                           solvent='water', solvation_scheme_level=level)
+            for argument, levels in [('sp', {'sp_level': level}), ('conf_sp', {'conformer_sp_level': level}),
+                                     ('adaptive', {'adaptive_levels': {(1, 'inf'): {('sp',): level}}}),
+                                     ('scheme', {'sp_level': scheme})]:
+                with self.subTest(argument=argument, software=software):
+                    error, methods = self._start_only_sp(self.spc1, **levels)
+                    self.assertIsNotNone(error)
+                    self.assertEqual(methods, list())
+        with self.subTest('the whole text'):
+            self.assertEqual(self._start_only_sp(self.spc1, self.spc2, sp_level=self._MRCI)[0], (
+                'Cannot run the multireference single points of this run (sp_level mrci/cc-pvtz (sp job in molpro)): '
+                'methylamine: no active space; C2H6: no active space. ARC does not choose an active space, since the '
+                'energy depends on it. Give each species, and the TS of each reaction, an "active" argument under '
+                '"species": the active electrons and orbitals ("e_o"), and for Molpro also the occupied and the closed '
+                'orbitals of each irreducible representation ("occ", "closed"). A listed TS with no multiplicity takes '
+                'that of its reaction. For example, HNO with all valence orbitals: active: {e_o: [12, 9], occ: [9, 2], '
+                'closed: [2, 0]}.'))
+
+    def test_start_with_a_right_space_asks_for_the_multireference_job_first(self):
+        """No CCSD job goes before the multireference job, in Molpro and in Orca"""
+        for method, software, active in [('mrci', 'molpro', self._METHYLAMINE_SPACE),
+                                         ('casscf_mrci', 'orca', {'e_o': [4, 4]})]:
+            with self.subTest(software=software):
+                self.spc1.active = active
+                level = Level(method=method, basis='cc-pvtz', software=software)
+                self.assertEqual(self._start_only_sp(self.spc1, sp_level=level), (None, [method]))
+
+    def test_start_gives_the_reason_for_each_wrong_space(self):
+        """The first reason that holds is given, and each missing key is named"""
+        full = self._METHYLAMINE_SPACE
+        rows = [('molpro', 1, None, 'no active space')]
+        rows += [('molpro', 1, {k: v for k, v in full.items() if k != key}, f'"active" has no "{key}"') for key in full]
+        rows += [(software, 1, active, '"active" is not a dictionary')
+                 for software in ('molpro', 'orca') for active in ([4, 4], '4,4', 4)]
+        rows += [('orca', 1, {'occ': [9, 2], 'closed': [6, 1]}, '"active" has no "e_o"')]
+        rows += [('orca', 1, {'e_o': e_o}, '"e_o" is not two whole numbers')
+                 for e_o in ([4], [4, 4, 4], ['4', '4'], [4.0, 4], [-4, 4], [True, 4], 4)]
+        rows += [('molpro', 1, {**full, 'e_o': [3, 5]}, '"e_o" has 5 orbitals, but "occ" and "closed" leave 4'),
+                 ('molpro', 1, {**full, 'e_o': [3, 4]}, '3 electrons in 4 orbitals cannot have multiplicity 1'),
+                 ('molpro', 1, {**full, 'e_o': [10, 4]}, '10 electrons in 4 orbitals cannot have multiplicity 1'),
+                 ('orca', 5, {'e_o': [2, 4]}, '2 electrons in 4 orbitals cannot have multiplicity 5'),
+                 ('molpro', 1, {**full, 'e_o': [2, 4]},
+                  '"e_o" has 2 electrons, but the charge and "closed" leave 4')]
+        for software, multiplicity, active, reason in rows:
+            with self.subTest(software=software, active=active, reason=reason):
+                species = ARCSpecies(label='spc', smiles='CN', multiplicity=multiplicity, active=active)
+                error = self._start_only_sp(
+                    species, sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software=software))[0]
+                self.assertIn(f': spc: {reason}. ARC does not choose', str(error))
+
+    def test_the_refusal_of_a_space_from_a_restart_file_says_where_it_can_come_from(self):
+        """The space that an earlier version built for methylamine gets one more sentence only from a restart file"""
+        built = {'e_o': [14, 7], 'occ': [7, 2], 'closed': [5, 2]}
+        for restart_dict, active, is_told in ((None, built, False), ({'project': 'new'}, built, False),
+                                              ({'output': dict()}, built, True), ({'output': dict()}, None, False)):
+            with self.subTest(restart_dict=restart_dict, active=active):
+                self.spc1.active = active
+                error = self._start_only_sp(self.spc1, sp_level=self._MRCI, restart_dict=restart_dict)[0]
+                self.assertIn('methylamine: ' + ('no active space' if active is None else
+                                                 '"e_o" has 7 orbitals, but "occ" and "closed" leave 2'), error)
+                self.assertIs(error.endswith(' closed: [2, 0]}. An earlier version of ARC may have built and stored '
+                                             'this space, so give your own.'), is_told)
+
+    def test_start_refuses_more_closed_than_occupied_orbitals_in_a_representation(self):
+        """Each representation is compared, though the sums fit. A list counts as 0 where it ends"""
+        for occ, closed, reason in [
+                ([10, 1], [5, 2], '"closed" has 2 orbitals in irreducible representation 2, but "occ" has 1'),
+                ([11], [6, 1], '"closed" has 1 orbitals in irreducible representation 2, but "occ" has 0'),
+                ([9, 2], [7], None)]:
+            with self.subTest(occ=occ, closed=closed):
+                species = ARCSpecies(label='spc', smiles='CN', multiplicity=1,
+                                     active={'e_o': [4, 4], 'occ': occ, 'closed': closed})
+                error = self._start_only_sp(species, sp_level=self._MRCI)[0]
+                if reason is None:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn(f': spc: {reason}. ARC does not choose', str(error))
+
+    def test_start_refuses_more_than_eight_representations_in_molpro(self):
+        """Nine entries are refused in Molpro, though the counts fit, and eight are not. Orca reads neither list"""
+        six, seven = [0] * 6, [0] * 7
+        for occ, closed, key in [([9, 2] + seven, [6, 1], 'occ'), ([9, 2], [6, 1] + seven, 'closed'),
+                                 ([9, 2] + six, [6, 1] + six, None)]:
+            for software in ('molpro', 'orca'):
+                with self.subTest(occ=occ, closed=closed, software=software):
+                    species = ARCSpecies(label='spc', smiles='CN', multiplicity=1,
+                                         active={'e_o': [4, 4], 'occ': occ, 'closed': closed})
+                    error = self._start_only_sp(
+                        species, sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software=software))[0]
+                    if key is None or software == 'orca':
+                        self.assertIsNone(error)
+                    else:
+                        self.assertRegex(str(error), rf': spc: "{key}" has 9 entries\b.*\. ARC does not choose')
+
+    def test_start_refuses_occ_and_closed_that_are_no_lists_of_whole_numbers(self):
+        """A plain number, a string, a float and a number below 0 are refused, and the key is named"""
+        for occ, closed, key in [(11, [6, 1], 'occ'), ([9, 2], 7, 'closed'), (['9', '2'], [6, 1], 'occ'),
+                                 ([9, 2], [6.0, 1], 'closed'), ([9, 2], [8, -1], 'closed')]:
+            with self.subTest(occ=occ, closed=closed):
+                species = ARCSpecies(label='spc', smiles='CN', multiplicity=1,
+                                     active={'e_o': [4, 4], 'occ': occ, 'closed': closed})
+                error = self._start_only_sp(species, sp_level=self._MRCI)[0]
+                self.assertIn(f': spc: "{key}" is not a list of whole numbers, one for each irreducible '
+                              f'representation. ARC does not choose', str(error))
+
+    def test_start_checks_the_active_electrons_against_the_charge(self):
+        """The charge counts, and nothing is checked for a species with an element after Ar"""
+        dianion, bromide = {'smiles': '[C-]#[C-]', 'charge': -2}, {'smiles': 'CBr'}
+        for kwargs, e_o, occ, closed, left in [({'smiles': 'CN'}, [4, 4], [9, 2], [6, 1], None),
+                                               ({'smiles': 'CN'}, [6, 4], [9, 2], [6, 1], 4),
+                                               (dianion, [10, 8], [10], [2], None), (dianion, [8, 8], [10], [2], 10),
+                                               (bromide, [4, 4], [10], [6], None)]:
+            with self.subTest(e_o=e_o, **kwargs):
+                species = ARCSpecies(label='spc', active={'e_o': e_o, 'occ': occ, 'closed': closed}, **kwargs)
+                error = self._start_only_sp(species, sp_level=self._MRCI)[0]
+                if left is None:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn(f': spc: "e_o" has {e_o[0]} electrons, but the charge and "closed" leave {left}. ARC',
+                                  str(error))
+
+    def test_is_one_determinant(self):
+        """A space is one determinant if one spin has no freedom and the other has at most one electron or one hole"""
+        for name, electrons, orbitals, multiplicity, expected in [
+                ('TS point 1', 11, 6, 2, True), ('HO2 with no empty orbital', 13, 7, 2, True), ('N', 5, 4, 4, True),
+                ('N p only', 3, 3, 4, True), ('O', 6, 4, 3, False), ('O p only', 4, 3, 3, True), ('C', 4, 4, 3, False),
+                ('H', 1, 1, 2, True), ('CH3NH2 with no empty orbital', 4, 2, 1, True), ('O2 pi* only', 2, 2, 3, True),
+                ('O2', 8, 6, 3, False), ('O2 all valence', 12, 8, 3, False), ('HO2 all valence', 13, 9, 2, False),
+                ('NO all valence', 11, 8, 2, False), ('OH all valence', 7, 5, 2, False), ('H2', 2, 2, 1, False),
+                ('CH2 triplet', 2, 2, 3, True), ('CH3 all valence', 7, 7, 2, False), ('allyl pi', 3, 3, 2, False),
+                ('two electrons in three orbitals, triplet', 2, 3, 3, True)]:
+            with self.subTest(name=name):
+                self.assertIs(scheduler.is_one_determinant(electrons, orbitals, multiplicity), expected)
+
+    def test_a_space_of_one_determinant_is_a_warning(self):
+        """CH3 with one electron in one orbital starts with one WARNING, and its multireference job is asked for"""
+        self.spc1.active = self._METHYLAMINE_SPACE
+        ch3 = ARCSpecies(label='CH3', smiles='[CH3]', active={'e_o': [1, 1], 'occ': [4, 1], 'closed': [3, 1]},
+                         xyz='C 0.0 0.0 0.0\nH 0.0 1.08 0.0\nH 0.935 -0.54 0.0\nH -0.935 -0.54 0.0')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            self.assertEqual(self._start_only_sp(self.spc1, ch3, sp_level=self._MRCI), (None, ['mrci', 'mrci']))
+        self.assertEqual([record.getMessage() for record in cm.records
+                          if record.levelno == logging.WARNING and 'determinant' in record.getMessage()],
+                         ['CH3: 1 electrons in 1 orbitals with multiplicity 2 is one determinant; the multireference '
+                          'step of this species is a single-reference calculation.'])
+
+    def test_a_casscf_block_from_the_user_does_not_excuse_an_mrci_method(self):
+        """ARC writes the active space of an Orca method with mrci from the species, so a %casscf block is refused"""
+        self.spc1.active = self._METHYLAMINE_SPACE
+        for method, software, is_refused in [('mrci', 'orca', True), ('casscf_mrci', 'orca', True),
+                                             ('casscf_mrci_nevpt2', 'orca', True), ('sc-nevpt2', 'orca', False),
+                                             ('sc-nevpt2', 'molpro', True)]:
+            with self.subTest(method=method, software=software):
+                error, methods = self._start_only_sp(self.spc1, sp_level=Level(repr={
+                    'method': method, 'basis': 'cc-pvtz', 'software': software,
+                    'args': {'block': {'space': '%casscf\n nel 4\n norb 4\nend'}}}))
+                self.assertEqual((error is not None, methods), (is_refused, list() if is_refused else [method]))
+                if is_refused:
+                    self.assertIn(f'levels: sp_level {method}/cc-pvtz (sp job in {software}).', error)
+                    self.assertIs('not from a %casscf block' in error, software == 'orca')
+
+    def test_start_asks_no_irc_endpoint_for_a_space(self):
+        """An IRC endpoint gets no sp job, so it needs no active space. A TS with an IRC label needs one"""
+        self.spc1.active, xyz = self._METHYLAMINE_SPACE, self.spc1.get_xyz()
+        endpoint = ARCSpecies(label='IRC_TS0_1', smiles='CN', xyz=xyz, irc_label='TS0')
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=xyz, multiplicity=1, irc_label='IRC_TS0_1 IRC_TS0_2')
+        adaptive = {'adaptive_levels': {(1, 'inf'): {('sp',): self._MRCI}}}
+        for levels in ({'sp_level': self._MRCI}, adaptive):
+            with self.subTest(levels=str(levels)):
+                self.assertIsNone(self._start_only_sp(self.spc1, endpoint, **levels)[0])
+        with self.subTest('a TS'):
+            self.assertIsNotNone(self._start_only_sp(self.spc1, ts, **adaptive)[0])
+
+    def test_start_refuses_bde_fragments_at_a_multireference_level(self):
+        """The fragments are made during the run, with no active space. With bde off, or at DFT, the run starts"""
+        species = ARCSpecies(label='spc', smiles='CN', bdes=[(1, 2)], active=self._METHYLAMINE_SPACE)
+        self.assertIsNone(self._start_only_sp(species, sp_level=self._MRCI)[0])
+        self.assertIsNone(self._start_only_sp(species, on={'bde'})[0])
+        self.assertIn(': spc: ARC makes its fragments during the run, with no active space. ARC does not choose',
+                      str(self._start_only_sp(species, on={'bde'}, sp_level=self._MRCI)[0]))
+        adaptive = {(1, 1): {('sp',): self._MRCI}, (2, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        self.assertIn(': spc: ARC makes its fragments', str(self._start_only_sp(
+            species, on={'bde'}, adaptive_levels=adaptive)[0]))
+
+    def test_start_judges_bde_fragments_at_each_size_up_to_that_of_the_species(self):
+        """The bdes are refused if a multireference level holds at any size from no heavy atom to that of the species"""
+        dft, mrci = {('sp',): Level(repr='b3lyp/6-31g(d)')}, {('sp',): self._MRCI}
+        ozone = ARCSpecies(label='O3', smiles='[O-][O+]=O', xyz='O 0 0 0\nO 0 1.08 0.67\nO 0 -1.08 0.67',
+                           active={'e_o': [18, 12], 'occ': [12, 3], 'closed': [3, 0]})
+        ethane_space = {'e_o': [2, 2], 'occ': [10], 'closed': [8]}
+        for row, smiles, bdes, active, others, adaptive, is_refused in [
+                ('larger species only', 'CC', [(1, 2)], None, [ozone], {(1, 2): dft, (3, 'inf'): mrci}, False),
+                ('fragments only', 'CCCC', [(1, 2)], None, [], {(1, 1): dft, (2, 3): mrci, (4, 'inf'): dft}, True),
+                ('the size of the species', 'CC', [(1, 2)], ethane_space, [], {(1, 1): dft, (2, 'inf'): mrci}, True),
+                ('no bdes', 'CC', None, ethane_space, [], {(1, 1): dft, (2, 'inf'): mrci}, False)]:
+            with self.subTest(row=row):
+                species = ARCSpecies(label='spc', smiles=smiles, bdes=bdes, active=active)
+                error = self._start_only_sp(species, *others, on={'bde'}, adaptive_levels=adaptive)[0]
+                if is_refused:
+                    self.assertIn('): spc: ARC makes its fragments during the run, with no active space. ARC does not '
+                                  'choose', str(error))
+                else:
+                    self.assertIsNone(error)
+
+    def test_start_refuses_bdes_at_mixed_adaptive_levels(self):
+        """The species, every size of a fragment and the H atom have to share one range, whatever the levels are"""
+        dft, other = {('sp',): Level(repr='b3lyp/6-31g(d)')}, {('sp',): Level(repr='wb97xd/def2tzvp')}
+        mrci = {('sp',): self._MRCI}
+        spaces = {'spc': {'e_o': [2, 2], 'occ': [10], 'closed': [8]}, 'OH': {'e_o': [7, 5], 'occ': [6], 'closed': [1]},
+                  'C2H5': {'e_o': [3, 3], 'occ': [10], 'closed': [7]},
+                  'H2O': {'e_o': [8, 6], 'occ': [7], 'closed': [1]},
+                  'TS0': {'e_o': [3, 3], 'occ': [15], 'closed': [12]}}
+        abstraction = [('spc', 'CC'), ('OH', '[OH]')], [('C2H5', 'C[CH2]'), ('H2O', 'O')]
+        h_loss = [('H', '[H]'), ('C3H8', 'CCC')], [('H2', '[H][H]'), ('C3H7', 'CC[CH2]')]
+        for row, smiles, wells, cut, second, on, is_sized, is_refused in [
+                ('a multireference level by the reaction', 'CC', abstraction, 2, mrci, {'bde'}, True, True),
+                ('a level by the reaction', 'CC', abstraction, 2, other, {'bde'}, True, True),
+                ('no bde jobs', 'CC', abstraction, 2, other, set(), True, False),
+                ('the species above its fragments', 'CCC', None, 2, other, {'bde'}, True, True),
+                ('the size of the species alone', 'CC', None, 1, other, {'bde'}, True, True),
+                ('one range', 'CC', None, 2, other, {'bde'}, True, False),
+                ('no adaptive levels', 'CCC', None, None, None, {'bde'}, True, False),
+                ('the H atom by a reaction', 'CC', h_loss, 2, other, {'bde'}, True, True),
+                ('an unknown size', 'CC', None, 2, other, {'bde'}, False, True)]:
+            with self.subTest(row=row):
+                active = spaces if second is mrci else dict()
+                sides = [[ARCSpecies(label=label, smiles=smi, active=active.get(label),
+                                     bdes=[(1, 2)] if label == 'spc' else None) for label, smi in side]
+                         for side in wells or ([], [])]
+                species, kwargs = sides[0] + sides[1], {'on': on}
+                if wells is not abstraction:
+                    species.append(ARCSpecies(label='spc', smiles=smiles, bdes=[(1, 2)]))
+                if wells is not None:
+                    rxn = ARCReaction(reactants=[spc.label for spc in sides[0]],
+                                      products=[spc.label for spc in sides[1]],
+                                      r_species=sides[0], p_species=sides[1], ts_label='TS0', family='H_Abstraction')
+                    rxn.index, kwargs['rxn_list'] = 0, [rxn]
+                    species.append(ARCSpecies(label='TS0', is_ts=True, multiplicity=2, active=active.get('TS0')))
+                if cut is not None:
+                    kwargs['adaptive_levels'] = {(1, cut): dft, (cut + 1, 'inf'): second}
+                with contextlib.nullcontext() if is_sized else patch.object(
+                        ARCSpecies, 'number_of_heavy_atoms', new_callable=PropertyMock, return_value=None):
+                    error = self._start_only_sp(*species, **kwargs)[0]
+                if is_refused:
+                    self.assertIn('Cannot calculate the bdes of spc', str(error))
+                else:
+                    self.assertIsNone(error)
+
+    def test_start_gives_the_bdes_to_the_species_and_not_to_its_copy(self):
+        """A species that keeps its own level has its bdes at that level; its copy for the reaction has none"""
+        dft, other = Level(repr='b3lyp/6-31g(d)'), Level(repr='wb97xd/def2tzvp')
+        species = [ARCSpecies(label='spc', smiles='CC', bdes=[(1, 2)], thermo_at_own_level=True),
+                   ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='C2H5', smiles='C[CH2]'),
+                   ARCSpecies(label='H2O', smiles='O')]
+        rxn = ARCReaction(reactants=['spc', 'OH'], products=['C2H5', 'H2O'], r_species=species[:2],
+                          p_species=species[2:], ts_label='TS0', family='H_Abstraction')
+        rxn.index = 0
+        with patch('arc.scheduler.Scheduler.run_job'):
+            sched, error = self._start_at_levels(
+                species_list=species, rxn_list=[rxn],
+                adaptive_levels={(1, 2): {('sp',): dft}, (3, 'inf'): {('sp',): other}},
+                job_types={job_type: job_type in {'sp', 'bde'}
+                           for job_type in {'onedmin', 'bde', *self.job_types1}})[:2]
+        self.assertIsNone(error)
+        self.assertEqual([sched.species_dict[label].bdes for label in ('spc', 'spc_TS0')], [[(1, 2)], None])
+
+    def test_start_refuses_a_reaction_whose_ts_is_not_listed(self):
+        """The TS is named, also by the label that ARC gives it. A listed TS takes the multiplicity of the reaction"""
+        self.spc1.active, level = self._METHYLAMINE_SPACE, self._MRCI
+        for ts_label in ('TS0', None):
+            with self.subTest(ts_label=ts_label):
+                rxn = ARCReaction(r_species=[self.spc1], p_species=[self.spc1], ts_label=ts_label,
+                                  family='H_Abstraction')
+                rxn.index = 0
+                self.assertIn('molpro)): TS0: no active space. ARC does not choose',
+                              str(self._start_only_sp(self.spc1, sp_level=level, rxn_list=[rxn])[0]))
+        for multiplicity in (None, 1):
+            with self.subTest(multiplicity=multiplicity):
+                rxn = ARCReaction(r_species=[self.spc1], p_species=[self.spc1], ts_label='TS0', family='H_Abstraction')
+                ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=multiplicity,
+                                active={**self._METHYLAMINE_SPACE, 'e_o': [3, 4]})
+                self.assertIs(ts.multiplicity, multiplicity)
+                self.assertIn('molpro)): TS0: 3 electrons in 4 orbitals cannot have multiplicity 1. ARC does not',
+                              str(self._start_only_sp(self.spc1, ts, sp_level=level, rxn_list=[rxn])[0]))
+
+    def test_start_asks_a_species_for_the_space_of_its_own_level(self):
+        """With adaptive levels octane runs at another level, or in another program, than methylamine"""
+        dlpno = Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c', software='orca')
+        in_orca = Level(method='casscf_mrci', basis='cc-pvtz', software='orca')
+        space, no_occ = self._METHYLAMINE_SPACE, {'e_o': [4, 4], 'closed': [6, 1]}
+        for level, octane_space, active, reason in [
+                (dlpno, None, space, None), (in_orca, {'e_o': [4, 4]}, space, None),
+                (in_orca, {'e_o': [4, 4]}, no_occ, 'methylamine: "active" has no "occ"'),
+                (in_orca, {'occ': [9, 2]}, space, 'octane: "active" has no "e_o"')]:
+            with self.subTest(level=str(level), reason=reason):
+                self.spc1.active = active
+                octane = ARCSpecies(label='octane', smiles='CCCCCCCC', active=octane_space)
+                error = self._start_only_sp(self.spc1, octane, sp_level=self._MRCI, adaptive_levels={
+                    (1, 3): {('sp',): self._MRCI}, (4, 'inf'): {('sp',): level}})[0]
+                if reason is None:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn(f'): {reason}. ARC does not choose', str(error))
+
+    def test_start_judges_a_reaction_at_its_reaction_wide_level(self):
+        """Each well is at DFT alone, and at MRCI in the reaction of two heavy atoms. So is a TS with no coordinates"""
+        adaptive = {(1, 1): {('sp',): Level(repr='b3lyp/6-31g(d)')}, (2, 'inf'): {('sp',): self._MRCI}}
+        wells = [ARCSpecies(label=label, smiles=smiles)
+                 for label, smiles in (('CH4', 'C'), ('OH', '[OH]'), ('CH3', '[CH3]'), ('H2O', 'O'))]
+        self.assertIsNone(self._start_only_sp(*wells, adaptive_levels=adaptive)[0])
+        rxn = ARCReaction(r_species=wells[:2], p_species=wells[2:], ts_label='TS0', family='H_Abstraction')
+        error = str(self._start_only_sp(*wells, adaptive_levels=adaptive, rxn_list=[rxn])[0])
+        for label in ('CH4', 'OH', 'CH3', 'H2O', 'TS0'):
+            with self.subTest(label=label):
+                self.assertIn(f' {label}: no active space', error)
+
+    def test_start_counts_a_species_that_takes_part_twice_twice_in_the_size_of_the_ts(self):
+        """The TS of OH + OH has two heavy atoms, so it is judged at MRCI, and it is the only one with no space"""
+        adaptive = {(1, 1): {('sp',): Level(repr='b3lyp/6-31g(d)')}, (2, 'inf'): {('sp',): self._MRCI}}
+        wells = [ARCSpecies(label=label, smiles=smiles, active={'e_o': e_o, 'occ': occ, 'closed': [1]})
+                 for label, smiles, e_o, occ in (('OH', '[OH]', [7, 5], [6]), ('H2O', 'O', [8, 6], [7]),
+                                                 ('O', '[O]', [6, 4], [5]))]
+        rxn = ARCReaction(reactants=['OH', 'OH'], products=['H2O', 'O'], r_species=wells[:1], p_species=wells[1:],
+                          ts_label='TS0', family='H_Abstraction')
+        rxn.index = 0
+        self.assertIn('): TS0: no active space. ARC does not choose',
+                      str(self._start_only_sp(*wells, adaptive_levels=adaptive, rxn_list=[rxn])[0]))
+
+    def test_start_judges_a_ts_of_unknown_size_with_no_adaptive_level(self):
+        """A TS with no coordinates and no reaction is judged at the sp level of the run"""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1)
+        adaptive = {(1, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        self.assertIn('): TS0: no active space. ARC', str(self._start_only_sp(
+            self.spc1, ts, sp_level=self._MRCI, adaptive_levels=adaptive)[0]))
+
+    def test_start_judges_a_species_with_no_heavy_atom_at_its_adaptive_level(self):
+        """H, and a TS of H and H2, are judged at the level of the first range, at which the sp job of H runs too"""
+        dft = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        mrci_first = {(1, 3): {('sp',): self._MRCI}, (4, 'inf'): {('sp',): dft}}
+        with self.subTest(row='H at MRCI'):
+            self.assertIn('): H: no active space. ARC', str(self._start_only_sp(
+                ARCSpecies(label='H', smiles='[H]'), sp_level=dft, adaptive_levels=mrci_first)[0]))
+        with self.subTest(row='H at DFT'):
+            job = MagicMock(job_name='sp_a1', server=None, execution_type='incore')
+            with patch('arc.scheduler.job_factory', return_value=job) as mock_job_factory:
+                error = self._start_at_levels(
+                    species_list=[ARCSpecies(label='H', smiles='[H]')], sp_level=self._MRCI,
+                    adaptive_levels={(1, 3): {('sp',): dft}, (4, 'inf'): {('sp',): dft}},
+                    job_types={job_type: job_type == 'sp' for job_type in {'onedmin', *self.job_types1}})[1]
+            self.assertIsNone(error)
+            self.assertEqual([(call.kwargs['job_type'], call.kwargs['species'][0].label, call.kwargs['level'].simple())
+                              for call in mock_job_factory.call_args_list], [('sp', 'H', 'b3lyp/6-31g(d)')])
+        with self.subTest(row='a TS of H and H2'):
+            wells = [ARCSpecies(label='H', smiles='[H]', active={'e_o': [1, 1], 'occ': [1], 'closed': [0]}),
+                     ARCSpecies(label='H2', smiles='[H][H]', active={'e_o': [2, 2], 'occ': [2], 'closed': [0]})]
+            rxn = ARCReaction(r_species=wells, p_species=wells[::-1], ts_label='TS0', multiplicity=2,
+                              family='H_Abstraction')
+            self.assertIn('): TS0: no active space. ARC', str(self._start_only_sp(
+                *wells, ARCSpecies(label='TS0', is_ts=True), sp_level=dft, adaptive_levels=mrci_first,
+                rxn_list=[rxn])[0]))
+
+    def test_start_asks_each_species_for_the_space_of_the_scheme_level(self):
+        """The solvation scheme level is the only multireference level, and it runs for each species"""
+        level = Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd', solvent='water',
+                      solvation_scheme_level=self._MRCI)
+        self.assertIn('(solvation_scheme_level mrci/cc-pvtz (sp job in molpro)): methylamine: no active space; C2H6: '
+                      'no active space. ARC', str(self._start_only_sp(self.spc1, self.spc2, sp_level=level)[0]))
+
+    def test_start_names_a_wrong_level_before_a_wrong_space(self):
+        """With a level that is not served and a missing space, only the level is named"""
+        error = self._start_only_sp(self.spc1, sp_level=self._MRCI, conformer_sp_level=Level(
+            method='nevpt2', basis='cc-pvtz', software='orca'))[0]
+        self.assertIn('levels: conformer_sp_level nevpt2/cc-pvtz (conf_sp job in orca). ARC serves', str(error))
+        self.assertNotIn('no active space', str(error))
+
+    def _start_a_triplet_reaction(self, active, xyz_in=None, sp_level=None, **ts_attributes):
+        """
+        Start the sp jobs of HNO + O2 <=> NO + HO2, whose wells have right active spaces.
+
+        Args:
+            active (dict): The active space of the TS.
+            xyz_in (str, optional): Where the coordinates of the TS stand, either ``'reaction'`` or ``'ts'``.
+            sp_level (Level, optional): The sp level, MRCI in Molpro if it is not given.
+            **ts_attributes: More arguments of the TS.
+
+        Returns:
+            tuple: The text of the refusal (``None`` if the run starts), the methods of the jobs asked for, and the
+                   messages of the WARNING log records on the TS.
+        """
+        triplet = TestSchedulerListedTSState.triplet
+        spaces = {'HNO': {'e_o': [4, 4], 'occ': [8, 2], 'closed': [6, 0]},
+                  'O2': {'e_o': [6, 4], 'occ': [3, 1, 1, 0, 2, 1, 1, 0], 'closed': [3, 0, 0, 0, 2, 0, 0, 0]},
+                  'NO': {'e_o': [5, 4], 'occ': [5, 2, 2, 0], 'closed': [5, 0, 0, 0]},
+                  'HO2': {'e_o': [5, 4], 'occ': [8, 2], 'closed': [6, 0]}}
+        wells = [ARCSpecies(label=label, smiles=smiles, active=spaces[label])
+                 for label, smiles in triplet['smiles'].items()]
+        ts = ARCSpecies(label='TS0', is_ts=True, active=active, xyz=triplet['xyz'] if xyz_in == 'ts' else None,
+                        **ts_attributes)
+        rxn = ARCReaction(r_species=wells[:2], p_species=wells[2:], ts_label='TS0', multiplicity=3,
+                          ts_xyz_guess=[triplet['xyz']] if xyz_in == 'reaction' else None, family='H_Abstraction')
+        with self.assertLogs('arc', level='INFO') as cm:
+            error, methods = self._start_only_sp(*wells, ts, sp_level=sp_level or self._MRCI, rxn_list=[rxn])
+        return error, methods, [record.getMessage() for record in cm.records
+                                if record.levelno == logging.WARNING and record.getMessage().startswith('TS0')]
+
+    _TS_SPACE = {'e_o': [10, 8], 'occ': [15, 4], 'closed': [11, 0]}
+
+    def test_start_checks_the_electrons_of_a_ts_wherever_its_coordinates_stand(self):
+        """A TS space with one closed orbital too many stops the run before any job, and a right one starts it"""
+        for xyz_in in ('reaction', 'ts'):
+            with self.subTest(xyz_in=xyz_in):
+                error, methods, _ = self._start_a_triplet_reaction(
+                    {'e_o': [10, 8], 'occ': [16, 4], 'closed': [12, 0]}, xyz_in=xyz_in)
+                self.assertIn('TS0: "e_o" has 10 electrons, but the charge and "closed" leave 8. ARC', str(error))
+                self.assertEqual(methods, list())
+                self.assertEqual(self._start_a_triplet_reaction(self._TS_SPACE, xyz_in=xyz_in),
+                                 (None, ['mrci'], list()))
+
+    def test_start_checks_the_space_of_a_ts_against_the_multiplicity_it_runs_with(self):
+        """A listed TS takes the multiplicity of its triplet reaction, and keeps one that the user states"""
+        singlet_space = {'e_o': [2, 1], 'occ': [16], 'closed': [15]}
+        for xyz_in in (None, 'reaction', 'ts'):
+            with self.subTest(xyz_in=xyz_in):
+                self.assertIn('TS0: 2 electrons in 1 orbitals cannot have multiplicity 3. ARC',
+                              str(self._start_a_triplet_reaction(singlet_space, xyz_in=xyz_in)[0]))
+        error, methods, warnings = self._start_a_triplet_reaction(singlet_space, xyz_in='reaction', multiplicity=1)
+        self.assertEqual((error, methods), (None, ['mrci']))
+        self.assertEqual(len([w for w in warnings if 'multiplicity of 1, but its reaction' in w]), 1)
+
+    def test_start_warns_of_active_electrons_that_it_cannot_check(self):
+        """A TS with no coordinates, or a species with no multiplicity, starts with one warning, in Molpro only"""
+        text = 'TS0: ARC did not check the active electrons, since it does not know the atoms of this species yet.'
+        in_orca = Level(method='casscf_mrci', basis='cc-pvtz', software='orca')
+        for sp_level, expected in ((self._MRCI, [text]), (in_orca, list())):
+            with self.subTest(software=sp_level.software):
+                self.assertEqual(self._start_a_triplet_reaction(self._TS_SPACE, sp_level=sp_level),
+                                 (None, list(), expected))
+        bromide = ARCSpecies(label='bromide', smiles='CBr', active={'e_o': [4, 4], 'occ': [10], 'closed': [6]})
+        self.spc1.active, self.spc1.multiplicity = self._METHYLAMINE_SPACE, None
+        with self.assertLogs('arc', level='WARNING') as cm:
+            self.assertIsNone(self._start_only_sp(self.spc1, bromide, sp_level=self._MRCI)[0])
+        self.assertEqual([r.getMessage() for r in cm.records if 'did not check' in r.getMessage()],
+                         ['methylamine: ARC did not check the active electrons, since it does not know the '
+                          'multiplicity of this species yet.'])
+
+    def test_a_finished_coupled_cluster_sp_stores_no_active_space(self):
+        """The active space of a species is only what the user gives"""
+        self.sched1.post_sp_actions(label='methylamine', level=Level(repr='ccsd(t)/cc-pvtz'),
+                                    sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'))
+        self.assertAlmostEqual(self.spc1.e_elect, -251377.4916099352)
+        self.assertIsNone(self.spc1.active)
+
+    def test_a_running_ccsd_job_of_an_earlier_version_is_followed_by_the_multireference_job(self):
+        """The energy of a CCSD job from a restart file is not taken as that of the MRCI sp, and its path is not kept"""
+        self.spc1.active = self._METHYLAMINE_SPACE
+        with patch('arc.job.adapters.molpro.MolproAdapter.set_files'), \
+                patch.multiple(Scheduler, run_job=MagicMock(), save_restart_dict=MagicMock()):
+            job = job_factory(job_adapter='molpro', project='test', project_directory=self.project_directory,
+                              job_type='sp', level=Level(method='ccsd', basis='cc-pvdz', software='molpro'),
+                              species=[self.spc1], ess_settings=self.ess_settings)
+            sched = self._start_at_levels(sp_level=self._MRCI, restart_dict={
+                'output': dict(), 'running_jobs': {'methylamine': [job.as_dict()]}})[0]
+            job = sched.job_dict['methylamine']['sp'][job.job_name]
+            job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+            job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+            sched.check_sp_job(label='methylamine', job=job)
+            self.assertEqual([call.kwargs['level_of_theory'].method for call in sched.run_job.call_args_list], ['mrci'])
+        self.assertIsNone(self.spc1.e_elect)
+        self.assertEqual(sched.output['methylamine']['paths']['sp'], '')
+
+    def test_start_does_not_judge_the_level_of_a_job_that_is_off(self):
+        """A multireference freq or scan level is refused only if its jobs are on"""
+        for argument, job_type in [('freq_level', 'freq'), ('scan_level', 'rotors')]:
+            levels = {argument: Level(method='casscf', basis='cc-pvtz', software='molpro')}
+            with self.subTest(argument=argument):
+                self.assertIsNone(self._start_only_sp(self.spc1, **levels)[0])
+                self.assertIn(f'levels: {argument} casscf/cc-pvtz',
+                              str(self._start_only_sp(self.spc1, on={job_type}, **levels)[0]))
+
+    def test_is_multireference_form_served(self):
+        """The form is judged by the whole method, the program, and the job type"""
+        for method, software, job_type, served in [('MRCI', 'molpro', 'sp', True),
+                                                   ('mrci', 'molpro', 'conf_sp', True),
+                                                   ('mrci', 'molpro', 'opt', False),
+                                                   ('casscf_mrci', 'molpro', 'freq', False),
+                                                   ('casscf_mrci-f12', 'molpro', 'sp', True),
+                                                   ('casscf_mrcisd', 'molpro', 'sp', False),
+                                                   ('casscf_rs2c', 'molpro', 'sp', True),
+                                                   ('casscf_rs2', 'molpro', 'sp', False),
+                                                   ('rs2_casscf', 'molpro', 'sp', False),
+                                                   ('mp2_rs2', 'molpro', 'sp', False),
+                                                   ('casscf', 'molpro', 'sp', False),
+                                                   ('casscf_caspt2', 'molpro', 'sp', False),
+                                                   ('casscf_mrci', 'orca', 'conf_sp', True),
+                                                   ('casscf_mrci', 'orca', 'opt', False),
+                                                   ('mrci', 'orca', 'sp', False),
+                                                   ('casscf_mrcisd', 'orca', 'sp', False),
+                                                   ('mrci_casscf', 'orca', 'sp', False),
+                                                   ('casscf_mrci_rs2', 'orca', 'sp', False),
+                                                   ('casscf_rs2', 'orca', 'sp', False),
+                                                   ('casscf_mrci', 'cfour', 'sp', False)]:
+            with self.subTest(method=method, software=software, job_type=job_type):
+                self.assertIs(is_multireference_form_served(method, software, job_type), served)
+
+    def test_the_served_multireference_chains_are_a_closed_set(self):
+        """Of all the chains of up to three parts, exactly the listed ones are served for an sp"""
+        for software, parts, number_of_chains, served in [
+                ('molpro', ('mp2', 'casscf', 'mrci', 'mrci-f12', 'rs2', 'rs2c'), 258,
+                 {'mrci', 'mrci-f12', 'casscf_mrci', 'casscf_mrci-f12', 'mp2_casscf_mrci', 'mp2_casscf_mrci-f12',
+                  'casscf_rs2c', 'mp2_casscf_rs2c'}),
+                ('orca', ('mp2', 'casscf', 'mrci'), 39, {'casscf_mrci', 'mp2_casscf_mrci'})]:
+            with self.subTest(software=software):
+                chains = ['_'.join(chain) for n in (1, 2, 3) for chain in itertools.product(parts, repeat=n)]
+                self.assertEqual(len(chains), number_of_chains)
+                self.assertEqual({chain for chain in chains if is_multireference_form_served(chain, software, 'sp')},
+                                 served)
+
+    def test_the_mrci_example_is_served(self):
+        """The sp level of ARC's MRCI example is served, and its species and its TS have right active spaces"""
+        folder = os.path.join(ARC_PATH, 'examples', 'Reactions', 'MRCI')
+        example = read_yaml_file(os.path.join(folder, 'input.yml'))
+        sp_level = Level(repr=example['sp_level'])
+        self.assertEqual((sp_level.method, sp_level.software), ('mp2_casscf_mrci', 'molpro'))
+        self.assertTrue(is_multireference_form_served(sp_level.method, sp_level.software, 'sp'))
+        species_list = [ARCSpecies(species_dict=species_dict) for species_dict in example['species']]
+        reaction_dict = example['reactions'][0]
+        reaction_dict['xyz'] = [os.path.join(folder, path) for path in reaction_dict['xyz']]
+        rxn = ARCReaction(reaction_dict=reaction_dict, species_list=species_list)
+        rxn.index = 0
+        with patch('arc.scheduler.Scheduler.run_job'), self.assertLogs('arc', level='INFO') as cm:
+            sched, error, _ = self._start_at_levels(sp_level=sp_level, species_list=species_list, rxn_list=[rxn],
+                                                    job_types={**self.job_types1, 'onedmin': False})
+        self.assertIsNone(error)
+        self.assertEqual([r.getMessage() for r in cm.records if 'determinant' in r.getMessage()],
+                         ['H: 1 electrons in 1 orbitals with multiplicity 2 is one determinant; the multireference '
+                          'step of this species is a single-reference calculation.'])
+        self.assertEqual(list(sched.species_dict), ['OH', 'H2', 'H2O', 'H', 'TS0'])
+        spaces = {label: species.active for label, species in sched.species_dict.items()}
+        for side in (('OH', 'H2'), ('H2O', 'H'), ('TS0',)):
+            self.assertEqual([sum(spaces[label]['e_o'][i] for label in side) for i in (0, 1)], [9, 7])
+        ts = sched.species_dict['TS0']
+        self.assertIs(rxn.ts_species, ts)
+        self.assertEqual((ts.multiplicity, len(ts.ts_guesses)), (2, 1))
+        self.assertEqual(ts.ts_guesses[0].initial_xyz['symbols'], ('O', 'H', 'H', 'H'))
 
     def test_check_directed_scan_job_skips_isomorphism_for_ts(self):
         """check_directed_scan_job must not call check_xyz_isomorphism for a TS; is_isomorphic is recorded as True."""
@@ -10236,14 +11060,15 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
                                (2, 'inf'): {('opt', 'freq'): Level(repr='b3lyp/6-31g(d,p)'),
                                             ('sp',): Level(repr='b3lyp/6-311+g(d,p)')}}
 
-    def build_scheduler(self, rxn, species_list, name):
+    def build_scheduler(self, rxn, species_list, name, adaptive_levels=None):
         """
-        Build a testing Scheduler for a single reaction under the class adaptive levels.
+        Build a testing Scheduler for a single reaction, or for a list of them, under the class adaptive levels.
 
         Args:
-            rxn (ARCReaction): The reaction.
+            rxn (ARCReaction | list): The reaction, or the reactions.
             species_list (list): The species list.
             name (str): A unique project name.
+            adaptive_levels (dict, optional): Other adaptive levels than those of the class.
 
         Returns:
             Scheduler: The constructed (testing) scheduler.
@@ -10253,11 +11078,11 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         return Scheduler(project=name,
                          ess_settings=self.ess_settings,
                          species_list=species_list,
-                         rxn_list=[rxn],
+                         rxn_list=rxn if isinstance(rxn, list) else [rxn],
                          opt_level=Level(repr='b3lyp/6-31g(d,p)'),
                          sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
                          freq_level=Level(repr='b3lyp/6-31g(d,p)'),
-                         adaptive_levels=self.adaptive_levels,
+                         adaptive_levels=adaptive_levels or self.adaptive_levels,
                          project_directory=project_directory,
                          job_types=initialize_job_types(),
                          testing=True)
@@ -10294,6 +11119,28 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
             original = sched.species_dict[original_label]
             self.assertIsNone(original.adaptive_lot_n_heavy)
             self.assertTrue(original.compute_thermo)
+
+    def test_duplicate_reaction_labels_are_rejected_before_adaptive_relabel(self):
+        """Test that duplicate reactions are refused when the adaptive relabel makes their labels distinct"""
+        species = [ARCSpecies(label=label, smiles=smiles, thermo_at_own_level=True)
+                   for label, smiles in [('CH4', 'C'), ('OH', '[OH]'), ('CH3', '[CH3]'), ('H2O', 'O')]]
+        rxn_1 = ARCReaction(label='CH4 + OH <=> CH3 + H2O', r_species=species[:2], p_species=species[2:])
+        rxn_2 = ARCReaction(label='CH4 + OH <=> CH3 + H2O', r_species=species[:2], p_species=species[2:])
+        project_directory = tempfile.mkdtemp(prefix='arc_test_adaptive_duplicate_labels_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        with self.assertRaises(InputError) as cm:
+            Scheduler(project='adaptive_duplicate_labels',
+                      ess_settings=self.ess_settings,
+                      species_list=species,
+                      rxn_list=[rxn_1, rxn_2],
+                      opt_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
+                      freq_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      adaptive_levels=self.adaptive_levels,
+                      project_directory=project_directory,
+                      job_types=initialize_job_types(),
+                      testing=True)
+        self.assertIn("'CH4 + OH <=> CH3 + H2O'", str(cm.exception))
 
     def test_thermo_at_own_level_default_no_copy(self):
         """Test that by default (thermo_at_own_level=False) the species itself takes the reaction-wide level, no copy"""
@@ -10348,6 +11195,80 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         self.assertEqual(sched.species_dict['C3H8'].adaptive_lot_n_heavy, 4)
         self.assertEqual(sched.species_dict['nC3H7'].adaptive_lot_n_heavy, 4)
 
+    small, large = 'ccsd(t)-f12/cc-pvtz-f12', 'b3lyp/6-311+g(d,p)'
+    larger_first = (('OH + OH <=> H2O2', 'OH + H <=> H2O'),
+                    [('OH + OH <=> H2O2', {large}), ('H + OH_TS1 <=> H2O', {small})])
+    smaller_first = (('OH + H <=> H2O', 'OH + OH <=> H2O2'),
+                     [('H + OH <=> H2O', {small}), ('OH_TS1 + OH_TS1 <=> H2O2', {large})])
+
+    def start_two_reactions(self, labels, name, stored=None):
+        """
+        Start two reactions that share OH, under the class adaptive levels.
+
+        Args:
+            labels (tuple): The reaction labels. A reaction of OH with OH or with H has a listed TS with coordinates.
+            name (str): A unique project name.
+            stored (dict, optional): The ``adaptive_lot_n_heavy`` of species in a restart file, in which the lists of
+                                     the second reaction name the copy OH_TS1.
+
+        Returns:
+            tuple: The label of each reaction with the set of sp levels of its species, the copies that exist, the
+                   ``adaptive_lot_n_heavy`` of OH, and the species named in the warnings on different grains.
+        """
+        smiles = {'OH': '[OH]', 'H2O2': 'OO', 'H': '[H]', 'H2O': 'O', 'H2': '[H][H]', 'CH4': 'C', 'CH3': '[CH3]',
+                  'C3H8': 'CCC', 'nC3H7': '[CH2]CC'}
+        ts_xyz = {'OH + OH <=> H2O2': 'O 0.0 0.9 0.0\nO 0.0 -0.9 0.0\nH 0.9 1.1 0.0\nH -0.9 -1.1 0.0',
+                  'OH + H <=> H2O': 'O 0.0 0.0 0.0\nH 0.97 0.0 0.0\nH -0.5 1.6 0.0'}
+        species, rxns = dict(), list()
+        for i, label in enumerate(labels):
+            wells = [well.split(' + ') for well in label.split(' <=> ')]
+            for spc_label in wells[0] + wells[1]:
+                species.setdefault(spc_label, ARCSpecies(label=spc_label, smiles=smiles[spc_label]))
+            rxns.append(ARCReaction(label=label, r_species=[species[spc_label] for spc_label in wells[0]],
+                                    p_species=[species[spc_label] for spc_label in wells[1]], ts_label=f'TS{i}'))
+            rxns[i].index = i
+            if label in ts_xyz:
+                species[f'TS{i}'] = ARCSpecies(label=f'TS{i}', is_ts=True, xyz=ts_xyz[label])
+        if stored is not None:
+            species['OH_TS1'] = ARCSpecies(label='OH_TS1', smiles=smiles['OH'])
+            rxns[1].reactants = [label.replace('OH', 'OH_TS1') for label in rxns[1].reactants]
+            for label, n_heavy in stored.items():
+                species[label].adaptive_lot_n_heavy = n_heavy
+        with patch('arc.scheduler.Scheduler.run_sp_job'), patch.object(ARCSpecies, 'determine_rotors'), \
+                self.assertLogs('arc', level='INFO') as logs:
+            sched = self.build_scheduler(rxns, list(species.values()), name)
+        levels = [(rxn.label, {sched.get_job_level(spc.label, sched.sp_level, 'sp').simple()
+                               for spc in [*rxn.r_species, *rxn.p_species, rxn.ts_species]
+                               if spc.number_of_heavy_atoms is not None}) for rxn in rxns]
+        warned = [record.getMessage().split()[1] for record in logs.records if record.levelno == logging.WARNING
+                  and 'different adaptive level grains' in record.getMessage()]
+        return levels, [label for label in sched.species_dict if '_TS' in label], \
+            sched.species_dict['OH'].adaptive_lot_n_heavy, warned
+
+    def test_each_of_two_reactions_of_different_size_runs_at_one_level(self):
+        """The first reaction keeps OH and the second gets a copy, whichever is the larger, with one warning"""
+        for first, (labels, levels), n_heavy in (('larger', self.larger_first, 2),
+                                                 ('smaller', self.smaller_first, None)):
+            with self.subTest(first=first):
+                self.assertEqual(self.start_two_reactions(labels, f'adaptive_{first}_first'),
+                                 (levels, ['OH_TS1'], n_heavy, ['OH']))
+
+    def test_two_reactions_in_one_range_share_a_species(self):
+        """There is no copy and no warning if both reactions fall into the range of OH, or both into a higher one"""
+        for labels, level in [(('H + OH <=> H2O', 'H2 + OH <=> H + H2O'), self.small),
+                              (('CH4 + OH <=> CH3 + H2O', 'C3H8 + OH <=> H2O + nC3H7'), self.large)]:
+            with self.subTest(labels=labels):
+                levels, copies, _, warned = self.start_two_reactions(labels, 'adaptive_one_range')
+                self.assertEqual((levels, copies, warned), ([(label, {level}) for label in labels], list(), list()))
+
+    def test_a_restart_keeps_the_copy_and_the_levels_of_two_reactions(self):
+        """A restart file with the copy OH_TS1 gives no second copy, no warning, and the levels of the first run"""
+        for first, (labels, levels), stored in (('larger', self.larger_first, {'OH': 2, 'OH_TS1': 1}),
+                                                ('smaller', self.smaller_first, {'OH_TS1': 2})):
+            with self.subTest(first=first):
+                self.assertEqual(self.start_two_reactions(labels, f'adaptive_{first}_restart', stored=stored),
+                                 (levels, ['OH_TS1'], stored.get('OH'), list()))
+
     def test_unimolecular_no_copy(self):
         """Test that a reaction whose well shares the reaction's grain gets no copies"""
         r = [ARCSpecies(label='nC3H7', smiles='[CH2]CC')]
@@ -10358,6 +11279,62 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         self.assertEqual(rxn.label, 'nC3H7 <=> iC3H7')
         self.assertFalse(any('_TS' in label for label in sched.species_dict))
         self.assertIsNone(sched.species_dict['nC3H7'].adaptive_lot_n_heavy)
+
+    def test_a_species_with_no_heavy_atom_takes_the_first_range(self):
+        """H and H2 run at the level of the first range, and H gets no copy for a reaction in that range"""
+        small, large = 'ccsd(t)-f12/cc-pvtz-f12', 'wb97xd/def2tzvp'
+        adaptive_levels = {(1, 3): {('sp',): Level(repr=small)}, (4, 'inf'): {('sp',): Level(repr=large)}}
+        smiles = {'CH4': 'C', 'OH': '[OH]', 'CH3': '[CH3]', 'H2O': 'O', 'H': '[H]', 'H2': '[H][H]'}
+        scheds = list()
+        for i, label in enumerate(('CH4 + OH <=> CH3 + H2O', 'CH4 + H <=> CH3 + H2')):
+            species = {name: ARCSpecies(label=name, smiles=smiles[name], thermo_at_own_level=name == 'H')
+                       for name in smiles}
+            wells = [[species[name] for name in well.split(' + ')] for well in label.split(' <=> ')]
+            rxn = ARCReaction(label=label, r_species=wells[0], p_species=wells[1])
+            with patch('arc.scheduler.Scheduler.run_sp_job'):
+                scheds.append(self.build_scheduler(rxn, list(species.values()), f'adaptive_h_{i}', adaptive_levels))
+        for label in ('H', 'H2'):
+            with self.subTest(label=label):
+                self.assertIsNone(scheds[0].species_dict[label].adaptive_lot_n_heavy)
+                self.assertEqual(scheds[0].get_job_level(label, scheds[0].sp_level, 'sp').simple(), small)
+        with self.subTest(reaction='CH4 + H <=> CH3 + H2'):
+            self.assertEqual((scheds[1].rxn_list[0].label, [name for name in scheds[1].species_dict if '_TS' in name]),
+                             ('CH4 + H <=> CH3 + H2', list()))
+
+    def test_a_species_that_takes_part_twice_is_counted_twice(self):
+        """The label keeps a species as often as it takes part, and the level is that of all the heavy atoms"""
+        small, large = 'ccsd(t)-f12/cc-pvtz-f12', 'wb97xd/def2tzvp'
+        adaptive_levels = {(1, 3): {('sp',): Level(repr=small)}, (4, 'inf'): {('sp',): Level(repr=large)}}
+        smiles = {'HO2': 'O[O]', 'H2O2': 'OO', 'O2': '[O][O]', 'vinyl_alcohol': 'C=CO', 'acetaldehyde': 'CC=O',
+                  'CH4': 'C', 'OH': '[OH]', 'CH3': '[CH3]', 'H2O': 'O'}
+        self.maxDiff = None
+        for i, (label, is_own, n_heavy, level) in enumerate([
+                ('HO2 + HO2 <=> H2O2 + O2', False, 4, large), ('H2O2 + O2 <=> HO2 + HO2', False, 4, large),
+                ('vinyl_alcohol + vinyl_alcohol <=> acetaldehyde + acetaldehyde', False, 6, large),
+                ('HO2 + HO2 <=> H2O2 + O2', True, 4, large), ('CH4 + OH <=> CH3 + H2O', False, None, small)]):
+            with self.subTest(label=label, thermo_at_own_level=is_own):
+                wells = [well.split(' + ') for well in label.split(' <=> ')]
+                species = {name: ARCSpecies(label=name, smiles=smiles[name], thermo_at_own_level=is_own)
+                           for name in wells[0] + wells[1]}
+                rxn = ARCReaction(label=label, r_species=[species[name] for name in wells[0]],
+                                  p_species=[species[name] for name in wells[1]])
+                sched = self.build_scheduler(rxn, list(species.values()), f'adaptive_twice_{i}', adaptive_levels)
+                wanted = [[f'{name}_TS0' if is_own else name for name in well] for well in wells]
+                found = [[spc.label for spc in well] for well in rxn.get_reactants_and_products(return_copies=False)]
+                self.assertEqual(
+                    (rxn.label, found, {name: (sched.species_dict[name].adaptive_lot_n_heavy, sched.get_job_level(
+                        name, sched.sp_level, 'sp').simple()) for name in sum(found, list())}),
+                    (' <=> '.join(' + '.join(well) for well in wanted), wanted,
+                     {name: (n_heavy, level) for name in sum(wanted, list())}))
+        with self.subTest('a restart file has the copies in the lists, and the first label'):
+            names = ['HO2', 'H2O2', 'O2']
+            species = [ARCSpecies(label=name, smiles=smiles[name], thermo_at_own_level=True) for name in names]
+            copies = [ARCSpecies(label=f'{name}_TS0', smiles=smiles[name], adaptive_lot_n_heavy=4) for name in names]
+            rxn = ARCReaction(label='HO2 + HO2 <=> H2O2 + O2', r_species=species[:1] * 2, p_species=species[1:])
+            rxn.reactants, rxn.products = ['HO2_TS0'], ['H2O2_TS0', 'O2_TS0']
+            sched = self.build_scheduler(rxn, species + copies, 'adaptive_twice_restart', adaptive_levels)
+            self.assertEqual((rxn.label, list(sched.species_dict)[:6]), (
+                'HO2_TS0 + HO2_TS0 <=> H2O2_TS0 + O2_TS0', [*names, *(f'{name}_TS0' for name in names)]))
 
     def test_spawn_job_uses_override(self):
         """Test that determine_adaptive_level is driven by adaptive_lot_n_heavy when set"""
@@ -10565,14 +11542,16 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
 
     def test_an_sp_only_restart_runs_the_sp(self):
         """Test that a geometry optimized in an earlier run does not supply the energy of a new sp level"""
-        for method, first_method in (('ccsd(t)', 'ccsd(t)'), ('mrci', 'ccsd')):
+        for method, active in (('ccsd(t)', None), ('mrci', {'e_o': (7, 4), 'occ': [13], 'closed': [9]})):
             with self.subTest(method=method):
                 output = self.build_scheduler(self.pople_level).output
                 output[self.label]['paths']['geo'] = self.opt_log
+                species = ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parser.parse_geometry(self.opt_log),
+                                     active=active)
                 with self.assertLogs('arc', level='INFO') as captured:
                     sched = self.build_scheduler({'method': method, 'basis': 'cc-pvtz', 'software': 'molpro'},
-                                                 restart_dict={'output': output}, opt=False)
-                self.assert_sp_job_runs(sched, method=first_method)
+                                                 restart_dict={'output': output}, opt=False, species=species)
+                self.assert_sp_job_runs(sched, method=method)
                 messages = [record.getMessage() for record in captured.records if record.levelno == logging.INFO]
                 self.assertEqual(messages.count(f'Running an sp job for {self.label} at {sched.sp_level}: no '
                                                 f'optimization job of this session is known to have made its geometry '
@@ -11017,7 +11996,7 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
         self.assertEqual(get_level_name('wB97XD/def2-TZVP'), get_level_name(self.dft_level))
 
     def test_an_mrci_sp_is_announced_once(self):
-        """Test that the log tells once why an sp job is needed, although a CCSD job precedes the MRCI job"""
+        """Test that the log tells once why an MRCI sp job is needed, and that no CCSD job precedes it"""
         output = self.build_scheduler(self.pople_level).output
         output[self.label]['paths']['geo'] = self.opt_log
         with self.assertLogs('arc', level='INFO') as captured:
@@ -11027,7 +12006,7 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
                                                             xyz=parser.parse_geometry(self.opt_log),
                                                             active={'e_o': (7, 4), 'occ': [13], 'closed': [9]}))
             self.finish_sp(sched, *sched.job_dict[self.label]['sp'].values())
-        self.assertEqual([job.level.method for job in sched.job_dict[self.label]['sp'].values()], ['ccsd', 'mrci'])
+        self.assertEqual([job.level.method for job in sched.job_dict[self.label]['sp'].values()], ['mrci'])
         self.assertEqual(sum('Running an sp job for' in record.getMessage() for record in captured.records), 1)
 
     def test_the_hf_energy_of_an_h_atom_is_kept_at_a_dlpno_level(self):
@@ -12998,6 +13977,38 @@ class TestSchedulerReactionChargeBalance(unittest.TestCase):
         self.build_scheduler(rxn, species)
         self.assertEqual(rxn.charge, -1)
 
+    def test_duplicate_reaction_labels_are_rejected_by_the_scheduler(self):
+        """Test that a Scheduler built directly with two reactions sharing a label refuses them"""
+        species = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]'),
+                   ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')]
+        rxn_1 = ARCReaction(label='CH4 + OH <=> CH3 + H2O')
+        rxn_2 = ARCReaction(label='CH4 + OH <=> CH3 + H2O')
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        with self.assertRaises(InputError) as cm:
+            Scheduler(project='duplicate_labels',
+                      ess_settings={'gaussian': ['server1']},
+                      species_list=species,
+                      rxn_list=[rxn_1, rxn_2],
+                      opt_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
+                      freq_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      project_directory=project_directory,
+                      job_types=initialize_job_types(),
+                      testing=True)
+        self.assertIn("'CH4 + OH <=> CH3 + H2O'", str(cm.exception))
+
+    def test_a_ts_that_arc_makes_has_the_atoms_of_all_its_reactants(self):
+        """A reactant that takes part twice is counted twice in the number of atoms of the TS"""
+        smiles = {'HO2': 'O[O]', 'H2O2': 'OO', 'O2': '[O][O]', 'OH': '[OH]', 'H2O': 'O', 'nC3H7': '[CH2]CC',
+                  'iC3H7': 'C[CH]C'}
+        for label, n_atoms in [('HO2 + HO2 <=> H2O2 + O2', 6), ('HO2 + OH <=> H2O + O2', 5), ('nC3H7 <=> iC3H7', 10)]:
+            with self.subTest(label=label):
+                rxn = ARCReaction(label=label)
+                self.build_scheduler(rxn, [ARCSpecies(label=name, smiles=smiles[name])
+                                           for name in rxn.reactants + rxn.products])
+                self.assertEqual(rxn.ts_species.number_of_atoms, n_atoms)
+
 
     def test_a_label_only_reaction_keeps_its_family_and_ts_adapters(self):
         """Test that a label-only reaction gets its RMG family and family TS adapters once its species attach"""
@@ -13058,15 +14069,15 @@ class TestSchedulerListedTSState(unittest.TestCase):
                           O 1.6 0.0 0.0
                           O 2.4 1.0 0.0"""}
 
-    def build_scheduler(self, species_list, rxn_list, restart_dict=None, sp=False):
+    def build_scheduler(self, species_list, rxn_list, restart_dict=None, on=tuple()):
         """
-        Build a testing Scheduler that spawns no job of its own.
+        Build a testing Scheduler that spawns no job of its own, unless a job type is on.
 
         Args:
             species_list (list): The species list.
             rxn_list (list): The reaction list.
             restart_dict (dict, optional): The restart dictionary.
-            sp (bool, optional): Whether to spawn single point jobs, the one exception to the above.
+            on (tuple, optional): The job types that are on.
 
         Returns:
             Scheduler: The constructed (testing) scheduler.
@@ -13077,7 +14088,7 @@ class TestSchedulerListedTSState(unittest.TestCase):
         return Scheduler(project='listed_ts', ess_settings={'gaussian': ['local']}, species_list=species_list,
                          rxn_list=rxn_list, opt_level=level, sp_level=level, freq_level=level,
                          project_directory=project_directory, testing=True, restart_dict=restart_dict,
-                         job_types={job_type: sp and job_type == 'sp' for job_type in initialize_job_types()})
+                         job_types={job_type: job_type in on for job_type in initialize_job_types()})
 
     def get_wells(self, reaction):
         """
@@ -13537,7 +14548,7 @@ class TestSchedulerListedTSState(unittest.TestCase):
                                       {'method': 'gcn', 'success': True, 'opt_xyz': self.nitrogen['xyz']}]})):
             with self.subTest(ts_from=ts_from), patch.object(JobAdapter, 'execute') as execute:
                 try:
-                    ts = self.build_with_a_guess(self.nitrogen, ts_dict, sp=ts_dict is not None)
+                    ts = self.build_with_a_guess(self.nitrogen, ts_dict, on=('sp',) if ts_dict else tuple())
                     outcome = f'no error, {ts.charge} {ts.multiplicity}'
                 except SpeciesError as e:
                     outcome = str(e)
@@ -13575,7 +14586,7 @@ class TestSchedulerListedTSState(unittest.TestCase):
         def build(*ts_dicts):
             """Build a Scheduler that spawns the sp job of a hydrogen atom, with the given TSs listed after it"""
             species = [ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **ts_dict}) for ts_dict in ts_dicts]
-            self.build_scheduler([ARCSpecies(label='H', smiles='[H]')] + species, list(), sp=True)
+            self.build_scheduler([ARCSpecies(label='H', smiles='[H]')] + species, list(), on=('sp',))
 
         with patch.object(JobAdapter, 'execute') as execute:
             build()
@@ -13606,6 +14617,51 @@ class TestSchedulerListedTSState(unittest.TestCase):
         self.assertEqual([(label, job.job_id, job.charge) for label, job in restored], [('TS0', None, -1)])
         with self.assertRaisesRegex(SpeciesError, 'Impossible multiplicity for species TS0'):
             build(restart_dict=restart_dict)
+
+    _WATER_TS = {'label': 'TS0', 'is_ts': True, 'xyz': 'O 0.0 0.0 0.0\nH 0.97 0.0 0.0\nH -0.5 1.6 0.0'}
+
+    def start_two_reactions(self, multiplicities, *ts_dicts):
+        """
+        Start the sp jobs of OH + H <=> H2O and H2O <=> OH + H, with ``run_job()`` patched.
+
+        Args:
+            multiplicities (tuple): The multiplicity of each reaction.
+            *ts_dicts (dict): The dictionary of the TS that both reactions share, or of the TS of each.
+
+        Returns:
+            tuple: The TSs, the text of the ``SchedulerError`` (``None`` if the run starts), and the labels of the
+                   species whose jobs were asked for.
+        """
+        wells = [ARCSpecies(label=label, smiles=smiles)
+                 for label, smiles in (('OH', '[OH]'), ('H', '[H]'), ('H2O', 'O'))]
+        tss, error = [ARCSpecies(species_dict=ts_dict) for ts_dict in ts_dicts], None
+        rxns = [ARCReaction(label='OH + H <=> H2O', r_species=wells[:2], p_species=wells[2:],
+                            multiplicity=multiplicities[0], ts_label=tss[0].label),
+                ARCReaction(label='H2O <=> OH + H', r_species=wells[2:], p_species=wells[:2],
+                            multiplicity=multiplicities[1], ts_label=tss[-1].label)]
+        for i, rxn in enumerate(rxns):
+            rxn.index = i
+        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
+            try:
+                self.build_scheduler(wells + tss, rxns, on=('sp',))
+            except SchedulerError as e:
+                error = str(e)
+        return tss, error, [call.kwargs['label'] for call in mock_run_job.call_args_list]
+
+    def test_two_reactions_of_one_state_can_share_a_ts(self):
+        """The run starts with the sp jobs of H and of the TS, which has the multiplicity of both reactions"""
+        (ts,), error, labels = self.start_two_reactions((3, 3), self._WATER_TS)
+        self.assertEqual((ts.multiplicity, error, labels), (3, None, ['H', 'TS0']))
+
+    def test_a_restart_keeps_the_state_of_the_ts_of_each_reaction(self):
+        """Two TSs with no stated multiplicity keep the index and the state of their reactions in a restart"""
+        ts_dicts = [self._WATER_TS, {**self._WATER_TS, 'label': 'TS1'}]
+        for run in ('first', 'restart'):
+            with self.subTest(run=run):
+                tss, error, _ = self.start_two_reactions((1, 3), *ts_dicts)
+                self.assertIsNone(error)
+                self.assertEqual([(ts.rxn_index, ts.multiplicity) for ts in tss], [(0, 1), (1, 3)])
+                ts_dicts = [ts.as_dict() for ts in tss]
 
 
 class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
@@ -13894,7 +14950,7 @@ class TestSpReusesOptOutput(unittest.TestCase):
     gaussian_explicit = {'method': 'ccsd(t)', 'basis': 'cc-pvtz', 'software': 'gaussian'}
     orca = {'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'def2-tzvp/c'}
     qchem = {'method': 'wb97x-d', 'basis': 'def2-tzvp', 'software': 'qchem'}
-    unresolved = ('rs2c/cc-pvtz-f12', 'caspt2/cc-pvtz-f12', 'df-lmp2/cc-pvtz-f12', 'ump2/cc-pvtz-f12')
+    unresolved = ('df-lmp2/cc-pvtz-f12', 'ump2/cc-pvtz-f12')
     ess_settings = {'gaussian': ['server1'], 'molpro': ['server2', 'server1'], 'orca': ['server1'],
                     'qchem': ['server1']}
     molpro_only_ess_settings = {'molpro': ['server2', 'server1']}
@@ -14149,7 +15205,7 @@ class TestSpReusesOptOutput(unittest.TestCase):
             for path in (readable_path, paths[0], paths[0], paths[1]):
                 sched.post_sp_actions(label='CH3', sp_path=path, level=sched.sp_level)
                 self.assertTrue(sched.output['CH3']['job_types']['sp'])
-        errors = [record.getMessage() for record in captured.records if record.levelname == 'ERROR']
+        errors = [record.getMessage() for record in captured.records if record.levelno == logging.ERROR]
         self.assertEqual(errors, [f'No electronic energy could be read for CH3 from {path}: its CCSD(T)-F12a energy '
                                   f'is missing or is not a number.' for path in paths])
         self.assertIsNone(sched.species_dict['CH3'].e_elect)
