@@ -65,7 +65,8 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            exception_summary_line, get_conformer_isomorphism_trsh_history, get_conformer_trsh_levels,
                            get_level_name, get_respawned_conformer_trsh_methods, irc_ended_usably,
                            is_conformer_isomorphism_trsh_exhausted, outage_record, species_has_freq, species_has_geo,
-                           species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
+                           species_has_sp, species_has_sp_and_freq, species_is_ready_for_e0,
+                           tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
@@ -7146,6 +7147,126 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertTrue(species_has_sp(species_output_dict=species_output_dict, yml_path=yml_path))
         self.assertTrue(species_has_sp_and_freq(species_output_dict=species_output_dict, yml_path=yml_path))
 
+    def test_species_is_ready_for_e0(self):
+        """Monoatomic species require an SP energy but legitimately have no frequencies."""
+        output = {'paths': {'sp': 'sp.out', 'freq': '', 'composite': ''}}
+        monoatomic = ARCSpecies(label='O', smiles='[O]')
+        molecular = ARCSpecies(label='OH', smiles='[OH]')
+        self.assertTrue(species_is_ready_for_e0(output, monoatomic))
+        self.assertFalse(species_is_ready_for_e0(output, molecular))
+        output['paths']['sp'] = ''
+        self.assertFalse(species_is_ready_for_e0(output, monoatomic))
+
+    @patch('arc.scheduler.check_ts')
+    def test_monoatomic_participant_reaches_e0_check_and_switches_ts(self, mock_check_ts):
+        """A failed E0 check switches guesses even when one reaction participant is monoatomic."""
+        scheduler = object.__new__(Scheduler)
+        species = {
+            'R': ARCSpecies(label='R', smiles='OO'),
+            'O': ARCSpecies(label='O', smiles='[O]'),
+            'P': ARCSpecies(label='P', smiles='O=O'),
+            'TS0': ARCSpecies(label='TS0', is_ts=True),
+        }
+        species['TS0'].ts_guesses_exhausted = False
+        species['TS0'].chosen_ts = 1
+        rxn = MagicMock()
+        rxn.reactants = ['R', 'O']
+        rxn.products = ['P']
+        rxn.ts_label = 'TS0'
+        rxn.ts_species = species['TS0']
+        rxn.label = 'R + O <=> P'
+        scheduler.rxn_list = [rxn]
+        scheduler.species_dict = species
+        scheduler.output = {
+            label: {'paths': {'sp': 'sp.out', 'freq': '' if label == 'O' else 'freq.out', 'composite': ''},
+                    'convergence': True}
+            for label in species
+        }
+        scheduler.project_directory = '/tmp'
+        scheduler.kinetics_adapter = 'arkane'
+        scheduler.sp_level = Level('gfn2')
+        scheduler.composite_method = None
+        scheduler.freq_scale_factor = 1.0
+        scheduler.switch_ts = MagicMock()
+
+        def fail_e0(**kwargs):
+            kwargs['reaction'].ts_species.ts_checks['E0'] = False
+
+        mock_check_ts.side_effect = fail_e0
+        scheduler.check_rxn_e0_by_spc('O')
+
+        mock_check_ts.assert_called_once()
+        scheduler.switch_ts.assert_called_once_with('TS0')
+
+    @patch('arc.scheduler.check_ts')
+    def test_e0_check_waits_for_a_participant_absent_from_the_output(self, mock_check_ts):
+        """A reaction participant with no output entry is not ready, so the E0 check does not run and does not raise."""
+        ready = {'paths': {'sp': 'sp.out', 'freq': 'freq.out', 'composite': ''}}
+        species = {
+            'R': ARCSpecies(label='R', smiles='OO'),
+            'P': ARCSpecies(label='P', smiles='O=O'),
+            'TS0': ARCSpecies(label='TS0', is_ts=True),
+        }
+        for absent in ['P', 'TS0']:
+            with self.subTest(absent=absent):
+                scheduler = object.__new__(Scheduler)
+                rxn = MagicMock()
+                rxn.reactants, rxn.products, rxn.ts_label = ['R'], ['P'], 'TS0'
+                rxn.ts_species.ts_checks = {'E0': None}
+                scheduler.rxn_list = [rxn]
+                scheduler.species_dict = species
+                scheduler.output = {label: ready for label in species if label != absent}
+                scheduler.check_rxn_e0_by_spc('R')
+                mock_check_ts.assert_not_called()
+
+    @patch('arc.scheduler.check_ts')
+    @patch('arc.scheduler.parser.parse_e_elect', return_value=-75.0)
+    def test_atomic_sp_completion_triggers_e0_check_and_switches_ts(self, mock_parse_e_elect, mock_check_ts):
+        """Completing the last atomic SP triggers the E0 check and switches a failed TS."""
+        scheduler = object.__new__(Scheduler)
+        species = {
+            'R': ARCSpecies(label='R', smiles='OO'),
+            'O': ARCSpecies(label='O', smiles='[O]'),
+            'P': ARCSpecies(label='P', smiles='O=O'),
+            'TS0': ARCSpecies(label='TS0', is_ts=True),
+        }
+        species['TS0'].ts_guesses_exhausted = False
+        species['TS0'].chosen_ts = 1
+        rxn = MagicMock()
+        rxn.reactants = ['R', 'O']
+        rxn.products = ['P']
+        rxn.ts_label = 'TS0'
+        rxn.ts_species = species['TS0']
+        rxn.label = 'R + O <=> P'
+        scheduler.rxn_list = [rxn]
+        scheduler.species_dict = species
+        scheduler.output = {
+            label: {'paths': {'sp': '' if label == 'O' else 'sp.out',
+                              'freq': '' if label == 'O' else 'freq.out',
+                              'composite': ''},
+                    'job_types': {'sp': False},
+                    'info': '',
+                    'convergence': True}
+            for label in species
+        }
+        scheduler.project_directory = '/tmp'
+        scheduler.kinetics_adapter = 'arkane'
+        scheduler.sp_level = Level('gfn2')
+        scheduler.composite_method = None
+        scheduler.freq_scale_factor = 1.0
+        scheduler.report_e_elect = False
+        scheduler.switch_ts = MagicMock()
+
+        def fail_e0(**kwargs):
+            kwargs['reaction'].ts_species.ts_checks['E0'] = False
+
+        mock_check_ts.side_effect = fail_e0
+        scheduler.post_sp_actions('O', 'atomic-sp.out')
+
+        mock_parse_e_elect.assert_called_once_with('atomic-sp.out')
+        mock_check_ts.assert_called_once()
+        scheduler.switch_ts.assert_called_once_with('TS0')
+
     def test_add_label_to_unique_species_labels(self):
         """Test the add_label_to_unique_species_labels() method."""
         self.assertEqual(self.sched2.unique_species_labels, ['methylamine', 'C2H6', 'CtripCO'])
@@ -8672,9 +8793,11 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.sched1.job_dict[label]['sp'] = {'sp_a1': prelim_job}
         self.sched1.output[label]['paths']['freq'] = os.path.join(ARC_TESTING_PATH, 'freq', 'freq.out')
         rxn = MagicMock()
-        rxn.reactants, rxn.products, rxn.ts_label = [label], list(), 'TS_not_in_output'
+        rxn.reactants, rxn.products, rxn.ts_label = [label], list(), 'TS0'
         rxn.ts_species.ts_checks = {'E0': None}
         self.sched1.rxn_list = [rxn]
+        self.sched1.species_dict['TS0'] = ARCSpecies(label='TS0', is_ts=True)
+        self.sched1.output['TS0'] = {'paths': {'sp': 'sp.out', 'freq': 'freq.out', 'composite': ''}}
 
         self.sched1.output[label]['paths']['sp'] = prelim_job.local_path_to_output_file
         self.sched1.check_rxn_e0_by_spc(label)
