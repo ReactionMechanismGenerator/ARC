@@ -9,11 +9,14 @@ import os
 import unittest
 from unittest import mock
 
-from arc.common import ARC_PATH, read_yaml_file
-from arc.level import (Level,
+from arc.common import ARC_PATH, normalize_name, read_yaml_file
+from arc.level import (HYPHEN_SENSITIVE_METHODS,
+                       Level,
                        assign_frequency_scale_factor,
+                       find_freq_scale_factor_key,
                        get_freq_level_for_composite_method,
                        get_freq_scale_factor_key,
+                       read_ess_methods,
                        )
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 
@@ -71,6 +74,119 @@ class TestLevel(unittest.TestCase):
         level_uma = Level(method='uma')
         level_uma.deduce_software(job_type='irc')  # UMA must stay on 'ase', not fall through to Gaussian
         self.assertEqual(level_uma.software, 'ase')
+
+    def test_software_is_chosen_from_the_available_ess(self):
+        """Test that a level that states no software gets one of the available ESS that can run its method, spelled
+        as that ESS spells it, whichever way the level is given"""
+        for repr_, available_ess, software, method in (
+                ('wb97x-d3/def2-tzvp', ['orca'], 'orca', 'wb97x-d3'),
+                ('wb97xd3/def2-tzvp', ['orca'], 'orca', 'wb97x-d3'),
+                ('wb97x-d3/def2-tzvp', ['qchem'], 'qchem', 'wb97x-d3'),
+                ('wb97xd3/def2-tzvp', ['qchem'], 'qchem', 'wb97x-d3'),
+                ('wb97xd3/def2-tzvp', ['terachem'], 'terachem', 'wb97xd3'),
+                ('tpss/def2-tzvp', ['gaussian', 'orca'], 'orca', 'tpss'),
+                ('wb97x-d4/def2-tzvp', ['orca'], 'orca', 'wb97x-d4'),
+                ('wb97x-d3/def2-tzvp', ['gaussian', 'orca'], 'orca', 'wb97x-d3'),
+                ('wb97x-d3/def2-tzvp', ['orca', 'qchem'], 'qchem', 'wb97x-d3'),
+                ('wb97xd/def2tzvp', ['gaussian', 'orca'], 'gaussian', 'wb97xd'),
+                ('wb97xd/def2tzvp', ['qchem'], 'qchem', 'wb97x-d'),
+                ('m06-2x/def2-tzvp', ['gaussian', 'orca'], 'gaussian', 'm062x'),
+                ('b3lyp/def2-tzvp', ['orca'], 'orca', 'b3lyp'),
+                ('pbe/def2-tzvp', ['orca'], 'orca', 'pbe'),
+                ('ccsd(t)/cc-pvtz', ['gaussian', 'orca'], 'gaussian', 'ccsd(t)'),
+                ('ccsd(t)/cc-pvtz', ['orca', 'molpro'], 'molpro', 'ccsd(t)')):
+            with self.subTest(repr=repr_, available_ess=available_ess):
+                for level in (Level(repr=repr_, available_ess=available_ess),
+                              Level(method=repr_.split('/')[0], basis=repr_.split('/')[1],
+                                    available_ess=available_ess),
+                              Level(repr={'method': repr_.split('/')[0], 'basis': repr_.split('/')[1]},
+                                    available_ess=available_ess)):
+                    self.assertEqual(level.software, software)
+                    self.assertEqual(level.method, method)
+        level = Level(repr={'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'solvation_method': 'smd',
+                            'solvent': 'water', 'solvation_scheme_level': 'wb97x-d3/def2-tzvp'},
+                      available_ess=['orca'])
+        self.assertEqual(level.solvation_scheme_level.software, 'orca')
+
+    def test_a_stated_software_is_kept_whatever_ess_are_available(self):
+        """Test that the available ESS change neither a stated software, nor a level read back from a dictionary"""
+        level = Level(repr={'method': 'wb97xd3', 'basis': 'def2-tzvp', 'software': 'qchem'}, available_ess=['orca'])
+        self.assertEqual(level.software, 'qchem')
+        self.assertEqual(level.method, 'wb97xd3')
+        level.deduce_software(job_type='opt', available_ess=['orca'])
+        self.assertEqual(level.software, 'qchem')
+        stored = Level(repr='wb97x-d3/def2-tzvp')
+        self.assertEqual(stored.software, 'qchem')
+        for repr_ in (stored.as_dict(), stored):
+            self.assertEqual(Level(repr=repr_, available_ess=['orca']), stored)
+        self.assertNotIn('available_ess', level.as_dict())
+
+    def test_a_saved_level_without_software_stays_without_one(self):
+        """Test that a level saved with no software and an empty compatible_ess list gets no software from the
+        available ESS, while the same level with no such list does, and that both survive being saved again"""
+        for method, chosen_method in (('tpss', 'tpss'), ('m06-l', 'm06l')):
+            fresh = {'method': method, 'basis': 'def2-tzvp'}
+            saved = {**fresh, 'method_type': 'dft', 'compatible_ess': list()}
+            for available_ess in (['qchem', 'orca'], ['orca']):
+                with self.subTest(method=method, available_ess=available_ess):
+                    level = Level(repr=saved, available_ess=available_ess)
+                    for level in (level, Level(repr=level, available_ess=available_ess),
+                                  Level(repr=level.as_dict(), available_ess=available_ess)):
+                        self.assertIsNone(level.software)
+                        self.assertEqual(level.method, method)
+                        self.assertEqual(level.as_dict()['compatible_ess'], list())
+                    level = Level(repr=fresh, available_ess=available_ess)
+                    for level in (level, Level(repr=level.as_dict(), available_ess=['gaussian'])):
+                        self.assertEqual(level.software, 'orca')
+                        self.assertEqual(level.method, chosen_method)
+
+    def test_software_when_no_available_ess_can_run_the_method(self):
+        """Test that a method no available ESS can run gets the software it gets when no ESS are given, that
+        different functionals with one name but for hyphens are not exchanged, and that compatible_ess is obeyed"""
+        for repr_, available_ess in (('wb97xd/def2tzvp', ['orca']),
+                                     ('ccsd(t)-f12/cc-pvtz-f12', ['orca']),
+                                     ('dlpno-ccsd(t)/def2-tzvp', ['gaussian']),
+                                     ('cbs-qb3', ['orca']),
+                                     ('b97-d3/def2-tzvp', ['gaussian']),
+                                     ('wb97x-d3/def2-tzvp', ['terachem']),
+                                     ('wb97x-d/def2-tzvp', ['terachem']),
+                                     ('b97m-v/def2-tzvp', ['gaussian']),
+                                     ('no-such-method/def2-tzvp', ['orca'])):
+            with self.subTest(repr=repr_):
+                self.assertEqual(Level(repr=repr_, available_ess=available_ess), Level(repr=repr_))
+        self.assertNotEqual(Level(method='wb97xd3', basis='def2-tzvp', compatible_ess=['terachem'],
+                                  available_ess=['orca']).software, 'orca')
+
+    def test_a_run_keeps_a_program_it_has(self):
+        """Test that giving the ESS of a run never moves a level from an ESS the run has to one it lacks, for each
+        registered method and unlisted ones, counting a level with no software as one the scheduler puts in an ESS
+        of the run, and that the methods listed for ORCA in a run do not change the software when no ESS are given.
+        A method with no preferred program raises unless the run has a program for it"""
+        ess_methods = read_ess_methods()
+        in_run_only = set(ess_methods['orca_in_run'])
+        no_preferred_program = {'adc(2)': 'molpro', 'lt-df-ladc(2)': 'molpro', 'vpt2': 'molpro', 'rhf': 'terachem',
+                                'sdq-mp4': 'cfour'}
+        programs = ('gaussian', 'qchem', 'orca', 'molpro', 'terachem', 'cfour')
+        runs = [[ess] for ess in programs] + [['gaussian', 'orca'], ['qchem', 'orca'], ['molpro', 'orca'],
+                                              ['cfour', 'orca'], ['gaussian', 'qchem'], ['gaussian', 'molpro']]
+        for method in sorted({method for methods in ess_methods.values() for method in methods}
+                             | {'no-such-method', 'hse06', 'caspt2', 'tpss0'}):
+            for basis in ('def2-tzvp', 'cc-pvtz'):
+                if method in no_preferred_program:
+                    with self.assertRaises(ValueError):
+                        Level(method=method, basis=basis, available_ess=['orca'])
+                    program = no_preferred_program[method]
+                    self.assertEqual(Level(method=method, basis=basis, available_ess=[program]).software, program)
+                    continue
+                software = Level(method=method, basis=basis).software
+                if method in in_run_only:
+                    self.assertNotEqual(software, 'orca', msg=method)
+                for run in runs:
+                    if software is None or software in run:
+                        self.assertIn(Level(method=method, basis=basis, available_ess=run).software, run + [None],
+                                      msg=f'{method}/{basis} in {run}')
+        for method in ('tpss', 'b97m-v', 'wb97x-d3bj', 'wb97x-d4', 'wb97m-d3bj', 'wb97m-d4'):
+            self.assertIsNone(Level(method=method, basis='def2-tzvp').software)
 
     def test_lower(self):
         """Test the Level.lower() method"""
@@ -491,6 +607,51 @@ class TestLevel(unittest.TestCase):
             with self.assertLogs('arc', level='WARNING') as cm:
                 self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/CBSB7')
             self.assertIn('predates per-composite frequency levels', ' '.join(cm.output))
+
+    def test_assign_frequency_scale_factor_ignores_hyphens(self):
+        """Test that the spelling of the method and basis does not matter for finding a scale factor, and that the
+        software, the year, and the solvation do"""
+        for method in ('wb97xd3', 'wb97x-d3', 'wB97X-D3'):
+            for basis in ('def2tzvp', 'def2-tzvp'):
+                with self.subTest(method=method, basis=basis):
+                    self.assertEqual(
+                        assign_frequency_scale_factor(Level(method=method, basis=basis, software='qchem')), 0.984)
+                    for other in (dict(software='orca'), dict(software='terachem'), dict(software='qchem', year=2023),
+                                  dict(software='qchem', solvation_method='smd', solvent='water')):
+                        self.assertIsNone(
+                            assign_frequency_scale_factor(Level(method=method, basis=basis, **other)))
+        self.assertEqual(assign_frequency_scale_factor('wb97x-d3/def2-tzvp, software: qchem'), 0.984)
+        self.assertEqual(assign_frequency_scale_factor(Level(method='wb97xd', basis='def2-tzvp',
+                                                             software='gaussian')), 0.988)
+
+    def test_find_freq_scale_factor_key(self):
+        """Test that an exact key is preferred over a key that differs in hyphens"""
+        factors = {'a-b/c, software: orca': 1, 'ab/c, software: orca': 2}
+        self.assertEqual(find_freq_scale_factor_key('ab/c, software: orca', factors), 'ab/c, software: orca')
+        self.assertEqual(find_freq_scale_factor_key('ab/-c, software: orca', factors), 'a-b/c, software: orca')
+        self.assertIsNone(find_freq_scale_factor_key('ab/c, software: qchem', factors))
+
+    def test_a_scale_factor_is_not_borrowed_between_different_functionals(self):
+        """Test that hyphens count in the lookup of a scale factor for each method and software for which they count in
+        choosing a software, while the spelling of the basis does not matter, and that other software is not affected"""
+        for spellings in (('b97d3', 'b97-d3'), ('wb97xd', 'wb97x-d'), ('wb97xd3', 'wb97x-d3')):
+            for software in ('gaussian', 'qchem', 'orca', 'terachem'):
+                for method, other in (spellings, spellings[::-1]):
+                    with self.subTest(method=method, software=software):
+                        key = f'{method}/def2tzvp, software: {software}'
+                        sensitive = software in HYPHEN_SENSITIVE_METHODS[normalize_name(method)]
+                        self.assertEqual(find_freq_scale_factor_key(
+                            f'{other}/def2-tzvp, software: {software}', {key: 1}), None if sensitive else key)
+                        self.assertEqual(find_freq_scale_factor_key(
+                            f'{method}/def2-tzvp, software: {software}', {key: 1}), key)
+        for basis in ('def2msvp', 'def2-msvp'):
+            self.assertIsNone(assign_frequency_scale_factor(Level(method='b97-d3', basis=basis, software='gaussian')))
+            self.assertIsNotNone(assign_frequency_scale_factor(Level(method='b97d3', basis=basis, software='gaussian')))
+
+    def test_no_two_frequency_scale_factors_differ_only_in_hyphens(self):
+        """Test that each entry of the frequency scale factors is the only one with its normalized key"""
+        keys = list(read_yaml_file(os.path.join(ARC_PATH, 'data', 'freq_scale_factors.yml'))['freq_scale_factors'])
+        self.assertEqual(len({normalize_name(key) for key in keys}), len(keys))
 
     def test_assign_frequency_scale_factor_with_args(self):
         """Test that assign_frequency_scale_factor() resolves for levels carrying args."""

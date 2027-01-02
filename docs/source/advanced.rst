@@ -687,6 +687,24 @@ Use ``ess_settings`` to override global software routing for a project:
 The order matters when a list is supplied; ARC tries the listed servers in
 priority order.
 
+A level of theory that does not state its ``software`` runs in one of the
+programs in ``ess_settings``: the one ``levels_ess`` in settings assigns to its
+method or basis, or else the preferred one of those ``data/ess_methods.yml`` lists
+the method for. Names that differ only in hyphens are the same method, and ARC
+writes the method as the chosen program spells it, e.g., ``wb97xd3`` becomes
+``wb97x-d3`` in ORCA. The atom energy and bond corrections and the frequency
+scale factor are those of the chosen program. If no program in ``ess_settings``
+has the method, ARC assigns another program and logs a warning that the jobs
+cannot run. If ARC knows no program for the method, it logs a warning and tries
+one in ``ess_settings``. A stated ``software`` is never changed, also when
+restarting a project. A ``Level`` object built in Python gets its software when it
+is built, which counts as stated.
+
+No job runs at ``arkane_level_of_theory``. If it does not state its ``software``, it
+gets a program of ``ess_settings`` only if Arkane has the energy corrections for it
+there. Otherwise ARC chooses the program regardless of ``ess_settings``, and logs a
+warning that names it if its corrections are used.
+
 Current supported ESS keys include ``cfour``, ``gaussian``, ``mockter``,
 ``molpro``, ``orca``, ``qchem``, ``terachem``, ``onedmin``, ``xtb``,
 ``torchani``, and ``openbabel``. Some additional adapters, such as TS-search

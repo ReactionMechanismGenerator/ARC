@@ -15,7 +15,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger, read_yaml_file
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import ts_adapters_by_rmg_family
@@ -560,6 +560,27 @@ class TestARC(unittest.TestCase):
         with self.assertRaises(ValueError):
             arc0.determine_unique_species_labels()
 
+    def test_duplicate_reaction_labels_raise(self):
+        """Test that ARC rejects two reactions sharing a label at input time, and accepts distinct labels"""
+        species = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]'),
+                   ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O'),
+                   ARCSpecies(label='H2O_b', smiles='O')]
+        level = 'ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)'
+        rxn_dicts = [{'label': 'CH4 + OH <=> CH3 + H2O'}, {'label': 'CH4 + OH <=> CH3 + H2O'}]
+        with self.assertRaises(InputError) as cm:
+            ARC(project='arc_test', job_types=self.job_types1, species=species, reactions=rxn_dicts,
+                level_of_theory=level, project_directory=os.path.join(self.scratch_dir, 'arc_test'))
+        self.assertIn("'CH4 + OH <=> CH3 + H2O'", str(cm.exception))
+        rxn_objects = [ARCReaction(label='CH4 + OH <=> CH3 + H2O', r_species=species[:2], p_species=species[2:4]),
+                       ARCReaction(r_species=species[:2], p_species=species[2:4])]
+        with self.assertRaises(InputError):
+            ARC(project='arc_test', job_types=self.job_types1, species=species, reactions=rxn_objects,
+                level_of_theory=level, project_directory=os.path.join(self.scratch_dir, 'arc_test'))
+        rxn_dicts = [{'label': 'CH4 + OH <=> CH3 + H2O'}, {'label': 'CH4 + OH <=> CH3 + H2O_b'}]
+        arc0 = ARC(project='arc_test', job_types=self.job_types1, species=species, reactions=rxn_dicts,
+                   level_of_theory=level, project_directory=os.path.join(self.scratch_dir, 'arc_test'))
+        self.assertEqual([rxn.label for rxn in arc0.reactions], ['CH4 + OH <=> CH3 + H2O', 'CH4 + OH <=> CH3 + H2O_b'])
+
     def test_add_hydrogen_for_bde(self):
         """Test the add_hydrogen_for_bde method"""
         spc0 = ARCSpecies(label='spc0', smiles='CC', compute_thermo=False)
@@ -578,6 +599,159 @@ class TestARC(unittest.TestCase):
         arc1.add_hydrogen_for_bde()
         self.assertEqual(len(arc1.species), 2)
         self.assertIn('H', [spc.label for spc in arc1.species])
+
+    def _make_arc(self, **kwargs) -> ARC:
+        """Make an ARC object of water, with no scale factor jobs and no thermo, in its own directory."""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_main_software_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        settings_ = dict(project='software_test', project_directory=project_directory, calc_freq_factor=False,
+                         compute_thermo=False, species=[ARCSpecies(label='water', smiles='O')])
+        settings_.update(kwargs)
+        return ARC(**settings_)
+
+    def test_levels_run_in_the_ess_of_the_run(self):
+        """Test that each level that states no software gets a program of ess_settings, and that the frequency scale
+        factor and the Arkane level follow it"""
+        for ess_settings, software, factor in (({'orca': 'local'}, 'orca', 1),
+                                               ({'qchem': 'server1'}, 'qchem', 0.984),
+                                               ({'gaussian': 'local', 'orca': 'local'}, 'orca', 1)):
+            for method in ('wb97x-d3', 'wb97xd3'):
+                with self.subTest(ess_settings=ess_settings, method=method):
+                    level = f'{method}/def2-tzvp'
+                    arc0 = self._make_arc(ess_settings=ess_settings, conformer_opt_level=level, opt_level=level,
+                                          sp_level=level, scan_level=level,
+                                          adaptive_levels=[{'atom_range': [1, 'inf'], 'levels': {'opt freq': level}}])
+                    for name in ('conformer_opt_level', 'opt_level', 'freq_level', 'sp_level', 'scan_level',
+                                 'arkane_level_of_theory'):
+                        self.assertEqual(getattr(arc0, name).software, software, msg=name)
+                    self.assertEqual(arc0.adaptive_levels[(1, 'inf')][('opt', 'freq')].software, software)
+                    self.assertEqual(arc0.freq_scale_factor, factor)
+                    arc1 = self._make_arc(ess_settings=ess_settings, level_of_theory=f'{level}//{level}')
+                    for name in ('opt_level', 'sp_level', 'arkane_level_of_theory'):
+                        self.assertEqual(getattr(arc1, name).software, software, msg=name)
+
+    def test_default_levels_run_in_the_ess_of_the_run(self):
+        """Test that the default levels get a program of ess_settings that has their method, and that there is a
+        warning for each level whose program the run lacks"""
+        default_levels = dict(repo_default_levels_of_theory)
+        with patch.dict('arc.main.default_levels_of_theory', default_levels):
+            arc0 = self._make_arc(ess_settings={'qchem': 'server1', 'molpro': 'local'})
+            self.assertEqual(arc0.opt_level.simple(), 'wb97x-d/def2tzvp')
+            self.assertEqual(arc0.opt_level.software, 'qchem')
+            self.assertEqual(arc0.sp_level.software, 'molpro')
+            with patch('arc.main.logger.warning') as warning:
+                arc1 = self._make_arc(ess_settings={'orca': 'local'})
+        self.assertEqual(arc1.opt_level.software, 'gaussian')
+        log = '\n'.join(call.args[0] for call in warning.call_args_list)
+        self.assertIn('The opt_level wb97xd/def2tzvp is set to run in gaussian, which is not in the ess_settings', log)
+        self.assertIn('The sp_level ccsd(t)-f12/cc-pvtz-f12 is set to run in molpro', log)
+        self.assertNotIn('The irc_level', log)
+
+    def test_warning_on_levels_whose_program_the_run_lacks(self):
+        """Test that the warning judges a level by the program that runs its job type, covers the adaptive levels,
+        and does not name a program for a level that has none"""
+        level = 'wb97x-d3/def2-tzvp'
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0')
+        with patch('arc.main.logger.warning') as warning:
+            self._make_arc(ess_settings={'orca': 'local'}, species=[ts], conformer_opt_level=level, opt_level=level,
+                           sp_level=level, scan_level=level, ts_guess_level=level, irc_level=level,
+                           orbitals_level=level, job_types={'irc': True, 'orbitals': True},
+                           adaptive_levels=[{'atom_range': [1, 5], 'levels': {'sp': level}},
+                                            {'atom_range': [6, 'inf'], 'levels': {'sp': 'wb97xd/def2tzvp'}}])
+        messages = [call.args[0] for call in warning.call_args_list if 'is set to run in' in call.args[0]]
+        self.assertEqual(len(messages), 3)
+        self.assertIn('The irc_level wb97x-d3/def2-tzvp is set to run in gaussian', messages[1])
+        self.assertIn('The orbitals_level wb97x-d3/def2-tzvp is set to run in qchem', messages[2])
+        self.assertIn("The sp level of the adaptive_levels for (6, 'inf') wb97xd/def2tzvp is set to run in gaussian",
+                      messages[0])
+        with patch('arc.main.logger.warning') as warning:
+            self._make_arc(ess_settings={'gaussian': 'local'}, opt_level='b97m-v/def2svp', sp_level='b3lyp/def2svp')
+        log = '\n'.join(call.args[0] for call in warning.call_args_list)
+        self.assertIn('ARC does not know which program can run the opt_level b97m-v/def2svp', log)
+        self.assertNotIn('run in None', log)
+
+    def test_a_bare_arkane_level_keeps_its_energy_corrections(self):
+        """Test that an Arkane level that states no software gets a program of the run only if Arkane has corrections
+        for it, that a warning otherwise names the program whose corrections are used, and that a restart and a
+        stated software keep the level"""
+        runs = {'gaussian': 'local', 'molpro': 'local', 'orca': 'local'}
+        levels = dict(opt_level='wb97xd/def2tzvp', sp_level='ccsd(t)-f12/cc-pvtz-f12', compute_thermo=True)
+        for arkane_level, ess_settings, software, warns in (
+                ('wb97x-d3/def2-tzvp', runs, 'qchem', True),
+                ('wb97m-v/def2-tzvpd', runs, 'qchem', True),
+                ('wb97x-d3/def2-tzvp', {**runs, 'qchem': 'server1'}, 'qchem', False),
+                ({'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'qchem'}, runs, 'qchem', False),
+                ('wb97xd/def2tzvp', runs, 'gaussian', False)):
+            with self.subTest(arkane_level=arkane_level, ess_settings=ess_settings):
+                with patch('arc.main.logger.warning') as warning:
+                    arc0 = self._make_arc(arkane_level_of_theory=arkane_level, ess_settings=ess_settings, **levels)
+                self.assertEqual(arc0.arkane_level_of_theory.software, software)
+                messages = [call.args[0] for call in warning.call_args_list
+                            if f'Using the corrections for {software}' in call.args[0]]
+                self.assertEqual(len(messages), int(warns))
+                arc1 = self._make_arc(arkane_level_of_theory=arc0.as_dict()['arkane_level_of_theory'],
+                                      ess_settings=ess_settings, **levels)
+                self.assertEqual(arc1.arkane_level_of_theory, arc0.arkane_level_of_theory)
+        with patch('arc.level.supported_ess', ['gaussian', 'molpro', 'orca']), \
+                patch('arc.main.logger.warning') as warning:
+            arc0 = self._make_arc(arkane_level_of_theory='wb97x-d3/def2-tzvp', ess_settings=runs, **levels)
+        self.assertIsNone(arc0.arkane_level_of_theory.software)
+        messages = [call.args[0] for call in warning.call_args_list if 'Using the corrections' in call.args[0]]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('Using the corrections for qchem.', messages[0])
+
+    def test_a_stated_software_is_kept(self):
+        """Test that a stated software is kept though the run lacks it"""
+        level = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'qchem'}
+        arc0 = self._make_arc(ess_settings={'orca': 'local'}, opt_level=level, sp_level=level)
+        self.assertEqual(arc0.opt_level.software, 'qchem')
+        self.assertEqual(arc0.sp_level.software, 'qchem')
+        self.assertEqual(arc0.freq_level.software, 'qchem')
+
+    def test_restart_keeps_the_software_of_the_levels(self):
+        """Test that a project saved with a software its ess_settings lack keeps it, and its scale factor"""
+        level = Level(repr='wb97x-d3/def2-tzvp')
+        self.assertEqual(level.software, 'qchem')
+        arc0 = self._make_arc(ess_settings={'orca': 'local'}, opt_level=level, freq_level=level, sp_level=level,
+                              scan_level=level, arkane_level_of_theory=level,
+                              adaptive_levels=[{'atom_range': [1, 'inf'], 'levels': {'sp': level}}])
+        restart_path = os.path.join(arc0.project_directory, 'restart.yml')
+        save_yaml_file(path=restart_path, content=arc0.as_dict())
+        restart_dict = read_yaml_file(restart_path)
+        self.assertEqual(restart_dict['opt_level']['software'], 'qchem')
+        arc1 = self._make_arc(**{key: value for key, value in restart_dict.items()
+                                 if key in ('ess_settings', 'opt_level', 'freq_level', 'sp_level', 'scan_level',
+                                            'arkane_level_of_theory', 'adaptive_levels', 'freq_scale_factor')})
+        for name in ('opt_level', 'freq_level', 'sp_level', 'scan_level', 'arkane_level_of_theory'):
+            self.assertEqual(getattr(arc1, name), level, msg=name)
+        self.assertEqual(arc1.adaptive_levels[(1, 'inf')][('sp',)], level)
+        self.assertEqual(arc1.freq_scale_factor, arc0.freq_scale_factor)
+
+    def test_restart_keeps_the_program_of_levels_saved_without_software(self):
+        """Test that the jobs of a project whose levels were saved with no software stay in the program the
+        scheduler put them in, for the main and the adaptive levels, while a fresh input gets ORCA"""
+        names = ('conformer_opt_level', 'opt_level', 'freq_level', 'sp_level', 'scan_level')
+        for program, server in (('qchem', 'server1'), ('gaussian', 'local')):
+            with self.subTest(program=program):
+                ess_settings = {program: server, 'orca': 'local'}
+                saved = Level(repr='tpss/def2-tzvp').as_dict()
+                self.assertNotIn('software', saved)
+                self.assertEqual(saved['compatible_ess'], list())
+                input_dict = dict(ess_settings=ess_settings, **{name: saved for name in names},
+                                  adaptive_levels=[{'atom_range': [1, 'inf'], 'levels': {'opt freq': saved}}])
+                for _ in range(2):
+                    path = os.path.join(self.scratch_dir, f'restart_{program}.yml')
+                    save_yaml_file(path=path, content=input_dict)
+                    arc0 = self._make_arc(**read_yaml_file(path))
+                    levels = [getattr(arc0, name) for name in names] + [arc0.adaptive_levels[(1, 'inf')][('opt', 'freq')]]
+                    for level in levels:
+                        self.assertIsNone(level.software)
+                        self.assertEqual(Scheduler.deduce_job_adapter(arc0, level=level.copy(), job_type='opt'), program)
+                    restart_dict = arc0.as_dict()
+                    input_dict = {key: restart_dict[key] for key in input_dict}
+                fresh = self._make_arc(ess_settings=ess_settings, **{name: 'tpss/def2-tzvp' for name in names})
+                for name in names:
+                    self.assertEqual(getattr(fresh, name).software, 'orca')
 
     def test_process_adaptive_levels(self):
         """Test processing the adaptive levels (YAML-friendly list-of-entries schema)"""
@@ -711,6 +885,25 @@ class TestARC(unittest.TestCase):
                        level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
                        ts_adapters=['WRONG ADAPTER', 'AutoTST', 'GCN', 'xtb_gsm'],
                        )
+
+    def test_reaction_multiplicity_from_input_dict_reaches_ts(self):
+        """Test that a reaction whose species are named by label in an input dict gets the right TS multiplicity"""
+        project_directory = os.path.join(self.scratch_dir, 'arc_test_rxn_multiplicity')
+        input_dict = {'project': 'arc_test_rxn_multiplicity',
+                      'project_directory': project_directory,
+                      'calc_freq_factor': False,
+                      'compute_thermo': False,
+                      'species': [{'label': 'R', 'smiles': '[CH2]C(C)CC'}, {'label': 'P', 'smiles': 'CC(C)[CH]C'}],
+                      'reactions': [{'label': 'R <=> P', 'reactants': ['R'], 'products': ['P']}]}
+        arc0 = ARC(**input_dict)
+        sched = Scheduler(project=arc0.project, species_list=arc0.species, rxn_list=arc0.reactions,
+                          ess_settings={'gaussian': ['local']}, project_directory=project_directory, testing=True,
+                          job_types={'conf_opt': False, 'opt': True, 'freq': True, 'sp': True, 'rotors': False,
+                                     'fine_grid': False})
+        self.assertEqual(arc0.reactions[0].multiplicity, 2)
+        ts_species = [spc for spc in sched.species_list if spc.is_ts]
+        self.assertEqual(len(ts_species), 1)
+        self.assertEqual(ts_species[0].multiplicity, 2)
 
     def test_ts_adapter_listed_in_the_family_map_is_accepted_without_a_module(self):
         """Test that a TS adapter the family map lists is accepted even when this build has no module for it.
@@ -1558,6 +1751,124 @@ class TestSpOnlyProject(unittest.TestCase):
                 self.assertEqual(len(warnings), 2 * count, warnings)
                 self.assertEqual(warnings[1:], count * [f'The level of the stored sp energy of these species is not '
                                                         f'known: {self.label}.'])
+
+
+class ReachedProcessing(Exception):
+    """Raised by a stand-in for process_arc_project() to stop a run once processing is reached."""
+
+    def __init__(self, species_dict: dict):
+        super().__init__('process_arc_project() was reached')
+        self.species_dict = species_dict
+
+
+def stop_at_processing(**kwargs) -> None:
+    """
+    Stand in for process_arc_project(), and stop the run there.
+
+    Args:
+        kwargs: The arguments ARC passes to process_arc_project().
+    """
+    raise ReachedProcessing(species_dict=kwargs['species_dict'])
+
+
+class TestProjectInfoAfterAFailedIrcCheck(unittest.TestCase):
+    """
+    Contains unit tests for saving the project info file, and reaching processing,
+    after a failed IRC check deleted the IRC endpoint species of a TS.
+    """
+
+    TS_XYZ = """N       0.91779059    0.51946178    0.00000000
+                H       1.81402049    1.03819414    0.00000000
+                H       0.00000000    0.00000000    0.00000000
+                H       0.91779059    1.22790192    0.72426890"""
+
+    def setUp(self):
+        """
+        A method that is run before each unit test.
+        """
+        self.project = 'arc_irc_check_project_info_test'
+        self.project_directory = os.path.join(tempfile.mkdtemp(), self.project)
+
+    def make_arc(self) -> ARC:
+        """
+        Create an ARC object with one species and one TS.
+
+        Returns: ARC
+            The ARC object.
+        """
+        return ARC(project=self.project,
+                   project_directory=self.project_directory,
+                   species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False),
+                            ARCSpecies(label='TS1', is_ts=True, xyz=self.TS_XYZ, multiplicity=1, charge=0,
+                                       compute_thermo=False)],
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   ess_settings={'gaussian': ['local'], 'molpro': ['local']},
+                   )
+
+    def run_a_failed_irc_check(self, **kwargs) -> Scheduler:
+        """
+        Build a real Scheduler from the arguments ARC passes, then spawn an IRC endpoint species for TS1
+        and delete it again, as a failed IRC check does.
+
+        Args:
+            kwargs: The arguments ARC passes to the Scheduler.
+
+        Returns: Scheduler
+            The Scheduler after the failed IRC check.
+        """
+        sched = Scheduler(**kwargs, testing=True)
+        for label in ['spc1', 'TS1']:
+            sched.output[label]['convergence'] = True
+        irc_spc = ARCSpecies(label='IRC_TS1_1', xyz=self.TS_XYZ, compute_thermo=False, irc_label='TS1')
+        sched.species_list.append(irc_spc)
+        sched.species_dict[irc_spc.label] = irc_spc
+        sched.initialize_output_dict(label=irc_spc.label)
+        sched.species_dict['TS1'].irc_label = irc_spc.label
+        sched.job_dict['TS1'] = dict()
+        sched.delete_all_species_jobs('TS1')
+        return sched
+
+    def test_save_project_info_file_reports_a_species_without_output_as_failed(self):
+        """Test that a species or TS without an output entry is reported as failed"""
+        arc0 = self.make_arc()
+        arc0.output = {'TS1': {'convergence': True}}
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC')],
+                          p_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True, xyz=self.TS_XYZ, multiplicity=1, charge=0)
+        arc0.reactions = [rxn]
+        arc0.save_project_info_file()
+        with open(os.path.join(self.project_directory, f'{self.project}.info'), 'r') as f:
+            txt = f.read()
+        self.assertIn('Species spc1 (Failed!)', txt)
+        self.assertIn('TS TS1 (run time', txt)
+        info = read_yaml_file(os.path.join(self.project_directory, f'{self.project}_info.yml'))
+        self.assertEqual(info['species'][0]['label'], 'spc1')
+        self.assertIs(info['species'][0]['success'], False)
+        self.assertIs(info['reactions'][0]['success'], False)
+
+    def test_a_failed_irc_check_still_reaches_processing(self):
+        """Test that a run whose IRC check failed writes its project info and reaches processing"""
+        arc0 = self.make_arc()
+        with patch('arc.main.Scheduler', side_effect=self.run_a_failed_irc_check), \
+                patch('arc.main.process_arc_project', side_effect=stop_at_processing):
+            with self.assertRaises(ReachedProcessing) as reached:
+                arc0.execute()
+        self.assertEqual(sorted(reached.exception.species_dict.keys()), ['TS1', 'spc1'])
+        self.assertEqual([spc.label for spc in arc0.species], ['spc1', 'TS1'])
+        info = read_yaml_file(os.path.join(self.project_directory, f'{self.project}_info.yml'))
+        self.assertEqual([spc['label'] for spc in info['species']], ['spc1'])
+
+    def tearDown(self):
+        """
+        A method that is run after each unit test.
+        Detach ARC's log file handler before removing the directory it writes into.
+        """
+        arc_logger = get_logger()
+        for handler in arc_logger.handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                arc_logger.removeHandler(handler)
+        shutil.rmtree(os.path.dirname(self.project_directory), ignore_errors=True)
 
 
 class TestTsAdapterFailureLines(unittest.TestCase):

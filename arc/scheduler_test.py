@@ -6080,6 +6080,22 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         job_adapter_5 = self.sched1.deduce_job_adapter(level=level_5, job_type=job_type_5)
         self.assertEqual(job_adapter_5, 'terachem')
 
+    def test_deduce_job_adapter_from_the_ess_settings(self):
+        """Test that deduce_job_adapter() and the level of a submitted job follow the programs of the run,
+        and leave a stated software"""
+        level = Level(repr='wb97x-d3/def2-tzvp')
+        level.software, level.compatible_ess = None, None
+        with patch.object(self.sched1, 'ess_settings', {'gaussian': ['local'], 'orca': ['local']}):
+            self.assertEqual(self.sched1.deduce_job_adapter(level=level, job_type='opt'), 'orca')
+            self.assertEqual(self.sched1.deduce_job_adapter(level=Level(repr='wb97x-d3/def2-tzvp'), job_type='opt'),
+                             'qchem')
+            with patch('arc.scheduler.job_factory', side_effect=InterruptedError) as factory:
+                with self.assertRaises(InterruptedError):
+                    self.sched1.run_job(label='methylamine', xyz=self.spc1.get_xyz(), job_type='opt',
+                                        level_of_theory='wb97xd3/def2-tzvp')
+        self.assertEqual(factory.call_args.kwargs['job_adapter'], 'orca')
+        self.assertEqual(str(factory.call_args.kwargs['level']), 'wb97x-d3/def2-tzvp, software: orca')
+
     def test_check_scan_job(self):
         """Test the check_scan_job() method."""
         self.job4.job_status[1]['status'] = 'done'
@@ -7683,6 +7699,46 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
         # Verify rotors convergence flag preserved as True (not blanket-reset to False).
         self.assertTrue(sched.output[ts_label]['job_types']['rotors'])
+
+    def test_deleting_a_ts_irc_species_keeps_the_shared_species_list(self):
+        """Test that cleaning up a TS's IRC species edits the species list ARC shares in place"""
+        ts_xyz = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        spc = ARCSpecies(label='NH3', smiles='N', compute_thermo=False)
+        ts_spc = ARCSpecies(label='TS_shared', is_ts=True, xyz=ts_xyz, multiplicity=1, charge=0, compute_thermo=False)
+        species = [spc, ts_spc]
+        project_directory = tempfile.mkdtemp(prefix='arc_test_shared_species_list_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='test_shared_species_list', ess_settings=self.ess_settings,
+                          species_list=species,
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=project_directory,
+                          testing=True,
+                          job_types=self.job_types1,
+                          )
+        self.assertIs(sched.species_list, species)
+        irc_spc = ARCSpecies(label='IRC_TS_shared_1', xyz=ts_xyz, compute_thermo=False, irc_label='TS_shared')
+        sched.species_list.append(irc_spc)
+        sched.species_dict[irc_spc.label] = irc_spc
+        sched.unique_species_labels.append(irc_spc.label)
+        sched.initialize_output_dict(label=irc_spc.label)
+        ts_spc.irc_label = irc_spc.label
+        sched.job_dict['TS_shared'] = dict()
+
+        sched.delete_all_species_jobs('TS_shared')
+
+        self.assertIs(sched.species_list, species)
+        self.assertEqual([s.label for s in species], ['NH3', 'TS_shared'])
+        self.assertTrue(all(s.label in sched.output for s in species))
+
+        later_spc = ARCSpecies(label='IRC_TS_shared_2', xyz=ts_xyz, compute_thermo=False, irc_label='TS_shared')
+        sched.species_list.append(later_spc)
+        self.assertIn(later_spc, species)
 
     @patch('arc.scheduler.Scheduler.run_opt_job')
     def test_switch_ts_rotors_reset(self, mock_run_opt):
@@ -9368,7 +9424,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         """The active space of a species is only what the user gives"""
         self.sched1.post_sp_actions(label='methylamine', level=Level(repr='ccsd(t)/cc-pvtz'),
                                     sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'))
-        self.assertAlmostEqual(self.spc1.e_elect, -251360.00924747565)
+        self.assertAlmostEqual(self.spc1.e_elect, -251377.4916099352)
         self.assertIsNone(self.spc1.active)
 
     def test_a_running_ccsd_job_of_an_earlier_version_is_followed_by_the_multireference_job(self):
@@ -11064,6 +11120,28 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
             self.assertIsNone(original.adaptive_lot_n_heavy)
             self.assertTrue(original.compute_thermo)
 
+    def test_duplicate_reaction_labels_are_rejected_before_adaptive_relabel(self):
+        """Test that duplicate reactions are refused when the adaptive relabel makes their labels distinct"""
+        species = [ARCSpecies(label=label, smiles=smiles, thermo_at_own_level=True)
+                   for label, smiles in [('CH4', 'C'), ('OH', '[OH]'), ('CH3', '[CH3]'), ('H2O', 'O')]]
+        rxn_1 = ARCReaction(label='CH4 + OH <=> CH3 + H2O', r_species=species[:2], p_species=species[2:])
+        rxn_2 = ARCReaction(label='CH4 + OH <=> CH3 + H2O', r_species=species[:2], p_species=species[2:])
+        project_directory = tempfile.mkdtemp(prefix='arc_test_adaptive_duplicate_labels_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        with self.assertRaises(InputError) as cm:
+            Scheduler(project='adaptive_duplicate_labels',
+                      ess_settings=self.ess_settings,
+                      species_list=species,
+                      rxn_list=[rxn_1, rxn_2],
+                      opt_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
+                      freq_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      adaptive_levels=self.adaptive_levels,
+                      project_directory=project_directory,
+                      job_types=initialize_job_types(),
+                      testing=True)
+        self.assertIn("'CH4 + OH <=> CH3 + H2O'", str(cm.exception))
+
     def test_thermo_at_own_level_default_no_copy(self):
         """Test that by default (thermo_at_own_level=False) the species itself takes the reaction-wide level, no copy"""
         r = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')]
@@ -11805,7 +11883,7 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
         self.assertEqual(get_level_name('wB97XD/def2-TZVP'), get_level_name(self.dft_level))
 
     def test_an_mrci_sp_is_announced_once(self):
-        """Test that the log tells once why an sp job is needed, although a CCSD job precedes the MRCI job"""
+        """Test that the log tells once why an MRCI sp job is needed, and that no CCSD job precedes it"""
         output = self.build_scheduler(self.pople_level).output
         output[self.label]['paths']['geo'] = self.opt_log
         with self.assertLogs('arc', level='INFO') as captured:
@@ -11815,7 +11893,7 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
                                                             xyz=parser.parse_geometry(self.opt_log),
                                                             active={'e_o': (7, 4), 'occ': [13], 'closed': [9]}))
             self.finish_sp(sched, *sched.job_dict[self.label]['sp'].values())
-        self.assertEqual([job.level.method for job in sched.job_dict[self.label]['sp'].values()], ['ccsd', 'mrci'])
+        self.assertEqual([job.level.method for job in sched.job_dict[self.label]['sp'].values()], ['mrci'])
         self.assertEqual(sum('Running an sp job for' in record.getMessage() for record in captured.records), 1)
 
     def test_the_hf_energy_of_an_h_atom_is_kept_at_a_dlpno_level(self):
@@ -13786,6 +13864,27 @@ class TestSchedulerReactionChargeBalance(unittest.TestCase):
         self.build_scheduler(rxn, species)
         self.assertEqual(rxn.charge, -1)
 
+    def test_duplicate_reaction_labels_are_rejected_by_the_scheduler(self):
+        """Test that a Scheduler built directly with two reactions sharing a label refuses them"""
+        species = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]'),
+                   ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')]
+        rxn_1 = ARCReaction(label='CH4 + OH <=> CH3 + H2O')
+        rxn_2 = ARCReaction(label='CH4 + OH <=> CH3 + H2O')
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        with self.assertRaises(InputError) as cm:
+            Scheduler(project='duplicate_labels',
+                      ess_settings={'gaussian': ['server1']},
+                      species_list=species,
+                      rxn_list=[rxn_1, rxn_2],
+                      opt_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
+                      freq_level=Level(repr='b3lyp/6-31g(d,p)'),
+                      project_directory=project_directory,
+                      job_types=initialize_job_types(),
+                      testing=True)
+        self.assertIn("'CH4 + OH <=> CH3 + H2O'", str(cm.exception))
+
     def test_a_ts_that_arc_makes_has_the_atoms_of_all_its_reactants(self):
         """A reactant that takes part twice is counted twice in the number of atoms of the TS"""
         smiles = {'HO2': 'O[O]', 'H2O2': 'OO', 'O2': '[O][O]', 'OH': '[OH]', 'H2O': 'O', 'nC3H7': '[CH2]CC',
@@ -14738,7 +14837,7 @@ class TestSpReusesOptOutput(unittest.TestCase):
     gaussian_explicit = {'method': 'ccsd(t)', 'basis': 'cc-pvtz', 'software': 'gaussian'}
     orca = {'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'def2-tzvp/c'}
     qchem = {'method': 'wb97x-d', 'basis': 'def2-tzvp', 'software': 'qchem'}
-    unresolved = ('rs2c/cc-pvtz-f12', 'caspt2/cc-pvtz-f12', 'df-lmp2/cc-pvtz-f12', 'ump2/cc-pvtz-f12')
+    unresolved = ('df-lmp2/cc-pvtz-f12', 'ump2/cc-pvtz-f12')
     ess_settings = {'gaussian': ['server1'], 'molpro': ['server2', 'server1'], 'orca': ['server1'],
                     'qchem': ['server1']}
     molpro_only_ess_settings = {'molpro': ['server2', 'server1']}
@@ -14993,7 +15092,7 @@ class TestSpReusesOptOutput(unittest.TestCase):
             for path in (readable_path, paths[0], paths[0], paths[1]):
                 sched.post_sp_actions(label='CH3', sp_path=path, level=sched.sp_level)
                 self.assertTrue(sched.output['CH3']['job_types']['sp'])
-        errors = [record.getMessage() for record in captured.records if record.levelname == 'ERROR']
+        errors = [record.getMessage() for record in captured.records if record.levelno == logging.ERROR]
         self.assertEqual(errors, [f'No electronic energy could be read for CH3 from {path}: its CCSD(T)-F12a energy '
                                   f'is missing or is not a number.' for path in paths])
         self.assertIsNone(sched.species_dict['CH3'].e_elect)

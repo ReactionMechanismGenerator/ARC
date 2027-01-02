@@ -142,6 +142,12 @@ class TestMakeRelPath(unittest.TestCase):
 class TestResolveFreqScaleFactorEntry(unittest.TestCase):
     """Tests for _resolve_freq_scale_factor_entry."""
 
+    def test_the_key_of_the_file_is_given_for_another_spelling(self):
+        """A level spelled with other hyphens than the file gets the key as it is in the file."""
+        key, source = _resolve_freq_scale_factor_entry(Level(method='wb97x-d3', basis='def2tzvp', software='qchem'))
+        self.assertEqual(key, 'wb97xd3/def2-tzvp, software: qchem')
+        self.assertIsNotNone(source)
+
     def test_none_level(self):
         self.assertEqual(_resolve_freq_scale_factor_entry(None), (None, None))
 
