@@ -2,15 +2,24 @@
 A module for checking the quality of TS-related calculations, contains helper functions for Scheduler.
 """
 
-from itertools import product
+from collections import Counter
+from collections.abc import Callable
+from functools import cache
+from itertools import chain, combinations, product
+import math
 import os
 
+import networkx as nx
 import numpy as np
 from typing import TYPE_CHECKING
 
 from arc.parser import parser
 from arc.checks.common import get_index_of_abs_largest_neg_freq, is_ts_check_exempt, record_ts_check_warning
-from arc.checks.nmd import DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement
+from arc.checks.nmd import (DEFAULT_AMPLITUDE,
+                            analyze_ts_normal_mode_displacement,
+                            find_equivalent_atoms,
+                            get_eq_formed_and_broken_bonds,
+                            )
 from arc.common import (ARC_PATH,
                         convert_list_index_0_to_1,
                         extremum_list,
@@ -20,7 +29,19 @@ from arc.common import (ARC_PATH,
                         sum_list_entries,
                         )
 from arc.imports import settings
-from arc.species.converter import check_isomorphism, check_xyz_dict, xyz_from_data, xyz_to_dmat
+from arc.species.conformers import (TS_PARTIAL_BOND_RATIO,
+                                    TS_PARTIAL_BOND_RATIO_H,
+                                    TS_STRETCHED_BOND_RATIO,
+                                    get_distance_ratio,
+                                    get_reactant_order_mismatch,
+                                    get_reaction_bonds,
+                                    )
+from arc.species.converter import (check_isomorphism,
+                                   check_xyz_dict,
+                                   order_xyz_by_atom_map,
+                                   xyz_from_data,
+                                   xyz_to_dmat,
+                                   )
 from arc.species.perceive import perceive_molecule_from_xyz
 from arc.statmech.factory import statmech_factory
 
@@ -34,6 +55,10 @@ if TYPE_CHECKING:
 logger = get_logger()
 
 MAX_IRC_FRAGMENTS_FOR_CHARGE_SEARCH = 4
+MAX_INTACT_BOND_STRETCH = 1.04
+MAX_TS_BOND_COMBINATIONS = 1000
+MAX_TS_ATOM_ORDERS = 200
+MIN_BROKEN_BOND_STRETCH = 1.06
 LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ = settings['LOWEST_MAJOR_TS_FREQ'], settings['HIGHEST_MAJOR_TS_FREQ']
 
 
@@ -400,6 +425,279 @@ def invalidate_rotors_with_both_pivots_in_a_reactive_zone(reaction: ARCReaction,
             if 'pivTS' not in rotor['invalidation_reason']:
                 rotor['invalidation_reason'] += 'Pivots participate in the TS reaction zone (code: pivTS). '
                 logger.info(f"\nNot considering rotor {key} with pivots {rotor['pivots']} in TS {reaction.ts_species.label}\n")
+
+
+def get_ts_reacting_bonds(reaction: ARCReaction,
+                          ts_xyz: dict,
+                          ) -> list[tuple[int, int]] | None:
+    """
+    Get the bonds that a reaction forms and breaks, as atom indices of a given TS geometry.
+    Bonds that only change their order are not included.
+
+    The bonds are taken from the recipe of the RMG family, applied to each set of equivalent reactant atoms,
+    or from the atom map and the atoms equivalent to the mapped ones if the recipe gives no bonds.
+    The indices of both sources refer to the concatenated reactants. If the TS has another element sequence,
+    or if a reactant bond is longer than ``TS_STRETCHED_BOND_RATIO`` times its single bond length in it, the bonds are
+    searched for in each of the orders given by ``get_reactant_orders_of_ts()``, and are only given if all of
+    the orders in which they are found lead to the same TS bonds.
+
+    Args:
+        reaction (ARCReaction): The reaction of the TS.
+        ts_xyz (dict): The TS coordinates.
+
+    Returns:
+        list[tuple[int, int]] | None: The formed and broken bonds, each a sorted tuple of 0-indexed atom indices
+                                      in the atom order of ``ts_xyz``.
+                                      ``None`` if they could not be determined with certainty for this TS geometry.
+    """
+    if not get_reactant_order_mismatch(reaction=reaction, symbols=list(ts_xyz['symbols'])) \
+            and all(get_distance_ratio(ts_xyz, *bond) <= TS_STRETCHED_BOND_RATIO
+                    for bond in reaction.get_bonds(r_bonds_only=True)[0]):
+        return get_reacting_bonds_in_reactant_order(reaction=reaction, ts_xyz=ts_xyz)
+    ts_bonds, get_sources = set(), cache(get_reacting_bond_sources)
+    for order in get_reactant_orders_of_ts(reaction=reaction, ts_xyz=ts_xyz):
+        bonds = get_reacting_bonds_in_reactant_order(reaction=reaction,
+                                                     ts_xyz=order_xyz_by_atom_map(xyz=ts_xyz, atom_map=order),
+                                                     get_sources=get_sources)
+        if bonds is not None:
+            ts_bonds.add(tuple(sorted(tuple(sorted((order[i], order[j]))) for i, j in bonds)))
+    return list(ts_bonds.pop()) if len(ts_bonds) == 1 else None
+
+
+def get_reactant_orders_of_ts(reaction: ARCReaction,
+                              ts_xyz: dict,
+                              ) -> list[list[int]]:
+    """
+    Get the ways to order the atoms of a TS geometry as the atoms of the concatenated reactants.
+
+    A graph of the TS that has the connectivity of the reactants is searched for, regardless of bond orders. All pairs
+    of atoms within ``MAX_INTACT_BOND_STRETCH`` times their single bond length are bonded in it. Each combination of
+    the other pairs within ``TS_STRETCHED_BOND_RATIO`` that completes the number of reactant bonds between
+    each two elements is tried.
+
+    Hydrogen atoms on the same heavy atom are interchangeable, only one of their permutations is given.
+
+    Args:
+        reaction (ARCReaction): The reaction of the TS.
+        ts_xyz (dict): The TS coordinates.
+
+    Returns:
+        list[list[int]]: The atom orders. Entry ``i`` of an order is the index in ``ts_xyz`` of reactant atom ``i``.
+                         Empty if there are none, or if there are more than ``MAX_TS_ATOM_ORDERS`` orders or
+                         ``MAX_TS_BOND_COMBINATIONS`` combinations.
+    """
+    reactants = reaction.get_reactants_and_products(return_copies=False)[0]
+    if any(reactant.mol is None for reactant in reactants):
+        return list()
+    ts_symbols = ts_xyz['symbols']
+    r_symbols = [atom.element.symbol for reactant in reactants for atom in reactant.mol.atoms]
+    if Counter(ts_symbols) != Counter(r_symbols):
+        return list()
+
+    def get_elements(symbols: list[str] | tuple[str, ...], bond: tuple[int, int]) -> tuple[str, ...]:
+        """Get the sorted elements of a pair of atoms."""
+        return tuple(sorted(symbols[i] for i in bond))
+
+    r_bonds = reaction.get_bonds(r_bonds_only=True)[0]
+    ratios = {bond: get_distance_ratio(ts_xyz, *bond) for bond in combinations(range(len(ts_symbols)), 2)}
+    intact_bonds = [bond for bond, ratio in ratios.items() if ratio <= MAX_INTACT_BOND_STRETCH]
+    missing = Counter(get_elements(r_symbols, bond) for bond in r_bonds)
+    missing.subtract(get_elements(ts_symbols, bond) for bond in intact_bonds)
+    partial_bonds = {elements: list() for elements in missing}
+    for bond, ratio in ratios.items():
+        if MAX_INTACT_BOND_STRETCH < ratio <= TS_STRETCHED_BOND_RATIO and get_elements(ts_symbols, bond) in missing:
+            partial_bonds[get_elements(ts_symbols, bond)].append(bond)
+    if any(count < 0 for count in missing.values()) \
+            or math.prod(math.comb(len(partial_bonds[elements]), count)
+                         for elements, count in missing.items()) > MAX_TS_BOND_COMBINATIONS:
+        return list()
+    r_graph, orders = get_heavy_atom_graph(symbols=r_symbols, bonds=r_bonds), list()
+    for added_bonds in product(*(combinations(partial_bonds[elements], count) for elements, count in missing.items())):
+        ts_graph = get_heavy_atom_graph(symbols=ts_symbols, bonds=intact_bonds + list(chain(*added_bonds)))
+        matcher = nx.isomorphism.GraphMatcher(
+            r_graph, ts_graph, node_match=lambda r_node, ts_node: r_node['symbol'] == ts_node['symbol']
+            and len(r_node['hydrogens']) == len(ts_node['hydrogens']))
+        for mapping in matcher.isomorphisms_iter():
+            if len(orders) == MAX_TS_ATOM_ORDERS:
+                return list()
+            order = [0] * len(r_symbols)
+            for r_index, ts_index in mapping.items():
+                order[r_index] = ts_index
+                for r_hydrogen, ts_hydrogen in zip(r_graph.nodes[r_index]['hydrogens'],
+                                                   ts_graph.nodes[ts_index]['hydrogens']):
+                    order[r_hydrogen] = ts_hydrogen
+            orders.append(order)
+    return orders
+
+
+def get_heavy_atom_graph(symbols: list[str] | tuple[str, ...],
+                         bonds: list[tuple[int, int]],
+                         ) -> nx.Graph:
+    """
+    Get a connectivity graph in which a hydrogen atom with a single bond, to a heavy atom, is listed on that atom.
+    Other hydrogen atoms are nodes.
+
+    Args:
+        symbols (list[str] | tuple[str, ...]): The element symbols.
+        bonds (list[tuple[int, int]]): The bonds, as 0-indexed atom indices.
+
+    Returns:
+        nx.Graph: The graph. Nodes are atom indices with a ``symbol`` and a list of their ``hydrogens``.
+    """
+    graph = nx.Graph()
+    for i, symbol in enumerate(symbols):
+        graph.add_node(i, symbol=symbol, hydrogens=list())
+    graph.add_edges_from(bonds)
+    parents = {i: next(iter(graph[i])) for i, symbol in enumerate(symbols) if symbol == 'H' and graph.degree[i] == 1}
+    for i, parent in parents.items():
+        if symbols[parent] != 'H':
+            graph.nodes[parent]['hydrogens'].append(i)
+            graph.remove_node(i)
+    return graph
+
+
+def get_reacting_bond_sources(reaction: ARCReaction,
+                              ) -> tuple[list[tuple[list[tuple[int, int]], list[tuple[int, int]]]],
+                                         list[list[int]]] | None:
+    """
+    Get the sets of bonds that a reaction may form and break, regardless of a TS geometry.
+
+    Args:
+        reaction (ARCReaction): The reaction.
+
+    Returns:
+        tuple[list[tuple[list[tuple[int, int]], list[tuple[int, int]]]], list[list[int]]] | None:
+            The formed and broken bonds of each set of atoms that the recipe of the RMG family applies to, and an
+            empty list. If the recipe gives no bonds, the formed and broken bonds of the atom map as a single set, and
+            the lists of equivalent reactant atoms. ``None`` if the bonds could not be determined.
+    """
+    recipe_bonds = [bonds[:2] for bonds in (reaction.get_reactive_bonds_from_family(product_dict=product_dict)
+                                            for product_dict in reaction.product_dicts or list()) if bonds is not None]
+    if recipe_bonds:
+        return recipe_bonds, list()
+    formed_bonds, broken_bonds, failure = get_reaction_bonds(reaction)
+    if failure:
+        logger.debug(f'Could not find the reacting bonds of reaction {reaction}: {failure}')
+        return None
+    return [(formed_bonds, broken_bonds)], find_equivalent_atoms(reaction=reaction)[0]
+
+
+def get_reacting_bonds_in_reactant_order(reaction: ARCReaction,
+                                         ts_xyz: dict,
+                                         get_sources: Callable = get_reacting_bond_sources,
+                                         ) -> list[tuple[int, int]] | None:
+    """
+    Get the bonds that a reaction forms and breaks in a TS geometry that is in the atom order of the reactants.
+    See ``get_ts_reacting_bonds()`` for the sources of the bonds.
+    A set of bonds is only used if the TS geometry shows the same reaction:
+
+    - The stretched reactant bonds are exactly the broken bonds. See ``get_stretched_reactant_bonds()``.
+    - No other pair of atoms, except for two atoms bonded to the same atom, is partially bonded or is relatively
+      closer than a formed or broken bond.
+    - A formed or broken bond is relatively shorter than any other such pair, bonded to the same atom or not, that
+      shares one of its atoms.
+    - All of the formed and broken bonds are within ``TS_STRETCHED_BOND_RATIO`` times their single bond length.
+      Therefore, no bonds are given for a loose TS with a longer formed or broken bond.
+
+    Args:
+        reaction (ARCReaction): The reaction of the TS.
+        ts_xyz (dict): The TS coordinates, in the atom order of the reactants.
+        get_sources (Callable, optional): The function that gives the bonds and the equivalent atoms of the reaction.
+                                          See ``get_reacting_bond_sources()``.
+
+    Returns:
+        list[tuple[int, int]] | None: The formed and broken bonds, each a sorted tuple of 0-indexed atom indices.
+                                      ``None`` if they could not be determined with certainty for this TS geometry.
+    """
+    symbols = ts_xyz['symbols']
+    stretched_bonds = get_stretched_reactant_bonds(reaction=reaction, ts_xyz=ts_xyz)
+    if stretched_bonds is None:
+        return None
+    reactant_bonds = set(reaction.get_bonds(r_bonds_only=True)[0])
+    ratios = {(i, j): get_distance_ratio(ts_xyz, i, j)
+              for i in range(len(symbols)) for j in range(i + 1, len(symbols))}
+    close_pairs = {pair for pair, ratio in ratios.items()
+                   if ratio <= TS_STRETCHED_BOND_RATIO and pair not in reactant_bonds}
+
+    def fits_ts(formed: set[tuple[int, int]], broken: set[tuple[int, int]]) -> bool:
+        """
+        Check whether the TS geometry shows the given formed and broken bonds and no other ones.
+
+        Args:
+            formed (set[tuple[int, int]]): The formed bonds.
+            broken (set[tuple[int, int]]): The broken bonds.
+
+        Returns:
+            bool: Whether the bonds agree with the TS geometry.
+        """
+        if not formed | broken or broken != stretched_bonds or not formed <= close_pairs \
+                or any(ratios[bond] > TS_STRETCHED_BOND_RATIO for bond in broken):
+            return False
+        if any(ratios[pair] <= ratios[bond] for bond in formed | broken for pair in close_pairs - formed
+               if set(pair) & set(bond)):
+            return False
+        neighbors = {i: set() for i in range(len(symbols))}
+        for i, j in reactant_bonds | formed:
+            neighbors[i].add(j)
+            neighbors[j].add(i)
+        longest = max(ratios[bond] for bond in formed | broken)
+        return not any(ratios[(i, j)] <= max(longest, TS_PARTIAL_BOND_RATIO_H if 'H' in (symbols[i], symbols[j])
+                                             else TS_PARTIAL_BOND_RATIO)
+                       for i, j in close_pairs - formed if not neighbors[i] & neighbors[j])
+
+    sources = get_sources(reaction)
+    if sources is None:
+        return None
+    candidates, equivalent_atoms = sources
+    if equivalent_atoms:
+        formed_bonds, broken_bonds = candidates[0]
+        nearby_atoms = set(chain(*formed_bonds, *broken_bonds, *close_pairs, *stretched_bonds))
+        candidates = [bonds[:2] for bonds in get_eq_formed_and_broken_bonds(
+            formed_bonds=formed_bonds, broken_bonds=broken_bonds, changed_bonds=list(),
+            r_eq_atoms=[[atom for atom in atoms if atom in nearby_atoms] for atoms in equivalent_atoms])]
+    fitting_bonds = {tuple(sorted(formed | broken)) for formed, broken
+                     in ((set(tuple(sorted(bond)) for bond in formed), set(tuple(sorted(bond)) for bond in broken))
+                         for formed, broken in candidates) if fits_ts(formed=formed, broken=broken)}
+    return list(fitting_bonds.pop()) if len(fitting_bonds) == 1 else None
+
+
+def get_stretched_reactant_bonds(reaction: ARCReaction,
+                                 ts_xyz: dict,
+                                 ) -> set[tuple[int, int]] | None:
+    """
+    Get the reactant bonds that are stretched in a TS geometry.
+
+    The stretch of a bond is its length in the TS relative to its length in the reactant or to its single bond length,
+    whichever gives the smaller stretch. The length in the reactant is only considered if the reactant has an optimized
+    or an initial geometry, conformers are not used. A bond is stretched from ``MIN_BROKEN_BOND_STRETCH``
+    and intact up to ``MAX_INTACT_BOND_STRETCH``.
+
+    Args:
+        reaction (ARCReaction): The reaction of the TS.
+        ts_xyz (dict): The TS coordinates, in the atom order of the reactants.
+
+    Returns:
+        set[tuple[int, int]] | None: The stretched bonds, each a sorted tuple of 0-indexed atom indices.
+                                     ``None`` if a bond is neither clearly stretched nor clearly intact, or if a
+                                     reactant geometry does not agree with the bonds of the reactant.
+    """
+    references = list()
+    for reactant in reaction.get_reactants_and_products(return_copies=False)[0]:
+        references.extend([(reactant.final_xyz or reactant.initial_xyz, len(references))] * len(reactant.mol.atoms))
+    stretched_bonds = set()
+    for i, j in reaction.get_bonds(r_bonds_only=True)[0]:
+        stretch = get_distance_ratio(ts_xyz, i, j)
+        reactant_xyz, offset = references[i]
+        if reactant_xyz:
+            reference_ratio = get_distance_ratio(reactant_xyz, i - offset, j - offset)
+            if reference_ratio > TS_STRETCHED_BOND_RATIO:
+                return None
+            stretch = min(stretch, stretch / reference_ratio)
+        if stretch >= MIN_BROKEN_BOND_STRETCH:
+            stretched_bonds.add((i, j))
+        elif stretch > MAX_INTACT_BOND_STRETCH:
+            return None
+    return stretched_bonds
 
 
 def get_rxn_zone_atom_indices(reaction: ARCReaction,

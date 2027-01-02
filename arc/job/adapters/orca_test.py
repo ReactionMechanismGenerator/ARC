@@ -13,7 +13,8 @@ import tempfile
 import unittest
 import unittest.mock
 
-from arc.common import ARC_TESTING_PATH
+from arc.checks.ts_test import H2O_NC3H7_TS_XYZ
+from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
 from arc.exceptions import InputError
 from arc.job.adapter import JobTypeEnum
 from arc.job.adapters.gaussian import GaussianAdapter
@@ -26,6 +27,7 @@ from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
                                    _format_orca_basis_token,
                                    _format_orca_method,
                                    )
+from arc.job.factory import job_factory
 from arc.level import Level
 from arc.parser.parser import parse_active_space
 from arc.settings.settings import input_filenames, output_filenames
@@ -1283,9 +1285,12 @@ H       0.14300000   -1.20300000   -0.88100000"""
              xyz: str | None = None,
              is_ts: bool = False,
              adapter: type = OrcaAdapter,
+             constraints: list | None = None,
+             multiplicity: int | None = None,
              ):
         """Build a testing scan job of the requested adapter over the requested torsions."""
-        species = ARCSpecies(label='HOOH', xyz=xyz if xyz is not None else self.xyz, is_ts=is_ts)
+        species = ARCSpecies(label='HOOH', xyz=xyz if xyz is not None else self.xyz, is_ts=is_ts,
+                             multiplicity=multiplicity)
         return adapter(execution_type='queue',
                        job_type='scan',
                        level=Level(method='b3lyp', basis='def2tzvp'),
@@ -1294,6 +1299,7 @@ H       0.14300000   -1.20300000   -0.88100000"""
                        species=[species],
                        torsions=torsions if torsions is not None else [self.torsion],
                        args={'trsh': {'scan_res': scan_res}},
+                       constraints=constraints,
                        testing=True,
                        )
 
@@ -1446,6 +1452,68 @@ end
         content = self._input_file(self._job(is_ts=True))
         self.assertIn('!OptTs', content)
         self.assertIn('D 0 1 2 3 = 92.8, 452.8, 46', content)
+
+    def test_a_transition_state_scan_without_constraints(self):
+        """Test that the scan of a TS with no constraints differs from a non-TS scan only in its job type"""
+        for torsions, xyz in [(None, None), (self.ethanol_torsions, self.ethanol_xyz)]:
+            content = self._input_file(self._job(torsions=torsions, xyz=xyz))
+            ts_content = self._input_file(self._job(torsions=torsions, xyz=xyz, is_ts=True))
+            self.assertNotIn('Constraints', ts_content)
+            self.assertEqual(ts_content, content.replace('!Opt \n', '!OptTs \n'))
+
+    def test_a_transition_state_scan_with_constraints(self):
+        """Test the input file of a TS scan that holds the reacting bonds"""
+        job = self._job(torsions=[[1, 3, 4, 5]], xyz=H2O_NC3H7_TS_XYZ, is_ts=True, multiplicity=2,
+                        constraints=[([1, 2], 1.3838), ([2, 4], 1.1851)])
+        content = self._input_file(job)
+        self.assertIn('\n!Opt \n', content)
+        self.assertNotIn('OptTs', content)
+        self.assertEqual(content[content.index('%geom'):], """%geom
+Constraints
+{ B 0 1 C }
+{ B 1 3 C }
+end
+Scan
+D 1 3 4 5 = -62.4, 297.6, 46
+end
+end
+
+""")
+
+    def test_constraints_with_several_torsions(self):
+        """Test that constraints of any type are written once ahead of all of the scanned torsions"""
+        job = self._job(torsions=self.ethanol_torsions, xyz=self.ethanol_xyz, is_ts=True,
+                        constraints=[([1, 2], 1.5), ([1, 2, 3], 109.5), ([6, 1, 2, 8], 60.0)])
+        content = self._input_file(job)
+        lines = content[content.index('%geom'):].rstrip('\n').split('\n')
+        self.assertEqual(lines[:7], ['%geom', 'Constraints', '{ B 0 1 C }', '{ A 0 1 2 C }', '{ D 5 0 1 7 C }',
+                                     'end', 'Scan'])
+        self.assertEqual(lines[7:9], self._scan_lines(content))
+        self.assertEqual(lines[9:], ['end', 'end'])
+
+    def test_the_constraints_survive_the_restart_file(self):
+        """Test that a job restored from a saved dictionary holds and writes the same constraints"""
+        constraints = [([1, 2], 1.3838083744049072), ([2, 4], 1.1851308345794678)]
+        job = self._job(torsions=[[1, 3, 4, 5]], xyz=H2O_NC3H7_TS_XYZ, is_ts=True, multiplicity=2,
+                        constraints=constraints)
+        content = self._input_file(job)
+        path = os.path.join(self.scratch_dir, 'job.yml')
+        save_yaml_file(path=path, content=job.as_dict())
+        job_dict = read_yaml_file(path)
+        for key in ['species_labels', 'restricted_used']:
+            job_dict.pop(key, None)
+        restored_job = job_factory(**job_dict, species=job.species, testing=True)
+        self.assertEqual(restored_job.constraints, constraints)
+        restored_content = self._input_file(restored_job)
+        self.assertIn('\n!Opt \n', restored_content)
+        self.assertEqual(restored_content[restored_content.index('%geom'):], content[content.index('%geom'):])
+
+    def test_the_constraints_are_logged(self):
+        """Test that the message of a submitted scan job reports the constraints"""
+        job = self._job(is_ts=True, constraints=[([1, 2], 1.3838), ([2, 4], 1.1851)])
+        with self.assertLogs(level='INFO') as logs:
+            job._log_job_execution()
+        self.assertIn("(constraints: ['B [1, 2] 1.38', 'B [2, 4] 1.19'])", '\n'.join(logs.output))
 
     def test_the_orca_scan_samples_the_gaussian_angles(self):
         """Test that the scan visits the angles the Gaussian adapter renders for the same torsion"""

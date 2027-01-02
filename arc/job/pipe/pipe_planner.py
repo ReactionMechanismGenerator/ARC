@@ -334,7 +334,8 @@ class PipePlanner:
             build_tasks_fn=lambda adapter: build_rotor_scan_1d_tasks(
                 self.sched.species_dict[label], label, rotor_indices,
                 self._level_dict(level), adapter, self._memory_mb,
-                scan_res=scan_res),
+                scan_res=scan_res,
+                constraints=self.sched.get_scan_constraints(label=label, job_adapter=adapter)),
             log_msg=f'Routing {len(rotor_indices)} 1D rotor scans for {label} to pipe mode',
         )
         return set(rotor_indices) if submitted else set()

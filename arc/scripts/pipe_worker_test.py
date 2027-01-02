@@ -531,6 +531,12 @@ class TestFamilyExtraKwargs(unittest.TestCase):
         kwargs = _get_family_extra_kwargs(self._rotor_spec({'torsions': [[2, 0, 1, 5]], 'rotor_index': 0}))
         self.assertNotIn('args', kwargs)
 
+    def test_rotor_scan_forwards_constraints(self):
+        payload = {'torsions': [[2, 0, 1, 5]], 'rotor_index': 0}
+        self.assertNotIn('constraints', _get_family_extra_kwargs(self._rotor_spec(payload)))
+        kwargs = _get_family_extra_kwargs(self._rotor_spec({**payload, 'constraints': [[[1, 2], 1.38]]}))
+        self.assertEqual(kwargs['constraints'], [[[1, 2], 1.38]])
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

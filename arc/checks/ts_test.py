@@ -5,8 +5,10 @@
 This module contains unit tests for the arc.checks.ts module
 """
 
+import itertools
 import unittest
 import os
+import random
 import shutil
 import tempfile
 from unittest.mock import Mock, patch
@@ -20,8 +22,47 @@ from arc.job.factory import job_factory
 from arc.level import Level
 from arc.parser.parser import parse_normal_mode_displacement, parse_geometry
 from arc.reaction import ARCReaction
-from arc.species.converter import xyz_from_data
+from arc.species.converter import str_to_xyz, xyz_from_data
 from arc.species.species import ARCSpecies, TSGuess
+from arc.species.vectors import calculate_distance
+
+H2O_NC3H7_TS_XYZ = """O       0.11321300   -2.10741300   -0.09880700
+H      -0.03326000   -0.90284900    0.56639700
+H       1.06285800   -2.04132100   -0.27460200
+C      -0.01820500    0.19066500    1.02305400
+C      -0.62063600    1.13962800    0.01283000
+C       0.17113200    1.20739000   -1.28632700
+H      -0.59388700    0.09066000    1.94346300
+H       1.02699100    0.40614000    1.25241500
+H      -0.67800400    2.13733600    0.46394600
+H      -1.65109800    0.84052000   -0.19619800
+H       0.20512500    0.22652600   -1.76513300
+H       1.19954000    1.53033800   -1.10415800
+H      -0.27790900    1.90976500   -1.99024100"""
+
+C3H6_CH3_TS_XYZ = """C      -0.15503000   -1.03972200   -0.00989200
+C      -1.93599600    0.29958000   -0.52237900
+C       1.75879400    0.58151500    0.18103100
+C       0.71025900   -0.32126500    0.74093900
+H      -0.82086600   -1.75575000    0.45458300
+H       0.01883000   -1.16684900   -1.07261700
+H      -2.52087200   -0.38362600   -1.12601400
+H      -1.44170100    1.10729600   -1.04594500
+H      -2.32129700    0.52806700    0.46232100
+H       2.74163000    0.36374000    0.60789700
+H       1.82956500    0.48448300   -0.90375100
+H       1.54197700    1.62977800    0.41231800
+H       0.59470700   -0.32704500    1.82140800"""
+
+
+def get_reordered_bonds(bonds: list[tuple[int, int]], order: list[int]) -> list[tuple[int, int]]:
+    """Return the indices of bonds after their atoms are listed in the given order."""
+    return sorted(tuple(sorted(order.index(i) for i in bond)) for bond in bonds)
+
+
+def reorder_xyz(xyz: dict, order: list[int]) -> dict:
+    """Return coordinates with their atoms listed in the given order of 0-indexed atoms."""
+    return {key: tuple(values[index] for index in order) for key, values in xyz.items()}
 
 
 class TestTSChecks(unittest.TestCase):
@@ -865,6 +906,293 @@ class TestTSChecks(unittest.TestCase):
                          'Torsion lies in the TS reactive ring (code: reactive ring). '
                          'Pivots participate in the TS reaction zone (code: pivTS). ')
         self.assertEqual(self.rxn_2a.ts_species.rotors_dict[1]['success'], False)
+
+    def get_h2o_nc3h7_reaction(self, reverse: bool = False) -> ARCReaction:
+        """Get the H2O + n-C3H7 reaction, or its reverse."""
+        wells = [[ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='nC3H7', smiles='[CH2]CC')],
+                 [ARCSpecies(label='C3H8', smiles='CCC'), ARCSpecies(label='OH', smiles='[OH]')]]
+        if reverse:
+            wells.reverse()
+        return ARCReaction(r_species=wells[0], p_species=wells[1])
+
+    def get_c3h6_ch3_reaction(self) -> ARCReaction:
+        """Get the C3H6 + CH3 addition reaction."""
+        return ARCReaction(r_species=[ARCSpecies(label='C3H6', smiles='C=CC'), ARCSpecies(label='CH3', smiles='[CH3]')],
+                           p_species=[ARCSpecies(label='sC4H9', smiles='C[CH]CC')])
+
+    def test_get_ts_reacting_bonds(self):
+        """Test that the formed and broken bonds are given in the atom order of the TS"""
+        xyz = str_to_xyz(H2O_NC3H7_TS_XYZ)
+        rxn = self.get_h2o_nc3h7_reaction()
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), [(0, 1), (1, 3)])
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=self.rxn_8, ts_xyz=self.rxn_8.ts_species.get_xyz()),
+                         [(0, 5), (1, 5)])
+
+    def test_get_ts_reacting_bonds_without_a_reactant_geometry(self):
+        """Test that the single bond lengths are used for a reactant that has no coordinates"""
+        rxn = self.get_h2o_nc3h7_reaction()
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        with patch.object(ARCSpecies, 'get_xyz', return_value=None):
+            self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=str_to_xyz(H2O_NC3H7_TS_XYZ)),
+                             [(0, 1), (1, 3)])
+
+    def test_get_ts_reacting_bonds_of_equivalent_atoms(self):
+        """Test that the reacting atom among equivalent ones is the one that reacts in the TS"""
+        xyz = str_to_xyz(H2O_NC3H7_TS_XYZ)
+        rxn = self.get_h2o_nc3h7_reaction()
+        swapped = reorder_xyz(xyz, [0, 2, 1] + list(range(3, 13)))
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=swapped), [(0, 2), (2, 3)])
+        rxn = self.get_h2o_nc3h7_reaction(reverse=True)
+        for order, expected_bonds in [([3, 4, 5, 1, 6, 7, 8, 9, 10, 11, 12, 0, 2], [(0, 3), (3, 11)]),
+                                      ([3, 4, 5, 6, 1, 7, 8, 9, 10, 11, 12, 0, 2], [(0, 4), (4, 11)]),
+                                      ([5, 4, 3, 10, 11, 12, 8, 9, 6, 1, 7, 0, 2], [(2, 9), (9, 11)])]:
+            with self.subTest(order=order):
+                self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=reorder_xyz(xyz, order)),
+                                 expected_bonds)
+
+    def test_get_ts_reacting_bonds_from_the_atom_map(self):
+        """Test that the atom map is used for a reaction with no family, and that its failure is tolerated"""
+        xyz = str_to_xyz(H2O_NC3H7_TS_XYZ)
+        rxn = self.get_h2o_nc3h7_reaction()
+        self.assertIsNotNone(rxn.atom_map)
+        rxn.product_dicts = list()
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), [(0, 1), (1, 3)])
+        with patch.object(ARCReaction, 'get_formed_and_broken_bonds', side_effect=ReactionError('no atom map')):
+            self.assertIsNone(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz))
+
+    def test_get_ts_reacting_bonds_remembers_a_failure(self):
+        """Test that the bonds of a reaction that could not be determined are only tried once"""
+        xyz = str_to_xyz(H2O_NC3H7_TS_XYZ)
+        rxn = self.get_h2o_nc3h7_reaction()
+        rxn.product_dicts = list()
+        with patch.object(ARCReaction, 'get_formed_and_broken_bonds', side_effect=ReactionError('no map')) as get_bonds:
+            for _ in range(3):
+                self.assertIsNone(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz))
+        get_bonds.assert_called_once()
+
+    def test_get_ts_reacting_bonds_of_more_than_two_bonds(self):
+        """Test that the three reacting bonds of an HO2 elimination are given, and that none are for another saddle"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5O2', smiles='CCO[O]')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HO2', smiles='O[O]')])
+        for file_name, expected_bonds in [('TS_C2H5O2_HO2_elimination.log', [(0, 5), (1, 2), (3, 5)]),
+                                          ('TS_C2H5O2_HO2_elimination_wrong_saddle.log', None)]:
+            with self.subTest(file_name=file_name):
+                xyz = parse_geometry(os.path.join(ARC_TESTING_PATH, 'freq', file_name))
+                self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), expected_bonds)
+                order = [7, 3, 0, 8, 5, 2, 6, 1, 4]
+                self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=reorder_xyz(xyz, order)),
+                                 get_reordered_bonds(expected_bonds, order) if expected_bonds else None)
+
+    def test_get_ts_reacting_bonds_of_early_and_late_ts(self):
+        """Test that a broken bond that is only slightly stretched in the TS is recognized"""
+        for path, reactants, products, order, expected_bonds in [
+            ('freq/TS_CH4_OH.log', ['C', '[OH]'], ['[CH3]', 'O'], range(7), [(0, 1), (1, 5)]),
+            ('freq/HO2+N2H4_H2O2+N2H3_freq.out', ['O[O]', 'NN'], ['OO', 'N[NH]'], [1, 0, 2, 3, 4, 5, 6, 7, 8],
+             [(1, 7), (4, 7)]),
+            ('freq/TS_NH3+H=NH2+H2.out', ['N', '[H]'], ['[NH2]', '[H][H]'], range(5), [(0, 3), (3, 4)]),
+            ('composite/TS1_composite_695.out', ['NCC', '[H]'], ['NC[CH2]', '[H][H]'], range(11), [(2, 7), (7, 10)]),
+        ]:
+            with self.subTest(path=path):
+                rxn = ARCReaction(r_species=[ARCSpecies(label=f'r{i}', smiles=s) for i, s in enumerate(reactants)],
+                                  p_species=[ARCSpecies(label=f'p{i}', smiles=s) for i, s in enumerate(products)])
+                xyz = reorder_xyz(parse_geometry(os.path.join(ARC_TESTING_PATH, path)), order)
+                self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), expected_bonds)
+
+    def get_stretched_xyz(self, species: ARCSpecies, bond: tuple[int, int], length: float) -> dict:
+        """Get the coordinates of a species with one acyclic bond stretched to the given length."""
+        xyz = species.get_xyz()
+        atoms, moving = species.mol.atoms, {bond[1]}
+        while True:
+            added = {atoms.index(neighbor) for i in moving for neighbor in atoms[i].bonds} - moving - {bond[0]}
+            if not added:
+                break
+            moving |= added
+        coords = np.array(xyz['coords'])
+        vector = coords[bond[1]] - coords[bond[0]]
+        coords[sorted(moving)] += vector * (length / calculate_distance(xyz['coords'], list(bond)) - 1)
+        return xyz_from_data(coords=coords, symbols=xyz['symbols'])
+
+    def test_get_ts_reacting_bonds_of_a_dissociation(self):
+        """Test that the bond that is stretched is given among equivalent ones, and none for another channel"""
+        for reactant, products, equivalent_bonds, other_bonds, length in [
+            ('CC(C)(C)[O]', ['CC(C)=O', '[CH3]'], [(0, 1), (1, 2), (1, 3)], [(1, 4), (0, 5)], 2.1),
+            ('CC(C)[O]', ['CC=O', '[CH3]'], [(0, 1), (1, 2)], [(1, 3), (1, 7)], 2.1),
+            ('CC(C)(C)[CH2]', ['CC(C)=C', '[CH3]'], [(0, 1), (1, 2), (1, 3)], [(1, 4), (0, 5)], 2.2),
+            ('C[O]', ['C=O', '[H]'], [(0, 2), (0, 3), (0, 4)], [(0, 1)], 1.65),
+        ]:
+            species = ARCSpecies(label='R', smiles=reactant)
+            rxn = ARCReaction(r_species=[species],
+                              p_species=[ARCSpecies(label=f'P{i}', smiles=s) for i, s in enumerate(products)])
+            for bond in equivalent_bonds + other_bonds:
+                with self.subTest(reactant=reactant, bond=bond):
+                    bonds = ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=self.get_stretched_xyz(species, bond, length))
+                    self.assertEqual(bonds, [bond] if bond in equivalent_bonds else None)
+            with self.subTest(reactant=reactant, bond='none'):
+                self.assertIsNone(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=species.get_xyz()))
+
+    def test_get_ts_reacting_bonds_of_another_reaction(self):
+        """Test that the bonds of a TS in which another hydrogen shift takes place are not given"""
+        xyz = reorder_xyz(parse_geometry(os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7', 'TS5.log')),
+                          [2, 1, 0, 9, 8, 6, 3, 5, 4, 7])
+        for reactant, product in [('C[CH]C', '[CH2]CC'), ('[CH2]CC', 'C[CH]C')]:
+            with self.subTest(reactant=reactant, product=product):
+                rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles=reactant)],
+                                  p_species=[ARCSpecies(label='P', smiles=product)])
+                self.assertIsNone(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz))
+
+    def test_get_stretched_reactant_bonds(self):
+        """Test that reactant bonds are classified as stretched or intact, and that a bond in between is ambiguous"""
+        species = ARCSpecies(label='iC3H7O', smiles='CC(C)[O]')
+        rxn = ARCReaction(r_species=[species], p_species=[ARCSpecies(label='CH3CHO', smiles='CC=O'),
+                                                          ARCSpecies(label='CH3', smiles='[CH3]')])
+        for length, expected_bonds in [(1.54, set()), (1.62, None), (1.70, {(0, 1)}), (2.10, {(0, 1)})]:
+            with self.subTest(length=length):
+                xyz = self.get_stretched_xyz(species, (0, 1), length)
+                self.assertEqual(ts.get_stretched_reactant_bonds(reaction=rxn, ts_xyz=xyz), expected_bonds)
+
+    def test_get_ts_reacting_bonds_of_another_atom_order(self):
+        """Test that the bonds are given in the atom order of a TS that is not in the atom order of the reactants"""
+        xyz = str_to_xyz(H2O_NC3H7_TS_XYZ)
+        rng = random.Random(0)
+        orders = [[0, 1, 2, 4, 3] + list(range(5, 13)), list(range(3, 13)) + [0, 1, 2]]
+        orders.extend(rng.sample(range(13), 13) for _ in range(4))
+        for reverse in [False, True]:
+            rxn = self.get_h2o_nc3h7_reaction(reverse=reverse)
+            for order in orders:
+                with self.subTest(reverse=reverse, order=order):
+                    self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=reorder_xyz(xyz, order)),
+                                     get_reordered_bonds([(0, 1), (1, 3)], order))
+
+    def test_get_ts_reacting_bonds_of_an_addition(self):
+        """Test the forming bond of an addition TS with its heavy atoms first, and in the order of the reactants"""
+        xyz = str_to_xyz(C3H6_CH3_TS_XYZ)
+        rxn = self.get_c3h6_ch3_reaction()
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), [(0, 1)])
+        reactant_order = [0, 3, 2, 4, 5, 12, 9, 10, 11, 1, 6, 7, 8]
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=reorder_xyz(xyz, reactant_order)), [(0, 9)])
+
+    def get_methyl_addition_xyz(self, smiles: str, atom: int, distance: float) -> dict:
+        """Get the coordinates of a planar molecule followed by a CH3 radical at a given distance above an atom."""
+        xyz = ARCSpecies(label='unsaturated', smiles=smiles).get_xyz()
+        methyl = ARCSpecies(label='CH3', smiles='[CH3]').get_xyz()
+        coords, methyl_coords = np.array(xyz['coords']), np.array(methyl['coords'])
+        normal = np.cross(coords[0] - coords[1], coords[2] - coords[1])
+        normal /= np.linalg.norm(normal)
+        methyl_normal = np.cross(methyl_coords[2] - methyl_coords[1], methyl_coords[3] - methyl_coords[1])
+        methyl_normal /= np.linalg.norm(methyl_normal)
+        x_axis = (coords[0] - coords[1]) / np.linalg.norm(coords[0] - coords[1])
+        methyl_x_axis = (methyl_coords[1] - methyl_coords[0]) / np.linalg.norm(methyl_coords[1] - methyl_coords[0])
+        rotation = np.array([x_axis, np.cross(normal, x_axis), normal]).T \
+            @ np.array([methyl_x_axis, np.cross(methyl_normal, methyl_x_axis), methyl_normal])
+        methyl_coords = (methyl_coords - methyl_coords[0]) @ rotation.T
+        return xyz_from_data(coords=np.vstack([coords, methyl_coords + coords[atom] + distance * normal]),
+                             symbols=xyz['symbols'] + methyl['symbols'])
+
+    def test_get_ts_reacting_bonds_of_a_competing_contact(self):
+        """Test that a CH3 addition or elimination bond is not given if the CH3 is closer to the neighboring atom"""
+        for unsaturated, adduct, distances, reacting_atom in [('C=CC', 'C[CH]CC', (1.9, 2.0, 2.1), 0),
+                                                              ('C=CC', '[CH2]C(C)C', (1.9, 2.0, 2.1), 1),
+                                                              ('C=O', 'CC[O]', (1.9, 2.0), 0),
+                                                              ('C=O', 'CO[CH2]', (1.9, 2.0), 1)]:
+            wells = [[ARCSpecies(label='unsaturated', smiles=unsaturated), ARCSpecies(label='CH3', smiles='[CH3]')],
+                     [ARCSpecies(label='adduct', smiles=adduct)]]
+            carbon = len(wells[0][0].mol.atoms)
+            addition = ARCReaction(r_species=wells[0], p_species=wells[1])
+            elimination = ARCReaction(r_species=wells[1], p_species=wells[0])
+            orders = [list(range(carbon + 4)), list(range(carbon + 4))[::-1],
+                      random.Random(0).sample(range(carbon + 4), carbon + 4)]
+            for atom, distance, order in itertools.product((0, 1), distances, orders):
+                xyz = reorder_xyz(self.get_methyl_addition_xyz(unsaturated, atom, distance), order)
+                expected_bonds = get_reordered_bonds([(atom, carbon)], order) if atom == reacting_atom else None
+                for direction, rxn in [('addition', addition), ('elimination', elimination)]:
+                    with self.subTest(adduct=adduct, atom=atom, distance=distance, order=order, direction=direction):
+                        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), expected_bonds)
+
+    def test_get_ts_reacting_bonds_of_a_remote_contact(self):
+        """Test that the bond is not given if two atoms that do not take part in it are relatively closer"""
+        xyz = str_to_xyz(C3H6_CH3_TS_XYZ)
+        coords = np.array(xyz['coords'])
+        axis = (coords[1] - coords[0]) / np.linalg.norm(coords[1] - coords[0])
+        coords[[1, 6, 7, 8]] += axis * (2.42 - np.linalg.norm(coords[1] - coords[0]))
+        normal = coords[5] - coords[0] - np.dot(coords[5] - coords[0], axis) * axis
+        normal /= np.linalg.norm(normal)
+        addition = self.get_c3h6_ch3_reaction()
+        elimination = ARCReaction(r_species=addition.p_species, p_species=addition.r_species)
+        for hydrogen_distance, expected_bonds in [(None, [(0, 1)]), (1.14, None)]:
+            if hydrogen_distance is not None:
+                shift = (2.42 - hydrogen_distance) / 2
+                height = np.sqrt(1.09 ** 2 - shift ** 2)
+                coords[5] = coords[0] + shift * axis + height * normal
+                coords[7] = coords[1] - shift * axis + height * normal
+            ts_xyz = xyz_from_data(coords=coords, symbols=xyz['symbols'])
+            for direction, rxn in [('addition', addition), ('elimination', elimination)]:
+                with self.subTest(hydrogen_distance=hydrogen_distance, direction=direction):
+                    self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=ts_xyz), expected_bonds)
+
+    def test_get_ts_reacting_bonds_does_not_use_a_cheap_conformer(self):
+        """Test that the bonds do not change once force field conformers of the reactants are generated"""
+        xyz = str_to_xyz("""O 0.00 0.00 0.00
+                            H 1.04 0.00 0.00
+                            O 2.34 0.00 0.00
+                            H 2.64 0.92 0.00""")
+        rxn = ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='O', smiles='[O]')])
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), [(0, 1), (1, 2)])
+        for reactant in rxn.r_species:
+            reactant.get_cheap_conformer()
+            self.assertIsNotNone(reactant.cheap_conformer)
+        self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), [(0, 1), (1, 2)])
+
+    def test_get_ts_reacting_bonds_determines_the_sources_once(self):
+        """Test that the bonds and equivalent atoms of the reaction are determined once for all of the atom orders"""
+        xyz = str_to_xyz(H2O_NC3H7_TS_XYZ)
+        rxn = self.get_h2o_nc3h7_reaction(reverse=True)
+        self.assertIsNotNone(rxn.atom_map)
+        rxn.product_dicts = list()
+        self.assertGreater(len(ts.get_reactant_orders_of_ts(reaction=rxn, ts_xyz=xyz)), 1)
+        with patch('arc.checks.ts.get_reaction_bonds', wraps=ts.get_reaction_bonds) as get_bonds, \
+                patch('arc.checks.ts.find_equivalent_atoms', wraps=ts.find_equivalent_atoms) as find_atoms:
+            self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), [(0, 1), (1, 3)])
+        get_bonds.assert_called_once()
+        find_atoms.assert_called_once()
+
+    def test_get_ts_reacting_bonds_of_disagreeing_orders(self):
+        """Test that no bonds are given if different atom orders lead to different bonds"""
+        xyz = reorder_xyz(str_to_xyz(H2O_NC3H7_TS_XYZ), list(range(3, 13)) + [0, 1, 2])
+        rxn = self.get_h2o_nc3h7_reaction()
+        orders = [list(range(13)), [1, 0] + list(range(2, 13))]
+        with patch('arc.checks.ts.get_reactant_orders_of_ts', return_value=orders):
+            for bonds, expected_bonds in [([[(0, 1)], [(0, 1)]], [(0, 1)]), ([[(0, 2)], None], [(0, 2)]),
+                                          ([[(0, 2)], [(0, 2)]], None), ([None, None], None)]:
+                with self.subTest(bonds=bonds), \
+                        patch('arc.checks.ts.get_reacting_bonds_in_reactant_order', side_effect=bonds):
+                    self.assertEqual(ts.get_ts_reacting_bonds(reaction=rxn, ts_xyz=xyz), expected_bonds)
+
+    def test_get_reactant_orders_of_ts(self):
+        """Test that the atom orders restore the elements of the reactants, and that their number is limited"""
+        xyz = reorder_xyz(str_to_xyz(H2O_NC3H7_TS_XYZ), list(range(13))[::-1])
+        for reverse, count, symbols in [(False, 1, 'OHHCCCHHHHHHH'), (True, 2, 'CCCHHHHHHHHOH')]:
+            with self.subTest(reverse=reverse):
+                rxn = self.get_h2o_nc3h7_reaction(reverse=reverse)
+                orders = ts.get_reactant_orders_of_ts(reaction=rxn, ts_xyz=xyz)
+                self.assertEqual(len(orders), count)
+                for order in orders:
+                    self.assertEqual(sorted(order), list(range(13)))
+                    self.assertEqual(''.join(xyz['symbols'][i] for i in order), symbols)
+                with patch('arc.checks.ts.MAX_TS_ATOM_ORDERS', count - 1):
+                    self.assertEqual(ts.get_reactant_orders_of_ts(reaction=rxn, ts_xyz=xyz), list())
+                with patch('arc.checks.ts.MAX_TS_BOND_COMBINATIONS', 0):
+                    self.assertEqual(ts.get_reactant_orders_of_ts(reaction=rxn, ts_xyz=xyz), list())
+        self.assertEqual(ts.get_reactant_orders_of_ts(reaction=self.get_c3h6_ch3_reaction(), ts_xyz=xyz), list())
+
+    def test_get_heavy_atom_graph(self):
+        """Test that only hydrogen atoms with a single bond to a heavy atom are listed on that atom"""
+        graph = ts.get_heavy_atom_graph(symbols=['O', 'H', 'H', 'H', 'H', 'H', 'C', 'H'],
+                                        bonds=[(0, 1), (0, 2), (2, 6), (3, 4), (6, 7)])
+        self.assertEqual(sorted(graph.nodes), [0, 2, 3, 4, 5, 6])
+        self.assertEqual(graph.nodes[0]['hydrogens'], [1])
+        self.assertEqual(graph.nodes[6]['hydrogens'], [7])
+        self.assertEqual(sorted(tuple(sorted(edge)) for edge in graph.edges), [(0, 2), (2, 6), (3, 4)])
 
     def test_get_rxn_zone_atom_indices(self):
         """Test the get_rxn_zone_atom_indices() function."""

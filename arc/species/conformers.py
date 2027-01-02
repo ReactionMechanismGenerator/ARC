@@ -41,6 +41,7 @@ import sys
 import time
 import weakref
 from itertools import product
+from typing import TYPE_CHECKING
 
 from openbabel import openbabel as ob
 from openbabel import pybel as pyb
@@ -62,6 +63,9 @@ from arc.molecule.resonance import generate_resonance_structures_safely
 import arc.plotter
 from arc.species import converter, vectors
 from arc.species.perceive import perceive_molecule_from_xyz
+
+if TYPE_CHECKING:
+    from arc.reaction import ARCReaction
 
 
 logger = get_logger()
@@ -1776,6 +1780,73 @@ def find_internal_rotors(mol):
     return rotors
 
 
+def get_distance_ratio(xyz: dict,
+                       i: int,
+                       j: int,
+                       ) -> float:
+    """
+    Get the distance between two atoms relative to their single bond length.
+
+    Args:
+        xyz (dict): The coordinates.
+        i (int): The 0-indexed first atom.
+        j (int): The 0-indexed second atom.
+
+    Returns:
+        float: The distance divided by the single bond length of the two elements.
+    """
+    return vectors.calculate_distance(xyz['coords'], [i, j]) \
+        / get_single_bond_length(xyz['symbols'][i], xyz['symbols'][j])
+
+
+def get_reactant_order_mismatch(reaction: 'ARCReaction',
+                                symbols: list[str],
+                                ) -> str:
+    """
+    Get the reason why a TS cannot be in the atom order of the reactants, judged by its element sequence.
+
+    Args:
+        reaction (ARCReaction): The reaction of the TS.
+        symbols (list[str]): The element symbols of the TS atoms.
+
+    Returns:
+        str: The reason, an empty string if the element sequences are the same.
+    """
+    reactants = reaction.get_reactants_and_products(return_copies=False)[0]
+    if any(spc.mol is None for spc in reactants):
+        return 'a reactant has no 2D graph'
+    if [atom.element.symbol for spc in reactants for atom in spc.mol.atoms] != symbols:
+        return 'the TS is not in the atom order of the reactants'
+    return ''
+
+
+def get_reaction_bonds(reaction: 'ARCReaction',
+                       ) -> tuple[list[tuple[int, int]] | None, list[tuple[int, int]] | None, str]:
+    """
+    Get the bonds that a reaction forms and breaks. A reaction whose bonds could not be determined
+    is not tried again until a reactant or product geometry changes.
+
+    Args:
+        reaction (ARCReaction): The reaction.
+
+    Returns:
+        tuple[list[tuple[int, int]] | None, list[tuple[int, int]] | None, str]:
+            The formed bonds and the broken bonds, ``None`` if they could not be determined;
+            and the reason why they could not be determined, an empty string if they were.
+    """
+    geometries = tuple(str(spc.get_xyz(generate=False)) for spc in reaction.r_species + reaction.p_species)
+    failure = REACTION_BOND_FAILURES.get(reaction)
+    if failure is not None and failure[0] == geometries:
+        return None, None, failure[1]
+    try:
+        formed_bonds, broken_bonds = reaction.get_formed_and_broken_bonds()
+    except (ReactionError, AttributeError, IndexError, KeyError, TypeError, ValueError) as e:
+        reason = f'the reaction bonds could not be determined ({type(e).__name__}: {e})'
+        REACTION_BOND_FAILURES[reaction] = (geometries, reason)
+        return None, None, reason
+    return formed_bonds, broken_bonds, ''
+
+
 def get_ts_bonds(mol: Molecule | None,
                  xyz: dict | None = None,
                  reaction: 'ARCReaction | None' = None,
@@ -1819,46 +1890,23 @@ def get_ts_bonds(mol: Molecule | None,
     graph_bonds, named_bonds = set(bonds), set()
     symbols = list(xyz['symbols']) if xyz is not None else [atom.element.symbol for atom in mol.atoms]
 
-    def distance_ratio(i: int, j: int) -> float:
-        """
-        Get the distance between two TS atoms relative to their single bond length.
-
-        Args:
-            i (int): The 0-indexed first atom.
-            j (int): The 0-indexed second atom.
-
-        Returns:
-            float: The distance divided by the single bond length of the two elements.
-        """
-        return vectors.calculate_distance(xyz['coords'], [i, j]) / get_single_bond_length(symbols[i], symbols[j])
-
     sources = list()
     if reaction is None:
         reasons.append('no reaction')
     else:
-        reactants = reaction.get_reactants_and_products(return_copies=False)[0]
-        if any(spc.mol is None for spc in reactants):
-            reasons.append('a reactant has no 2D graph')
-        elif [atom.element.symbol for spc in reactants for atom in spc.mol.atoms] != symbols:
-            reasons.append('the TS is not in the atom order of the reactants')
+        mismatch = get_reactant_order_mismatch(reaction=reaction, symbols=symbols)
+        if mismatch:
+            reasons.append(mismatch)
         else:
-            geometries = tuple(str(spc.get_xyz(generate=False)) for spc in reaction.r_species + reaction.p_species)
-            failure = REACTION_BOND_FAILURES.get(reaction)
-            formed_bonds, broken_bonds = None, None
-            if failure is not None and failure[0] == geometries:
-                reasons.append(failure[1])
+            formed_bonds, broken_bonds, failure = get_reaction_bonds(reaction)
+            if failure:
+                reasons.append(failure)
             else:
-                try:
-                    formed_bonds, broken_bonds = reaction.get_formed_and_broken_bonds()
-                except (ReactionError, AttributeError, IndexError, KeyError, TypeError, ValueError) as e:
-                    reasons.append(f'the reaction bonds could not be determined ({type(e).__name__}: {e})')
-                    REACTION_BOND_FAILURES[reaction] = (geometries, reasons[-1])
-            if formed_bonds is not None:
                 r_bonds = {tuple(sorted(bond)) for bond in reaction.get_bonds(r_bonds_only=True)[0]}
                 broken_bonds = {tuple(sorted(bond)) for bond in broken_bonds}
                 mol_bonds = set(bonds)
                 stretched_bonds = sorted(bond for bond in r_bonds - broken_bonds
-                                         if (distance_ratio(*bond) > TS_STRETCHED_BOND_RATIO if xyz is not None
+                                         if (get_distance_ratio(xyz, *bond) > TS_STRETCHED_BOND_RATIO if xyz is not None
                                              else bond not in mol_bonds))
                 if stretched_bonds:
                     reasons.append(f'the TS is not in the atom order of the reactants (reactant bonds '
@@ -1867,18 +1915,18 @@ def get_ts_bonds(mol: Molecule | None,
                     named_bonds = {tuple(sorted(bond)) for bond in formed_bonds} | broken_bonds
                     bonds |= r_bonds - broken_bonds
                     bonds |= {tuple(sorted(bond)) for bond in set(formed_bonds) | broken_bonds
-                              if xyz is None or distance_ratio(*bond) <= TS_STRETCHED_BOND_RATIO}
+                              if xyz is None or get_distance_ratio(xyz, *bond) <= TS_STRETCHED_BOND_RATIO}
                     sources.append('reaction')
     dropped = list()
     if xyz is None:
         reasons.append('no TS geometry')
     else:
         geometry_bonds = {(i, j) for i in range(len(symbols)) for j in range(i + 1, len(symbols))
-                          if distance_ratio(i, j) <= (TS_PARTIAL_BOND_RATIO_H if 'H' in (symbols[i], symbols[j])
+                          if get_distance_ratio(xyz, i, j) <= (TS_PARTIAL_BOND_RATIO_H if 'H' in (symbols[i], symbols[j])
                                                       else TS_PARTIAL_BOND_RATIO)}
-        dropped = [(i, j, vectors.calculate_distance(xyz['coords'], [i, j]), distance_ratio(i, j))
+        dropped = [(i, j, vectors.calculate_distance(xyz['coords'], [i, j]), get_distance_ratio(xyz, i, j))
                    for i, j in sorted(graph_bonds - named_bonds)
-                   if distance_ratio(i, j) > TS_CONTRADICTED_BOND_RATIO]
+                   if get_distance_ratio(xyz, i, j) > TS_CONTRADICTED_BOND_RATIO]
         bonds -= {(i, j) for i, j, _, _ in dropped}
         bonds |= geometry_bonds
         sources.append('geometry')

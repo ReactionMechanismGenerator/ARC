@@ -871,6 +871,7 @@ def _ingest_rotor_scan_1d(run_id, pipe_root, spec, state, species_dict, label):
                        f'rotor_index={rotor_index} not found in rotors_dict for species "{label}", skipping.')
         return
     species.rotors_dict[rotor_index]['scan_path'] = output_file
+    species.rotors_dict[rotor_index]['scan_software'] = spec.engine
 
 # ===========================================================================
 # Routing helpers
@@ -1124,7 +1125,8 @@ def rotor_scan_1d_task_id(label: str, rotor_index: int) -> str:
 
 def build_rotor_scan_1d_tasks(species, label: str, rotor_indices: list[int],
                               level_dict: dict, job_adapter: str,
-                              memory_mb: int, scan_res: float | None = None) -> list[TaskSpec]:
+                              memory_mb: int, scan_res: float | None = None,
+                              constraints: list[tuple[list[int], float]] | None = None) -> list[TaskSpec]:
     """
     Build TaskSpec objects for 1D rotor scan tasks.
 
@@ -1132,6 +1134,7 @@ def build_rotor_scan_1d_tasks(species, label: str, rotor_indices: list[int],
     task's payload so the worker runs the resolution ARC intended rather than re-reading whatever
     ``rotor_scan_resolution`` the worker node's settings happen to hold. When ``scan_res`` is
     ``None`` the payload omits it and the worker falls back to its own settings default.
+    The ``constraints`` are applied to all of the scans, and are omitted from the payload if there are none.
     """
     cores = default_job_settings.get('job_cpu_cores', 8)
     species_dict_payload = species.as_dict()
@@ -1148,6 +1151,8 @@ def build_rotor_scan_1d_tasks(species, label: str, rotor_indices: list[int],
         }
         if scan_res is not None:
             input_payload['scan_res'] = scan_res
+        if constraints:
+            input_payload['constraints'] = constraints
         task_id = rotor_scan_1d_task_id(label, ri)
         tasks.append(TaskSpec(
             task_id=task_id,

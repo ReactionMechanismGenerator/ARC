@@ -4601,6 +4601,19 @@ class TestScanConstraintDispatch(unittest.TestCase):
         orca.assert_called_once_with(self.SCAN_LOG)
         gauss.assert_not_called()
 
+    def test_constraints_of_an_orca_scan_log(self):
+        from arc.output import _parse_scan_constraints
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        scan_path = os.path.join(project_directory, 'input.log')
+        with open(scan_path, 'w') as f:
+            f.write('| 27> %geom\n| 28> Constraints\n| 29> { B 0 1 C }\n| 30> { B 3 1 C }\n| 31> end\n'
+                    '| 32> Scan\n| 33> D 1 3 4 5 = -62.4, 297.6, 46\n| 34> end\n| 35> end\n')
+        result = _parse_scan_constraints(self._rotor(scan_software='orca', scan_path=scan_path), project_directory)
+        self.assertEqual([(constraint['coordinate_type'], constraint['atom_indices'], constraint['index_base'],
+                           constraint['target_value']) for constraint in result],
+                         [('distance', [0, 1], 0, None), ('distance', [3, 1], 0, None)])
+
     def test_missing_software_falls_back_to_gaussian(self):
         # Empty / missing ``scan_software`` preserves the historical
         # behavior: try Gaussian (the only software with ModRedundant
