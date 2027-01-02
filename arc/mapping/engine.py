@@ -1775,28 +1775,33 @@ def make_bond_changes(rxn: ARCReaction, r_cuts: list[ARCSpecies], r_label_dict: 
 
 def update_xyz(species: list[ARCSpecies]) -> list[ARCSpecies]:
     """
-    A helper function, updates the xyz values of each species after cutting. This is important, since the
-    scission sometimes scrambles the Molecule object, and updating the xyz makes up for that.
+    Copy scissored species, keeping each one's own geometry. A geometry is generated from the 2D graph
+    for a species that has none, or whose element symbols do not match the atom order of its ``mol``.
 
     Args:
-        species (list[ARCSpecies]): the scission products that needs to be updated.
+        species (list[ARCSpecies]): The scission products.
 
     Returns:
-        list[ARCSpecies]: A newly generated copies of the ARCSpecies, with updated xyz.
+        list[ARCSpecies]: New copies of the species, each with an xyz that follows the atom order of its ``mol``.
+        The ``final_xyz`` of a copy is ``None`` if no geometry could be generated.
     """
     new = list()
     for spc in species:
         new_spc = ARCSpecies(label="copy", mol=spc.mol.copy(deep=True))
-        xyz_1, xyz_2 = None, None
-        try:
-            xyz_1 = new_spc.get_xyz()
-        except (ConformerError, InputError, TypeError, ValueError):
-            pass
-        try:
-            xyz_2 = spc.get_xyz()
-        except (ConformerError, InputError, TypeError, ValueError):
-            pass
-        new_spc.final_xyz = xyz_1 or xyz_2
+        xyz = spc.get_xyz(generate=False)
+        if xyz is not None and xyz['symbols'] != tuple(atom.element.symbol for atom in new_spc.mol.atoms):
+            logger.warning(f'The xyz of species {spc.label} does not follow the atom order of its 2D graph, '
+                           f'generating a new geometry for atom mapping.')
+            xyz = None
+        if xyz is None:
+            reason = 'no geometry was returned'
+            try:
+                xyz = new_spc.get_xyz()
+            except (ConformerError, InputError, TypeError, ValueError) as e:
+                reason = str(e)
+            if xyz is None:
+                logger.warning(f'Could not generate a geometry for species {spc.label}: {reason}')
+        new_spc.final_xyz = xyz.copy() if xyz is not None else None
         new.append(new_spc)
     return new
 

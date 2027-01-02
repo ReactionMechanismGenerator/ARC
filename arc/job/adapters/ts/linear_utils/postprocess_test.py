@@ -43,6 +43,7 @@ from arc.job.adapters.ts.linear_utils.postprocess import (
     validate_ts_guess,
 )
 from arc.species import ARCSpecies
+from arc.species.vectors import calculate_angle
 
 
 def _ethanol_species():
@@ -1274,11 +1275,9 @@ class TestOrientDonorHAwayFromAcceptor(unittest.TestCase):
         self.assertGreaterEqual(len(donor_hs), 2)
         h_mig = donor_hs[0]
 
-        # Place donor at origin, acceptor along +x, and the other two
-        # donor H's on the +x side (inward — the bad initial state).
         coords = list(map(list, xyz['coords']))
         coords[donor] = [0.0, 0.0, 0.0]
-        coords[o_idx] = [3.0, 0.0, 0.0]
+        coords[o_idx] = [1.0, 2.83, 0.0]
         # Backbone neighbor of donor (non-H, non-acceptor): the other C.
         backbone = None
         for nb in sp.mol.atoms[donor].bonds:
@@ -1289,7 +1288,7 @@ class TestOrientDonorHAwayFromAcceptor(unittest.TestCase):
         self.assertIsNotNone(backbone)
         coords[backbone] = [-1.54, 0.0, 0.0]
         # Migrating H pointing at the acceptor.
-        coords[h_mig] = [1.0, 0.3, 0.0]
+        coords[h_mig] = [0.36, 1.03, 0.0]
         # Inward donor H's.
         coords[donor_hs[1]] = [0.60, 0.85, 0.0]
         if len(donor_hs) > 2:
@@ -1297,8 +1296,6 @@ class TestOrientDonorHAwayFromAcceptor(unittest.TestCase):
         bad = {**xyz, 'coords': tuple(tuple(row) for row in coords)}
 
         out = _orient_donor_h_away_from_acceptor(bad, sp.mol, forming_bonds=[(h_mig, o_idx)], migrating_hs={h_mig})
-        # All non-migrating donor H's should now have a non-positive
-        # x-projection (no longer pointing inward toward +x acceptor).
         d_pos = np.array(out['coords'][donor])
         a_pos = np.array(out['coords'][o_idx])
         axis = a_pos - d_pos
@@ -1306,6 +1303,8 @@ class TestOrientDonorHAwayFromAcceptor(unittest.TestCase):
             v = np.array(out['coords'][hi]) - d_pos
             # cos θ between the H-vector and donor→acceptor axis.
             self.assertLessEqual(float(np.dot(v, axis)), 1e-6)
+        for hi in donor_hs[1:]:
+            self.assertAlmostEqual(calculate_angle(out, [backbone, donor, hi]), 109.47, places=1)
 
 
 class TestPostprocessGroupShift(unittest.TestCase):
