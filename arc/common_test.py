@@ -394,6 +394,14 @@ class TestCommon(unittest.TestCase):
         """Test that format_table() renders a column with an empty multi-line header and no rows"""
         self.assertEqual(common.format_table(headers=[()], rows=[]), [''])
 
+    def test_normalize_name(self):
+        """Test the normalize_name function"""
+        self.assertEqual(common.normalize_name('DLPNO-CCSD(T)-F12'), 'dlpnoccsd(t)f12')
+        self.assertEqual(common.normalize_name('ccpvtz f12'), 'ccpvtzf12')
+        self.assertEqual(common.normalize_name('wB97X-D3'), common.normalize_name('wb97xd3'))
+        self.assertEqual(common.normalize_name('def2-TZVP'), 'def2tzvp')
+        self.assertIsNone(common.normalize_name(None))
+
     def test_check_ess_settings(self):
         """Test the check_ess_settings function"""
         server_names = list(servers.keys())

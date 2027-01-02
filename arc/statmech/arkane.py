@@ -15,7 +15,7 @@ from mako.template import Template
 
 import arc.plotter as plotter
 from arc.checks.common import get_imaginary_freqs, get_ts_validation_comment
-from arc.common import ARC_PATH, get_logger, is_str_float, read_yaml_file
+from arc.common import ARC_PATH, get_logger, is_str_float, normalize_name as _normalize_name, read_yaml_file
 from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
 from arc.molecule.converter import to_rdkit_mol
@@ -1522,21 +1522,6 @@ def get_qm_corrections_files(rmg_db_path: str | None = None) -> list[str]:
     return existing
 
 
-def _normalize_name(name: str | None) -> str | None:
-    """
-    Normalize a method or basis name for comparison:
-      - lowercase
-      - remove hyphens and spaces
-
-    Examples:
-        "DLPNO-CCSD(T)-F12" -> "dlpnoccsd(t)f12"
-        "cc-pVTZ-F12"       -> "ccpvtzf12"
-    """
-    if name is None:
-        return None
-    return name.replace('-', '').replace(' ', '').lower()
-
-
 def _split_method_year(method_norm: str) -> tuple:
     """
     Split a normalized method into (base_method, year).
@@ -2097,6 +2082,11 @@ def get_arkane_model_chemistry(sp_level: Level,
     )
 
 
+MISSING_CORRECTIONS_ADVICE = ('\nUse an sp_level for which the RMG database has corrections for its software, '
+                              'or state an arkane_level_of_theory that has them and corresponds to the sp_level, '
+                              'or set compute_thermo to False.')
+
+
 def check_arkane_aec(sp_level: Level, raise_error: bool = False) -> bool:
     """
     Check that Arkane has AEC for the given sp level of theory (no BAC check).
@@ -2121,7 +2111,7 @@ def check_arkane_aec(sp_level: Level, raise_error: bool = False) -> bool:
         _warn_no_match(sp_level, qm_corr_files, AEC_SECTION_START, AEC_SECTION_END, label="AEC")
         if raise_error:
             raise ValueError(f'Arkane has no atom energy corrections (AEC) for {_level_to_str(sp_level)}.'
-                             f'{_startup_remedy_note(sp_level)}')
+                             f'{_startup_remedy_note(sp_level) or MISSING_CORRECTIONS_ADVICE}')
     return best_aec_key is not None
 
 
@@ -2197,7 +2187,7 @@ def check_arkane_bacs(sp_level: Level,
                 f"for {repr_level}.{year_note}"
             )
         if raise_error:
-            raise ValueError(mssg)
+            raise ValueError(mssg if _startup_remedy_note(sp_level) else f'{mssg}{MISSING_CORRECTIONS_ADVICE}')
         else:
             logger.warning(mssg)
     else:
