@@ -6,6 +6,7 @@ When transitioning to Python 3, use
 
 import contextlib
 import datetime
+import errno
 import os
 import re
 import shutil
@@ -16,14 +17,16 @@ import time
 from collections.abc import Callable
 
 from arc.common import get_logger
-from arc.exceptions import QueueQueryError, SettingsError
+from arc.exceptions import QueueQueryError, ServerError
 from arc.imports import settings
 from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
-from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout, submission_cap_reached
+from arc.job.ssh import (SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout, get_canonical_cluster_soft,
+                         submission_cap_reached)
 
 
 logger = get_logger()
 
+TRANSIENT_SPAWN_ERRNOS = frozenset({errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE})
 SUBMISSION_CAP_REACHED = 'cap_reached'
 
 servers, check_status_command, submit_command, submit_filenames, delete_command, output_filenames = \
@@ -42,8 +45,14 @@ def execute_command(command: str | list[str],
     Execute a command.
 
     Notes:
-        If ``no_fail`` is ``True``, then a warning is logged and ``False`` is returned
+        If ``no_fail`` is ``True``, then a warning is logged and ``None`` values are returned
         so that the calling function can debug the situation.
+
+        A non-zero exit status is not treated as an error, and is only reported to callers
+        that request ``return_exit_status``.
+
+        A failure to spawn a process for the command, e.g., when the machine cannot allocate
+        memory or has no free process slots, is retried with an escalating delay, unless ``timeout`` is given.
 
     Args:
         command (str | list[str]): An array of string commands to send.
@@ -56,6 +65,9 @@ def execute_command(command: str | list[str],
 
     Raises:
         TimeoutError: If the command ran longer than ``timeout`` seconds.
+        ServerError: If a process for the command could not be spawned in ``max_times_to_try`` attempts
+                     and ``no_fail`` is ``False``.
+        OSError: If a process for the command could not be spawned and ``timeout`` is given.
 
     Returns: tuple[list, list] | tuple[list, list, int]:
         - A list of lines of standard output stream.
@@ -66,38 +78,40 @@ def execute_command(command: str | list[str],
     if not isinstance(command, list):
         command = [command]
     command = [' && '.join(command)]
-    i, max_times_to_try = 1, 30
+    i, max_times_to_try = 1, 10
     sleep_time = 60  # Seconds
-    while i < max_times_to_try:
+    while i <= max_times_to_try:
         try:
             if timeout is None:
                 completed_process = subprocess.run(command, shell=shell, capture_output=True, executable=executable)
             else:
                 completed_process = run_with_timeout(command, shell=shell, executable=executable, timeout=timeout)
-            if return_exit_status:
-                return (_format_stdout(completed_process.stdout), _format_stdout(completed_process.stderr),
-                        completed_process.returncode)
-            return _format_stdout(completed_process.stdout), _format_stdout(completed_process.stderr)
-        except subprocess.CalledProcessError as e:
-            error = e  # Store the error so we can raise a SettingsError if needed.
-            if no_fail:
-                _output_command_error_message(command, e, logger.warning)
-                return (None, None, None) if return_exit_status else (None, None)
-            else:
-                _output_command_error_message(command, e, logger.error)
-                logger.error(f'ARC is sleeping for {sleep_time * i} seconds before retrying.\nPlease check whether '
-                             f'this is a server issue by executing the command manually on the server.')
-                logger.info('ZZZZZ..... ZZZZZ.....')
-                time.sleep(sleep_time * i)  # In seconds
-                i += 1
-    # If unsuccessful:
-    raise SettingsError(f'The command "{command}" is erroneous, got: \n{error}'
-                        f'\nThis maybe either a server issue or the command is wrong.'
-                        f'\nTo check if this is a server issue, please run the command on server and restart ARC.'
-                        f'\nTo correct the command, modify settings.py'
-                        f'\nTips: use "which" command to locate cluster software commands on server.'
-                        f'\nExample: type "which sbatch" on a server running Slurm to find the correct '
-                        f'sbatch path required in the submit_command dictionary.')
+        except OSError as e:
+            if e.errno not in TRANSIENT_SPAWN_ERRNOS or timeout is not None:
+                raise
+            error = e
+            _output_command_error_message(command, e, logger.error)
+            if i == max_times_to_try:
+                break
+            logger.error(f'ARC could not spawn a process for the above command (attempt {i} of {max_times_to_try}), '
+                         f'and is sleeping for {sleep_time * i} seconds before retrying.')
+            logger.info('ZZZZZ..... ZZZZZ.....')
+            time.sleep(sleep_time * i)
+            i += 1
+            continue
+        stdout, stderr = _format_stdout(completed_process.stdout), _format_stdout(completed_process.stderr)
+        if return_exit_status:
+            return stdout, stderr, completed_process.returncode
+        return stdout, stderr
+    message = (f'Could not spawn a process for the command "{command}" in {max_times_to_try} attempts, got:\n{error}'
+               f'\nThe machine could not allocate the resources required for another process, which usually means '
+               f'that too many processes are running on it concurrently, or that it ran out of memory.'
+               f'\nRun fewer concurrent ARC instances or incore jobs on this machine, or use a machine with more '
+               f'memory.')
+    if no_fail:
+        logger.warning(message)
+        return (None, None, None) if return_exit_status else (None, None)
+    raise ServerError(message)
 
 
 def run_with_timeout(command: list[str],
@@ -171,27 +185,22 @@ def run_with_timeout(command: list[str],
 
 
 def _output_command_error_message(command: list[str],
-                                  error: subprocess.CalledProcessError,
+                                  error: OSError,
                                   logging_func,
                                   ) -> None:
     """
-    Formats and logs the error message returned from a command at the desired logging level
+    Formats and logs an error raised while trying to run a command at the desired logging level
 
     Args:
         command (list[str]): The command that threw the error.
-        error (subprocess.CalledProcessError): The exception caught by python from subprocess.
+        error (OSError): The exception raised when trying to run the command.
         logging_func: ``logging.warning`` or ``logging.error`` as a function object.
     """
     logging_func('The server command is erroneous.')
-    logging_func(f'Tried to submit the following command:\n{command}')
-    logging_func('And got the following status (cmd, message, output, return code)')
-    logging_func(error.cmd)
-    logger.info('\n')
+    logging_func(f'Tried to run the following command:\n{command}')
+    logging_func(f'And got the following error (errno, message, file): '
+                 f'{error.errno}, {error.strerror}, {error.filename}')
     logging_func(error)
-    logger.info('\n')
-    logging_func(error.output)
-    logger.info('\n')
-    logging_func(error.returncode)
 
 
 def _format_stdout(stdout: bytes) -> list[str]:
@@ -242,7 +251,7 @@ def check_job_status(job_id: int) -> str:
         QueueQueryError: If the queue status command keeps failing, so the job's status is unknown.
     """
     server = 'local'
-    cmd = check_status_command[servers[server]['cluster_soft']]
+    cmd = check_status_command[get_canonical_cluster_soft(server)]
     stdout = run_queue_query(lambda: execute_command(cmd, return_exit_status=True,
                                                      timeout=configured_queue_query_timeout()),
                              server=server)
@@ -253,7 +262,7 @@ def delete_job(job_id: int | str):
     """
     Deletes a running job.
     """
-    cmd = f"{delete_command[servers['local']['cluster_soft']]} {job_id}"
+    cmd = f"{delete_command[get_canonical_cluster_soft('local')]} {job_id}"
     success = not bool(execute_command(cmd, no_fail=True)[1])
     if not success:
         logger.warning(f'Detected possible error when trying to delete job {job_id}. Checking to see if the job is '
@@ -288,21 +297,18 @@ def check_running_jobs_ids(missing_command_reads_empty: bool = True,
     Returns:
         list[str]: List of job IDs.
     """
-    cluster_soft = servers['local']['cluster_soft'].lower()
-    if cluster_soft == 'local':
+    if servers['local']['cluster_soft'].strip().lower() == 'local':
         # This machine has no queueing system, so there are no queue job IDs to report.
         # Jobs here run in-core (e.g., PySCF) or as a local pipe worker pool.
         return list()
-    if cluster_soft not in ['slurm', 'oge', 'sge', 'pbs', 'htcondor']:
-        raise ValueError(f"Server cluster software {servers['local']['cluster_soft']} is not supported.")
-    cmd = check_status_command[servers['local']['cluster_soft']]
+    canonical_cluster_soft = get_canonical_cluster_soft('local')
+    cmd = check_status_command[canonical_cluster_soft]
     stdout = run_queue_query(lambda: execute_command(cmd, return_exit_status=True,
                                                      timeout=configured_queue_query_timeout()),
                              server='local',
                              missing_command_reads_empty=missing_command_reads_empty,
                              on_missing_command=on_missing_command)
-    running_job_ids = parse_running_jobs_ids(stdout, cluster_soft=cluster_soft)
-    return running_job_ids
+    return parse_running_jobs_ids(stdout, cluster_soft=canonical_cluster_soft.lower())
 
 
 def parse_running_jobs_ids(stdout: list[str],
@@ -357,7 +363,7 @@ def submit_job(path: str,
             ``job_status`` is ``SUBMISSION_CAP_REACHED`` and ``job_id`` is ``None``
             if the cap was reached and ``wait_on_cap`` is ``False``.
     """
-    cluster_soft = cluster_soft or servers['local']['cluster_soft']
+    cluster_soft = cluster_soft or get_canonical_cluster_soft('local')
     job_status, job_id = '', ''
     submit_cmd = submit_cmd or submit_command[cluster_soft]
     submit_filename = submit_filename or submit_filenames[cluster_soft]
@@ -529,7 +535,8 @@ def delete_all_local_arc_jobs(jobs: list[str | int] | None = None) -> None:
     server = 'local'
     if server in servers:
         print('\nDeleting all ARC jobs from local server...')
-        cmd = check_status_command[servers[server]['cluster_soft']]
+        canonical_cluster_soft = get_canonical_cluster_soft(server)
+        cmd = check_status_command[canonical_cluster_soft]
         stdout = run_queue_query(lambda: execute_command(cmd, no_fail=True, return_exit_status=True,
                                                          timeout=configured_queue_query_timeout()),
                                  server=server,
@@ -538,7 +545,7 @@ def delete_all_local_arc_jobs(jobs: list[str | int] | None = None) -> None:
             s = re.search(r' a\d+', status_line)
             if s is not None:
                 job_name = s.group()[1:]
-                cluster_soft = servers[server]['cluster_soft'].lower()
+                cluster_soft = canonical_cluster_soft.lower()
                 server_job_id = None
                 if jobs is None or job_name in jobs:
                     if cluster_soft == 'slurm':
@@ -547,7 +554,7 @@ def delete_all_local_arc_jobs(jobs: list[str | int] | None = None) -> None:
                     elif cluster_soft == 'pbs':
                         server_job_id = status_line.split()[0]
                         delete_job(server_job_id)
-                    elif cluster_soft in ['oge', 'sge']:
+                    elif cluster_soft == 'oge':
                         delete_job(job_name)
                     elif cluster_soft == 'htcondor':
                         server_job_id = status_line.split()[0].split('.')[0]

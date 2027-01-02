@@ -1,0 +1,496 @@
+
+Running Job 1 of 1 scan_nosym.in
+qchem scan_nosym.in_2413922.0 /scratch/qchem/ 1
+/usr/local/qchem/exe/qcprog.exe_s scan_nosym.in_2413922.0 /scratch/qchem/
+                  Welcome to Q-Chem
+     A Quantum Leap Into The Future Of Chemistry
+
+
+ Q-Chem 6.1, Q-Chem, Inc., Pleasanton, CA (2022)
+
+ License issued to: (removed)
+
+ E. Epifanovsky,  A. T. B. Gilbert,  Xintian Feng,  Joonho Lee,  Yuezhi Mao,  
+ N. Mardirossian,  P. Pokhilko,  A. White,  M. Wormit,  M. P. Coons,  
+ A. L. Dempwolff,  Zhengting Gan,  D. Hait,  P. R. Horn,  L. D. Jacobson,  
+ I. Kaliman,  J. Kussmann,  A. W. Lange,  Ka Un Lao,  D. S. Levine,  Jie Liu,  
+ S. C. McKenzie,  A. F. Morrison,  K. D. Nanda,  F. Plasser,  D. R. Rehn,  
+ M. L. Vidal,  Zhi-Qiang You,  Ying Zhu,  B. Alam,  B. Albrecht,  
+ A. Aldossary,  E. Alguire,  J. H. Andersen,  V. Athavale,  D. Barton,  
+ K. Begam,  A. Behn,  N. Bellonzi,  Y. A. Bernard,  E. J. Berquist,  
+ H. Burton,  A. Carreras,  K. Carter-Fenk,  Mathew Chow,  Romit Chakraborty,  
+ Chandrima Chakravarty,  Junhan Chen,  A. D. Chien,  K. D. Closser,  
+ V. Cofer-Shabica,  L. Cunha,  S. Dasgupta,  Jia Deng,  M. de Wergifosse,  
+ M. Diedenhofen,  Hainam Do,  S. Ehlert,  Po-Tung Fang,  S. Fatehi,  
+ Qingguo Feng,  T. Friedhoff,  Thomas Froitzheim,  B. Ganoe,  J. Gayvert,  
+ Qinghui Ge,  G. Gidofalvi,  M. Gimferrer,  M. Goldey,  Montgomery Gray,  
+ J. Gomes,  C. Gonzalez-Espinoza,  S. Gulania,  A. Gunina,  J. A. Gyamfi,  
+ M. W. D. Hanson-Heine,  P. H. P. Harbach,  A. W. Hauser,  M. F. Herbst,  
+ M. Hernandez Vera,  M. Hodecker,  Z. C. Holden,  S. Houck,  Xunkun Huang,  
+ Kerwin Hui,  B. C. Huynh,  K. Ikeda,  M. Ivanov,  Hyunjun Ji,  Zuxin Jin,  
+ Hanjie Jiang,  Subrata Jana,  B. Kaduk,  S. Kaehler,  R. Kang,  
+ K. Khistyaev,  Jaehoon Kim,  Yongbin Kim,  P. Klunzinger,  Z. Koczor-Benda,  
+ Joong Hoon Koh,  D. Kosenkov,  Saikiran Kotaru,  L. Koulias,  T. Kowalczyk,  
+ C. M. Krauter,  K. Kue,  A. Kunitsa,  T. Kus,  A. Landau,  K. V. Lawler,  
+ D. Lefrancois,  S. Lehtola,  Rain Li,  Shaozhi Li,  Yi-Pei Li,  
+ Jiashu Liang,  M. Liebenthal,  Hung-Hsuan Lin,  You-Sheng Lin,  Fenglai Liu,  
+ Kuan-Yu Liu,  Xiao Liu,  M. Loipersberger,  A. Luenser,  C. Malbon,  
+ A. Manjanath,  P. Manohar,  E. Mansoor,  S. F. Manzer,  Shan-Ping Mao,  
+ A. V. Marenich,  T. Markovich,  S. Mason,  F. Matz,  S. A. Maurer,  
+ P. F. McLaughlin,  M. F. S. J. Menger,  J.-M. Mewes,  S. A. Mewes,  
+ P. Morgante,  Mohammad Mostafanejad,  J. W. Mullinax,  K. J. Oosterbaan,  
+ G. Paran,  V. Parravicini,  Alexander C. Paul,  Suranjan K. Paul,  
+ F. Pavosevic,  Zheng Pei,  S. Prager,  E. I. Proynov,  E. Ramos,  B. Rana,  
+ A. E. Rask,  A. Rettig,  R. M. Richard,  F. Rob,  E. Rossomme,  T. Scheele,  
+ M. Scheurer,  M. Schneider,  P. E. Schneider,  Tim K. Schramm,  N. Sergueev,  
+ S. M. Sharada,  M. Sharma,  Hengyuan Shen,  W. Skomorowski,  D. W. Small,  
+ C. J. Stein,  Alistair J. Sterling,  Yingli Su,  Yu-Chuan Su,  
+ E. J. Sundstrom,  J. Talbot,  Zhen Tao,  J. Thirman,  Hung-Yi Tsai,  
+ T. Tsuchimochi,  N. M. Tubman,  C. Utku,  S. P. Veccham,  O. Vydrov,  
+ J. Wenzel,  Jonathan Wong,  J. Witte,  A. Yamada,  Chou-Hsun Yang,  Kun Yao,  
+ S. Yeganeh,  S. R. Yost,  A. Zech,  F. Zeller,  Igor Ying Zhang,  
+ Xing Zhang,  Yu Zhang,  D. Zuev,  A. Aspuru-Guzik,  A. T. Bell,  
+ N. A. Besley,  K. B. Bravaya,  B. R. Brooks,  D. Casanova,  Jeng-Da Chai,  
+ Hsing-Ta Chen,  S. Coriani,  C. J. Cramer,  A. E. DePrince, III,  
+ R. A. DiStasio Jr.,  A. Dreuw,  B. D. Dunietz,  T. R. Furlani,  
+ W. A. Goddard III,  S. Grimme,  S. Hammes-Schiffer,  T. Head-Gordon,  
+ W. J. Hehre,  Chao-Ping Hsu,  T.-C. Jagau,  Yousung Jung,  A. Klamt,  
+ Jing Kong,  D. S. Lambrecht,  Xiangyuan Li,  WanZhen Liang,  N. J. Mayhall,  
+ C. W. McCurdy,  J. B. Neaton,  T. Neudecker,  C. Ochsenfeld,  
+ J. A. Parkhill,  R. Peverati,  V. A. Rassolov,  Haisheng Ren,  Yihan Shao,  
+ L. V. Slipchenko,  R. P. Steele,  J. E. Subotnik,  A. J. W. Thom,  
+ A. Tkatchenko,  D. G. Truhlar,  T. Van Voorhis,  Fan Wang,  
+ T. A. Wesolowski,  K. B. Whaley,  H. L. Woodcock III,  P. M. Zimmerman,  
+ S. Faraji,  P. M. W. Gill,  M. Head-Gordon,  J. M. Herbert,  A. I. Krylov
+
+ Contributors to earlier versions of Q-Chem not listed above: 
+ R. D. Adamson,  B. Austin,  R. Baer,  J. Baker,  G. J. O. Beran,  
+ K. Brandhorst,  S. T. Brown,  E. F. C. Byrd,  Arup K. Chakraborty,  
+ G. K. L. Chan,  Chun-Min Chang,  Yunqing Chen,  C.-L. Cheng,  
+ Siu Hung Chien,  D. M. Chipman,  D. L. Crittenden,  H. Dachsel,  
+ R. J. Doerksen,  A. D. Dutoi,  R. G. Edgar,  J. Fosso-Tande,  
+ L. Fusti-Molnar,  D. Ghosh,  A. Ghysels,  A. Golubeva-Zadorozhnaya,  
+ J. Gonthier,  M. S. Gordon,  S. R. Gwaltney,  G. Hawkins,  J. E. Herr,  
+ A. Heyden,  S. Hirata,  E. G. Hohenstein,  G. Kedziora,  F. J. Keil,  
+ C. Kelley,  Jihan Kim,  R. A. King,  R. Z. Khaliullin,  P. P. Korambath,  
+ W. Kurlancheek,  A. Laurent,  A. M. Lee,  M. S. Lee,  S. V. Levchenko,  
+ Ching Yeh Lin,  D. Liotard,  E. Livshits,  R. C. Lochan,  I. Lotan,  
+ L. A. Martinez-Martinez,  P. E. Maslen,  N. Nair,  D. P. O'Neill,  
+ D. Neuhauser,  E. Neuscamman,  C. M. Oana,  R. Olivares-Amaya,  R. Olson,  
+ T. M. Perrine,  B. Peters,  P. A. Pieniazek,  A. Prociuk,  Y. M. Rhee,  
+ J. Ritchie,  M. A. Rohrdanz,  E. Rosta,  N. J. Russ,  H. F. Schaefer III,  
+ M. W. Schmidt,  N. E. Schultz,  S. Sharma,  N. Shenvi,  C. D. Sherrill,  
+ A. C. Simmonett,  A. Sodt,  T. Stein,  D. Stuck,  K. S. Thanthiriwatte,  
+ V. Vanovschi,  L. Vogt,  Tao Wang,  A. Warshel,  M. A. Watson,  
+ C. F. Williams,  Q. Wu,  X. Xu,  Jun Yang,  W. Zhang,  Yan Zhao
+
+   Please cite Q-Chem as follows:
+  "Software for the frontiers of quantum chemistry:
+   An overview of developments in the Q-Chem 5 package"
+   J. Chem. Phys. 155, 084801 (2021)
+   https://doi.org/10.1063/5.0055522 (open access)
+
+ Q-Chem 6.1.0 for Intel X86 EM64T Linux
+
+ Parts of Q-Chem use Armadillo 9.900.5 (Nocturnal Misbehaviour).
+ http://arma.sourceforge.net/
+
+ Q-Chem begins on Fri Dec 11 22:57:10 2026  
+
+ Host: 
+0
+
+     Scratch files written to /scratch/qchem//
+ Jul923 |scratch|qcdevops|jenkins|workspace|build_RNUM DZOC   
+ Processing $rem in /usr/local/qchem/config/preferences:
+ Processing $rem in ~/.qchemrc:
+
+ Checking the input file for inconsistencies... 	...done.
+
+--------------------------------------------------------------
+User input:
+--------------------------------------------------------------
+$molecule
+0 1
+C      0.000000    0.000000    0.000000
+O      1.420000    0.000000    0.000000
+H      1.740000    0.905000    0.000000
+H     -0.360000   -1.030000    0.000000
+H     -0.360000    0.515000    0.890000
+H     -0.360000    0.515000   -0.890000
+$end
+$rem
+JOBTYPE       pes_scan
+METHOD        b3lyp
+BASIS         def2-svp
+XC_GRID       3
+MEM_TOTAL     6000
+SYM_IGNORE    true
+$end
+$scan
+tors 4 1 2 3 -180 180 30
+$end
+--------------------------------------------------------------
+
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0252953162    0.0194013663    0.0000000000
+      2  O         1.4318968291   -0.0170965438    0.0000000000
+      3  H         1.7572712846    0.8916617962    0.0000000000
+      4  H        -0.3349013637   -1.0211647037    0.0000000000
+      5  H        -0.3997810331    0.5160990425    0.8960020320
+      6  H        -0.3997810331    0.5160990425   -0.8960020320
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.965251
+C  1 1.407075 2 108.213192
+H  3 1.101145 1 107.607175 2 -180.000000 0
+H  3 1.109152 1 113.249222 2 61.548661 0
+H  3 1.109152 1 113.249222 2 -61.548661 0
+$end
+
+PES scan, value: -180.0000 energy: -115.6311991954
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0235802897    0.0241031793   -0.0410643237
+      2  O         1.4274299906    0.0226361780   -0.1620301878
+      3  H         1.7657129024    0.8452840784    0.2091060049
+      4  H        -0.3199834443   -1.0182707669    0.0643920744
+      5  H        -0.3335499915    0.5686708848    0.8541284192
+      6  H        -0.4831897469    0.4625764465   -0.9245319871
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.963809
+C  1 1.409052 2 108.405664
+H  3 1.102588 1 108.522299 2 -150.000004 0
+H  3 1.107008 1 113.038672 2 -31.860909 0
+H  3 1.108869 1 112.789158 2 90.484318 0
+$end
+
+PES scan, value: -150.0000 energy: -115.6301317656
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0198625081    0.0397485117   -0.0628699879
+      2  O         1.4078303560    0.1415453222   -0.2976605218
+      3  H         1.7938013949    0.7119616444    0.3745480449
+      4  H        -0.2721347217   -1.0122421190    0.1158214097
+      5  H        -0.3170653976    0.6276760082    0.8100292376
+      6  H        -0.5522941396    0.3963106326   -0.9398681825
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.962399
+C  1 1.411362 2 108.720793
+H  3 1.105049 1 113.133795 2 0.578688 0
+H  3 1.106176 1 110.703017 2 121.029730 0
+H  3 1.106290 1 110.794961 2 -120.000001 0
+$end
+
+PES scan, value: -120.0000 energy: -115.6290352591
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0153456056    0.0694623060   -0.0663930498
+      2  O         1.3708635059    0.3070239301   -0.3679581074
+      3  H         1.8339596434    0.5147035171    0.4516185230
+      4  H        -0.1921509086   -0.9962010652    0.1614852239
+      5  H        -0.3613262482    0.6818342802    0.7747150013
+      6  H        -0.5866915981    0.3281770318   -0.9534675909
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.963999
+C  1 1.408831 2 108.454662
+H  3 1.102852 1 108.270499 2 152.133727 0
+H  3 1.106501 1 113.386187 2 33.309890 0
+H  3 1.109334 1 112.701084 2 -90.000002 0
+$end
+
+PES scan, value:  -90.0000 energy: -115.6302032821
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0083692584    0.1057187555   -0.0633343500
+      2  O         1.3355827109    0.4705878626   -0.3545789004
+      3  H         1.8726745101    0.3057114864    0.4302755188
+      4  H        -0.1013925880   -0.9624172302    0.2143623834
+      5  H        -0.4454580285    0.7136139169    0.7460626848
+      6  H        -0.5897758629    0.2717852089   -0.9727873366
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.965219
+C  1 1.406929 2 108.197487
+H  3 1.101118 1 107.598868 2 -178.488983 0
+H  3 1.109089 1 113.262915 2 -60.000011 0
+H  3 1.109333 1 113.256339 2 63.066005 0
+$end
+
+PES scan, value:  -60.0000 energy: -115.6311902454
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0011380396    0.1369123455   -0.0508432602
+      2  O         1.3117713622    0.6085407812   -0.2646684283
+      3  H         1.9072230280    0.1313686033    0.3239954055
+      4  H        -0.0342489699   -0.9217673661    0.2692870666
+      5  H        -0.5419300718    0.7273863213    0.7156967108
+      6  H        -0.5639533881    0.2225593147   -0.9934674943
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.963733
+C  1 1.409225 2 108.436089
+H  3 1.102363 1 108.723846 2 -149.731344 0
+H  3 1.106589 1 113.192371 2 -30.000012 0
+H  3 1.109579 1 112.452525 2 91.512041 0
+$end
+
+PES scan, value:  -30.0000 energy: -115.6300671241
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C        -0.0033022533    0.1547304620   -0.0258387230
+      2  O         1.2958284809    0.6990211575   -0.1152716066
+      3  H         1.9309304892    0.0272689962    0.1522952645
+      4  H        -0.0114469936   -0.8941845795    0.3217457421
+      5  H        -0.6253286716    0.7393802610    0.6776538477
+      6  H        -0.5066810517    0.1787837028   -1.0105845248
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.962392
+C  1 1.411379 2 108.701530
+H  3 1.105036 1 113.127268 2 -0.000000 0
+H  3 1.106180 1 110.736518 2 120.504663 0
+H  3 1.106207 1 110.736179 2 -120.488286 0
+$end
+
+PES scan, value:    0.0000 energy: -115.6290350045
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C        -0.0030196445    0.1542610857    0.0059348352
+      2  O         1.2870061745    0.7195736852    0.0580104604
+      3  H         1.9340076581    0.0137350160   -0.0514738946
+      4  H        -0.0372562020   -0.8875666819    0.3773054591
+      5  H        -0.6800383653    0.7581438307    0.6321696759
+      6  H        -0.4206996209    0.1468530643   -1.0219465360
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.963746
+C  1 1.409417 2 108.452254
+H  3 1.102361 1 108.748503 2 149.797659 0
+H  3 1.106568 1 113.175493 2 30.000000 0
+H  3 1.109528 1 112.424586 2 -91.428005 0
+$end
+
+PES scan, value:   30.0000 energy: -115.6300713127
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0014917358    0.1364825948    0.0355649183
+      2  O         1.2935365288    0.6641655325    0.2143702685
+      3  H         1.9193509271    0.0909821910   -0.2455035486
+      4  H        -0.1107368616   -0.8918685344    0.4354963121
+      5  H        -0.7011111726    0.7819369784    0.5852902307
+      6  H        -0.3225311575    0.1233012377   -1.0252181810
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.965229
+C  1 1.407054 2 108.186775
+H  3 1.101118 1 107.616841 2 178.543424 0
+H  3 1.109075 1 113.255162 2 59.999997 0
+H  3 1.109245 1 113.217153 2 -63.003854 0
+$end
+
+PES scan, value:   60.0000 energy: -115.6311883224
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0067478976    0.1098861170    0.0606475134
+      2  O         1.3219871912    0.5390786957    0.3270416407
+      3  H         1.8907459589    0.2431663922   -0.3928469057
+      4  H        -0.2098331760   -0.8927969219    0.4827591053
+      5  H        -0.6914765558    0.8158641338    0.5405742103
+      6  H        -0.2381713159    0.0898015832   -1.0181755640
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.963997
+C  1 1.408910 2 108.425199
+H  3 1.102838 1 108.284496 2 -152.063168 0
+H  3 1.106457 1 113.361013 2 -33.244128 0
+H  3 1.109260 1 112.685678 2 89.999996 0
+$end
+
+PES scan, value:   90.0000 energy: -115.6302013771
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0106470893    0.0847454795    0.0762694721
+      2  O         1.3627280991    0.3606677347    0.3719659335
+      3  H         1.8487875040    0.4433311849   -0.4545371976
+      4  H        -0.2977335458   -0.8827902869    0.5151092600
+      5  H        -0.6494190028    0.8649882642    0.4995284547
+      6  H        -0.1950101437    0.0340576235   -1.0083359227
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.962390
+C  1 1.411273 2 108.706737
+H  3 1.105094 1 113.135156 2 -0.536275 0
+H  3 1.106171 1 110.708134 2 -120.975137 0
+H  3 1.106257 1 110.790299 2 119.999999 0
+$end
+
+PES scan, value:  120.0000 energy: -115.6290396505
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0161461977    0.0601489064    0.0690355992
+      2  O         1.3949993270    0.1809411821    0.3330935049
+      3  H         1.8072232010    0.6443992350   -0.4046763001
+      4  H        -0.3541424347   -0.8596813166    0.5512268451
+      5  H        -0.5732154970    0.9135250278    0.4616551463
+      6  H        -0.2110107940   -0.0343330347   -1.0103347953
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.963860
+C  1 1.409097 2 108.438182
+H  3 1.102592 1 108.553376 2 149.999992 0
+H  3 1.107054 1 113.005022 2 31.928862 0
+H  3 1.108940 1 112.814096 2 -90.369465 0
+$end
+
+PES scan, value:  150.0000 energy: -115.6301302791
+
+ ******************************
+ **  OPTIMIZATION CONVERGED  **
+ ******************************
+
+                       Coordinates (Angstroms)
+     ATOM                X               Y               Z
+      1  C         0.0222895544    0.0333314091    0.0384004277
+      2  O         1.4164585187    0.0510187206    0.2269032590
+      3  H         1.7770151100    0.8001178252   -0.2634781757
+      4  H        -0.3784624822   -0.8239682469    0.6013288004
+      5  H        -0.4828552899    0.9445598004    0.4188163847
+      6  H        -0.2744454109   -0.1000595084   -1.0219706960
+
+Z-matrix Print:
+$molecule
+0 1
+O 
+H  1 0.965207
+C  1 1.406966 2 108.170383
+H  3 1.101115 1 107.573815 2 180.000000 0
+H  3 1.109155 1 113.266613 2 -61.506500 0
+H  3 1.109158 1 113.246977 2 61.577365 0
+$end
+
+PES scan, value:  180.0000 energy: -115.6311952164
+
+------- Summary of potential scan: ------ 
+ -180.0000      -115.6311991954
+ -150.0000      -115.6301317656
+ -120.0000      -115.6290352591
+  -90.0000      -115.6302032821
+  -60.0000      -115.6311902454
+  -30.0000      -115.6300671241
+    0.0000      -115.6290350045
+   30.0000      -115.6300713127
+   60.0000      -115.6311883224
+   90.0000      -115.6302013771
+  120.0000      -115.6290396505
+  150.0000      -115.6301302791
+  180.0000      -115.6311952164
+----------------------------------------- 
+ Total job time:  379.76s(wall), 1126.33s(cpu) 
+ Fri Dec 11 23:03:30 2026
+
+        *************************************************************
+        *                                                           *
+        *  Thank you very much for using Q-Chem.  Have a nice day.  *
+        *                                                           *
+        *************************************************************

@@ -44,7 +44,10 @@ incore_commands = {
 
 # Submission scripts for pipe_worker array jobs, keyed by cluster scheduler type.
 # These are server-independent templates. PipeRun.write_submit_script() formats
-# them with: name, max_task_num, pipe_root, python_exe, cpus, memory.
+# them with: name, max_task_num, pipe_root, python_exe, cpus, memory, queue, env_setup, and
+# arc_root. env_setup is shell code that sets PYTHONPATH with the driver's ARC root first, and
+# arc_root is that root escaped for an HTCondor ``environment`` value, so a template should keep
+# {env_setup} (or, for HTCondor, {arc_root}) for its workers to import the driver's ARC.
 # Legacy note: this dict was previously keyed by server name and used for the
 # old HDF5-based pipe.py design. It is now keyed by cluster scheduler type.
 pipe_submit = {
@@ -95,6 +98,7 @@ WORKER_ID=$SGE_TASK_ID
 """,
     'htcondor': """executable = {python_exe}
 arguments = -m arc.scripts.pipe_worker --pipe_root {pipe_root} --worker_id $(Process)
+environment = "PYTHONPATH='{arc_root}'"
 request_cpus = {cpus}
 request_memory = {memory}
 output = {pipe_root}/out_$(Process).txt
@@ -271,6 +275,7 @@ cp $SubmitDir/guess.gbw . 2>/dev/null
 $orcadir/orca input.in > input.log
 cp input.log  $SubmitDir/
 cp input.gbw  $SubmitDir/ 2>/dev/null
+cp input_IRC_*_trj.xyz  $SubmitDir/ 2>/dev/null
 rm -rf  $WorkDir
 
 touch final_time
@@ -530,6 +535,7 @@ cd $SubmitDir
 cp "$WorkDir/input.log" .
 cp "$WorkDir/input_property.txt" .
 cp "$WorkDir/input.gbw" . 2>/dev/null
+cp "$WorkDir"/input_IRC_*_trj.xyz . 2>/dev/null
 
 rm -rf $WorkDir
 
@@ -973,6 +979,7 @@ cp $SubmitDir/guess.gbw . 2>/dev/null
 $orcadir/orca input.in > input.log
 cp input.log  $SubmitDir/
 cp input.gbw  $SubmitDir/ 2>/dev/null
+cp input_IRC_*_trj.xyz  $SubmitDir/ 2>/dev/null
 rm -rf  $WorkDir
 
 touch final_time
@@ -1088,6 +1095,7 @@ cp $SubmitDir/guess.gbw . 2>/dev/null
 $orcadir/orca input.in > input.log
 cp input.log  $SubmitDir/
 cp input.gbw  $SubmitDir/ 2>/dev/null
+cp input_IRC_*_trj.xyz  $SubmitDir/ 2>/dev/null
 rm -rf  $WorkDir
 
 touch final_time

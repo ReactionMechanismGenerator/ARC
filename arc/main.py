@@ -8,6 +8,7 @@ To run ARC through its API, first make an instance of the ARC class, then call t
 Where ``spc0``, ``spc1``, and ``spc2`` in the above example are :ref:`ARCSpecies <species>` objects.
 """
 
+import copy
 import datetime
 import logging
 import os
@@ -32,8 +33,9 @@ from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         )
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
-from arc.level import Level, assign_frequency_scale_factor, get_freq_level_for_composite_method
-from arc.job.adapters.common import ts_adapters_used_by_the_map
+from arc.level import Level, adaptive_levels_as_list, assign_frequency_scale_factor, get_freq_level_for_composite_method
+from arc.job.adapters.common import default_incore_adapters, ts_adapters_used_by_the_map
+from arc.job.adapters.orca import get_reserved_irc_settings, orca_can_follow_irc
 from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
@@ -44,7 +46,8 @@ from arc.scheduler import Scheduler, get_level_name
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
-from arc.statmech.arkane import check_arkane_aec, check_arkane_bacs, record_harmonic_fallback_warnings
+from arc.statmech.arkane import (check_arkane_aec, check_arkane_bacs, normalized_method_and_basis,
+                               record_harmonic_fallback_warnings)
 from arc.utils.scale import determine_scaling_factors
 
 
@@ -133,6 +136,8 @@ class ARC(object):
                                          if xyz is given.
         compare_to_rmg (bool, optional): If ``True`` data calculated from the RMG-database will be calculated and
                                          included on the parity plot.
+        completed_job_records (list, optional): Per-job cost records accumulated by the Scheduler. Only used for
+                                                restarting, so that a restarted run keeps its cost history.
         compute_thermo (bool, optional): Whether to compute thermodynamic properties for converged species.
         compute_rates (bool, optional): Whether to compute rate coefficients for converged reactions.
         compute_transport (bool, optional): Whether to compute transport properties for converged species.
@@ -152,6 +157,10 @@ class ARC(object):
         ts_adapters (list, optional): Entries represent different TS adapters.
         report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.
         skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
+        allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions
+                                                          (e.g., ``conformer_verified`` is ``False``) to the RMG
+                                                          libraries, with the cause in their comment.
+                                                          Default is ``False``.
         schema_version (int, optional): The input schema version read from a restart file.
                                         Accepted for restart compatibility and ignored.
         arc_version (str, optional): The ARC version that wrote a restart file.
@@ -212,6 +221,7 @@ class ARC(object):
                                if xyz is given.
         compare_to_rmg (bool): If ``True`` data calculated from the RMG-database will be calculated and included on the
                                parity plot.
+        completed_job_records (list): Per-job cost records accumulated by the Scheduler, carried across a restart.
         compute_thermo (bool): Whether to compute thermodynamic properties for converged species.
         compute_rates (bool): Whether to compute rate coefficients for converged reactions.
         compute_transport (bool): Whether to compute transport properties for converged species.
@@ -224,6 +234,7 @@ class ARC(object):
         ts_adapters (list): Entries represent different TS adapters.
         report_e_elect (bool): Whether to report electronic energy.
         skip_nmd (bool): Whether to skip normal mode displacement check.
+        allow_not_verified_in_libraries (bool): Whether to write not verified entries to the RMG libraries.
 
     """
 
@@ -235,6 +246,7 @@ class ARC(object):
                  bath_gas: str | None = None,
                  calc_freq_factor: bool = True,
                  compare_to_rmg: bool = True,
+                 completed_job_records: list | None = None,
                  composite_method: str | dict | Level | None = None,
                  compute_rates: bool = True,
                  compute_thermo: bool = True,
@@ -279,6 +291,7 @@ class ARC(object):
                  verbose=logging.INFO,
                  report_e_elect: bool | None = False,
                  skip_nmd: bool | None = False,
+                 allow_not_verified_in_libraries: bool = False,
                  schema_version: int | None = None,
                  arc_version: str | None = None,
                  ):
@@ -309,6 +322,7 @@ class ARC(object):
         self.calc_freq_factor = calc_freq_factor
         self.keep_checks = keep_checks
         self.compare_to_rmg = compare_to_rmg
+        self.completed_job_records = completed_job_records or list()
         self.compute_thermo = compute_thermo
         self.compute_rates = compute_rates
         self.trsh_ess_jobs = trsh_ess_jobs
@@ -334,11 +348,16 @@ class ARC(object):
         self.t0 = time.time()  # init time
         self.execution_time = None
         self.bac_type = bac_type
-        self.arkane_level_of_theory = Level(repr=arkane_level_of_theory) if arkane_level_of_theory is not None else None
+        self.arkane_level_of_theory = Level(repr=arkane_level_of_theory, check_levels_ess=False) \
+            if arkane_level_of_theory is not None else None
         self.freq_scale_factor = freq_scale_factor
         self.ts_adapters = ts_adapters
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
+        if not isinstance(allow_not_verified_in_libraries, bool):
+            raise InputError(f'allow_not_verified_in_libraries must be true or false, '
+                             f'got {allow_not_verified_in_libraries!r}')
+        self.allow_not_verified_in_libraries = allow_not_verified_in_libraries
         registered_job_adapters = get_registered_job_adapters()
         mapped_ts_adapters = ts_adapters_used_by_the_map(registered=None)
         for ts_adapter in self.ts_adapters or list():
@@ -423,8 +442,13 @@ class ARC(object):
 
         self.set_levels_of_theory()  # All level of theories should be Level types after this call.
         self._warn_year_on_non_arkane_levels()
+        self.check_irc_level()
         if self.thermo_adapter == 'arkane':
             self.check_arkane_level_of_theory()
+            if self.compute_thermo:
+                warn_if_arkane_level_differs(arkane_level=self.arkane_level_of_theory,
+                                             energy_level=self.composite_method or self.sp_level,
+                                             adaptive_levels=self.adaptive_levels)
 
         if self.job_types['freq'] or self.composite_method is not None:
             self.check_freq_scaling_factor()
@@ -450,10 +474,7 @@ class ARC(object):
         restart_dict['schema_version'] = ARC_INPUT_SCHEMA_VERSION
         restart_dict['arc_version'] = VERSION
         if self.adaptive_levels is not None:
-            restart_dict['adaptive_levels'] = [
-                {'atom_range': [atom_range[0], atom_range[1]],
-                 'levels': {' '.join(job_types): level.as_dict() for job_types, level in levels_dict.items()}}
-                for atom_range, levels_dict in self.adaptive_levels.items()]
+            restart_dict['adaptive_levels'] = adaptive_levels_as_list(self.adaptive_levels)
         if self.allow_nonisomorphic_2d:
             restart_dict['allow_nonisomorphic_2d'] = self.allow_nonisomorphic_2d
         if self.arkane_level_of_theory is not None:
@@ -467,6 +488,8 @@ class ARC(object):
             restart_dict['calc_freq_factor'] = self.calc_freq_factor
         if not self.compare_to_rmg:
             restart_dict['compare_to_rmg'] = self.compare_to_rmg
+        if self.completed_job_records:
+            restart_dict['completed_job_records'] = self.completed_job_records
         if self.composite_method is not None:
             restart_dict['composite_method'] = self.composite_method.as_dict()
         if not self.compute_rates:
@@ -556,6 +579,8 @@ class ARC(object):
             restart_dict['report_e_elect'] = self.report_e_elect
         if self.skip_nmd:
             restart_dict['skip_nmd'] = self.skip_nmd
+        if self.allow_not_verified_in_libraries:
+            restart_dict['allow_not_verified_in_libraries'] = self.allow_not_verified_in_libraries
         return restart_dict
 
     def write_input_file(self, path=None):
@@ -656,36 +681,39 @@ class ARC(object):
 
         self.save_project_info_file()
 
-        process_arc_project(thermo_adapter=self.thermo_adapter.lower(),
-                            kinetics_adapter=self.kinetics_adapter.lower(),
-                            project=self.project,
-                            project_directory=self.project_directory,
-                            species_dict=self.scheduler.species_dict,
-                            reactions=self.scheduler.rxn_list,
-                            output_dict=self.output,
-                            bac_type=self.bac_type,
-                            freq_scale_factor=self.freq_scale_factor,
-                            compute_thermo=self.compute_thermo,
-                            compute_rates=self.compute_rates,
-                            compute_transport=self.compute_transport,
-                            T_min=self.T_min,
-                            T_max=self.T_max,
-                            T_count=self.T_count or 50,
-                            lib_long_desc=self.lib_long_desc,
-                            compare_to_rmg=self.compare_to_rmg,
-                            sp_level=self.arkane_level_of_theory,
-                            freq_level=self.freq_level,
-                            skip_nmd=self.skip_nmd,
-                            )
+        aec_yml_sha256s = process_arc_project(thermo_adapter=self.thermo_adapter.lower(),
+                                              kinetics_adapter=self.kinetics_adapter.lower(),
+                                              project=self.project,
+                                              project_directory=self.project_directory,
+                                              species_dict=self.scheduler.species_dict,
+                                              reactions=self.scheduler.rxn_list,
+                                              output_dict=self.output,
+                                              bac_type=self.bac_type,
+                                              freq_scale_factor=self.freq_scale_factor,
+                                              compute_thermo=self.compute_thermo,
+                                              compute_rates=self.compute_rates,
+                                              compute_transport=self.compute_transport,
+                                              T_min=self.T_min,
+                                              T_max=self.T_max,
+                                              T_count=self.T_count or 50,
+                                              lib_long_desc=self.lib_long_desc,
+                                              compare_to_rmg=self.compare_to_rmg,
+                                              sp_level=self.arkane_level_of_theory,
+                                              freq_level=self.freq_level,
+                                              skip_nmd=self.skip_nmd,
+                                              allow_not_verified_in_libraries=self.allow_not_verified_in_libraries,
+                                              )
 
         # Determine whether the user supplied the scale factor explicitly, or ARC looked it up.
         _freq_level_for_lookup = self.composite_method if self.composite_method is not None else self.freq_level
         _yml_scale = assign_frequency_scale_factor(level=_freq_level_for_lookup) if _freq_level_for_lookup is not None else None
         _user_provided_scale = (_yml_scale is None or _yml_scale != self.freq_scale_factor)
 
-        neb_level = resolve_neb_level(self.scheduler.ts_adapters)
-
         try:
+            has_ts_or_reaction = bool(self.scheduler.rxn_list) \
+                or any(spc.is_ts for spc in self.scheduler.species_dict.values())
+            neb_level = resolve_neb_level(self.scheduler.ts_adapters) if has_ts_or_reaction else None
+            requested_levels = self.get_requested_levels_for_output()
             write_output_yml(
                 project=self.project,
                 project_directory=self.project_directory,
@@ -696,6 +724,11 @@ class ARC(object):
                 freq_level=self.freq_level,
                 sp_level=self.sp_level,
                 neb_level=neb_level,
+                scan_level=requested_levels['scan_level'],
+                irc_level=requested_levels['irc_level'],
+                conformer_opt_level=requested_levels['conformer_opt_level'],
+                conformer_sp_level=requested_levels['conformer_sp_level'],
+                ts_guess_level=requested_levels['ts_guess_level'],
                 composite_method=self.composite_method,
                 freq_scale_factor=self.freq_scale_factor,
                 freq_scale_factor_user_provided=_user_provided_scale,
@@ -703,7 +736,11 @@ class ARC(object):
                 compute_thermo=self.compute_thermo,
                 arkane_level_of_theory=self.arkane_level_of_theory,
                 irc_requested=self.job_types.get('irc', True),
+                rotors_requested=self.job_types.get('rotors'),
                 t0=self.t0,
+                completed_job_records=self.scheduler.completed_job_records,
+                adaptive_levels=self.adaptive_levels,
+                arc_aec_yml_sha256s=aec_yml_sha256s,
                 ts_adapters=self.scheduler.ts_adapters,
                 ts_adapters_source=self.scheduler.ts_adapters_source,
             )
@@ -734,6 +771,9 @@ class ARC(object):
     def save_project_info_file(self):
         """
         Save a project info file.
+
+        Species that are absent from ``self.output`` (e.g., an IRC species deleted mid-run)
+        are logged and are not listed in the info file nor in the accompanying YAML file.
         """
         self.execution_time = time_lapse(t0=self.t0)
         path = os.path.join(self.project_directory, f'{self.project}.info')
@@ -767,7 +807,13 @@ class ARC(object):
             txt += 'NOT using bond additivity corrections for thermo\n'
         txt += f'\nUsing the following ESS settings: {self.ess_settings}\n'
         txt += '\nConsidered the following species and TSs:\n'
+        unreported_labels = [species.label for species in self.species if species.label not in self.output]
+        if unreported_labels:
+            logger.warning(f'The following species are missing from the output dictionary and will not be '
+                           f'reported in {self.project}.info nor in {self.project}_info.yml: {unreported_labels}')
         for species in self.species:
+            if species.label not in self.output:
+                continue
             descriptor = 'TS' if species.is_ts else 'Species'
             failed = '' if self.output[species.label]['convergence'] else ' (Failed!)'
             txt += f'{descriptor} {species.label}{failed} (run time: {species.run_time})\n'
@@ -788,7 +834,7 @@ class ARC(object):
         if os.path.exists(path):
             os.remove(path)
         for species in self.species:
-            if not species.is_ts:
+            if not species.is_ts and species.label in self.output:
                 spc_dict = dict()
                 spc_dict['label'] = species.label
                 spc_dict['success'] = self.output[species.label]['convergence']
@@ -1073,6 +1119,46 @@ class ARC(object):
                 h = ARCSpecies(label='H', smiles='[H]', compute_thermo=False, e0_only=True)
                 self.species.append(h)
 
+    def get_requested_levels_for_output(self) -> dict[str, Level | None]:
+        """
+        Get the run-level requested levels of the job types that output.yml states in its header.
+
+        A level is returned only if a job of that type could have run in this run and no adaptive level
+        replaces it, otherwise ``None``. ``scan_level`` needs rotor scans to be requested (``job_types['rotors']``)
+        and no adaptive ``scan`` entry; ``irc_level`` needs IRC to be requested, the run to have a TS, and no
+        adaptive ``irc`` entry; ``conformer_opt_level`` needs a non-TS, non-monoatomic species without an Arkane
+        yml file, either ``job_types['conf_opt']`` or a conformer that was actually optimized, and no adaptive
+        ``conf_opt`` entry; ``conformer_sp_level`` needs the same species, ``job_types['conf_sp']``, a level that
+        differs from ``conformer_opt_level``, and no adaptive ``conf_sp`` entry; ``ts_guess_level`` needs a TS
+        species and no adaptive ``conf_opt`` entry, the job type of the TS guess optimizations.
+
+        Returns:
+            dict: ``scan_level``, ``irc_level``, ``conformer_opt_level``, ``conformer_sp_level`` and
+                  ``ts_guess_level`` mapped to a ``Level`` or ``None``.
+        """
+        species = list(self.scheduler.species_dict.values()) if self.scheduler is not None else list(self.species)
+        adaptive_job_types = {job_type for levels_by_job_type in (self.adaptive_levels or dict()).values()
+                              for job_types in levels_by_job_type for job_type in job_types}
+        has_ts = any(spc.is_ts for spc in species)
+        conformer_species = [spc for spc in species
+                             if not spc.is_ts and spc.yml_path is None and spc.is_monoatomic() is not True]
+        conformers_optimized = any(level for spc in conformer_species
+                                   for level in (getattr(spc, 'conformer_levels', None) or list()))
+        conf_opt_ran = bool(conformer_species) and (bool(self.job_types.get('conf_opt')) or conformers_optimized)
+        conformer_opt_level = self.conformer_opt_level if conf_opt_ran and 'conf_opt' not in adaptive_job_types \
+            else None
+        conformer_sp_level = self.conformer_sp_level \
+            if conf_opt_ran and self.job_types.get('conf_sp') and 'conf_sp' not in adaptive_job_types \
+            and self.conformer_sp_level is not None and self.conformer_sp_level != self.conformer_opt_level else None
+        return {'scan_level': self.scan_level
+                if self.job_types.get('rotors') and 'scan' not in adaptive_job_types else None,
+                'irc_level': self.irc_level
+                if self.job_types.get('irc') and has_ts and 'irc' not in adaptive_job_types else None,
+                'conformer_opt_level': conformer_opt_level,
+                'conformer_sp_level': conformer_sp_level,
+                'ts_guess_level': self.ts_guess_level if has_ts and 'conf_opt' not in adaptive_job_types else None,
+                }
+
     def set_levels_of_theory(self):
         """
         Set all levels of theory by job type to be :ref:`Level <level>` types.
@@ -1251,6 +1337,72 @@ class ARC(object):
             logger.warning('Not using a fine DFT grid for geometry optimization jobs')
             logger.info('\n')
 
+    def check_irc_level(self):
+        """
+        Check that the IRC jobs of a run with a reaction or a TS species can be run at every level of theory
+        they may use: ``irc_level``, unless ``adaptive_levels`` sets an IRC level for every atom range,
+        and each IRC level of ``adaptive_levels``. A level that resolves to an adapter which runs in-core
+        (see ``default_incore_adapters``) needs no server and no entry in ``ess_settings``.
+
+        Raises:
+            InputError: If a level resolves to an ESS that does not run in-core and is not in ``ess_settings``,
+                        or to ORCA with a method whose gradient ORCA lacks (see ``orca_can_follow_irc()``),
+                        or with ``%irc`` settings that only ARC may set.
+        """
+        if not self.job_types['irc'] or not (self.reactions or any(spc.is_ts for spc in self.species)):
+            return
+        levels, use_irc_level = list(), self.adaptive_levels is None
+        for range_levels in (self.adaptive_levels or dict()).values():
+            range_irc_levels = [level for job_types, level in range_levels.items() if 'irc' in job_types]
+            levels.extend(range_irc_levels[:1])
+            use_irc_level = use_irc_level or not range_irc_levels
+        if use_irc_level and self.irc_level is not None:
+            levels.append(self.irc_level)
+        example = 'irc_level: {method: wb97x-d3, basis: def2-tzvp, software: orca}'
+        for irc_level in levels:
+            level = Level(repr=irc_level)
+            level.deduce_software(job_type='irc')
+            if level.software is not None and level.software not in default_incore_adapters \
+                    and not self.ess_settings.get(level.software):
+                raise InputError(f'IRC jobs at the level of theory {irc_level} need {level.software}, which is not '
+                                 f'in ess_settings. Set irc_level (or the irc level in adaptive_levels) to a level '
+                                 f'of an available ESS, for example\n'
+                                 f'{example}\n'
+                                 f'or turn IRC off with job_types: {{irc: False}}.')
+            if level.software != 'orca':
+                continue
+            if not orca_can_follow_irc(level, restricted=not self._has_open_shell_ts()):
+                raise InputError(f'ORCA cannot follow an IRC path at the level of theory {irc_level}. Set irc_level '
+                                 f'(or the irc level in adaptive_levels) to HF, DFT, MP2 or restricted DLPNO-MP2, '
+                                 f'for example\n'
+                                 f'{example}\n'
+                                 f'or turn IRC off with job_types: {{irc: False}}.')
+            reserved = get_reserved_irc_settings(level.args)
+            if reserved:
+                raise InputError(f'ARC sets {" and ".join(reserved)} of the ORCA %irc block itself, remove '
+                                 f'{"them" if len(reserved) > 1 else "it"} from the args of the IRC level {irc_level}.')
+
+    def _has_open_shell_ts(self) -> bool:
+        """
+        Determine whether the input holds a TS species or a reaction whose TS is known to be open shell:
+        a multiplicity above 1, or a TS species with more than one radical.
+        The species of a reaction that are not attached to it yet are taken by label from the species of ARC.
+
+        Returns:
+            bool: Whether an open shell TS was found.
+        """
+        if any(spc.is_ts and ((spc.multiplicity or 1) > 1 or (spc.number_of_radicals or 0) > 1)
+               for spc in self.species):
+            return True
+        for rxn in self.reactions:
+            if not rxn.r_species or not rxn.p_species:
+                rxn = copy.copy(rxn)
+                rxn.r_species = [spc for spc in self.species if spc.label in rxn.reactants]
+                rxn.p_species = [spc for spc in self.species if spc.label in rxn.products]
+            if (rxn.multiplicity or 1) > 1:
+                return True
+        return False
+
     def process_level_of_theory(self):
         """
         Process the ``level_of_theory`` argument, and populate respective job level of theory arguments as needed.
@@ -1414,6 +1566,89 @@ def ts_adapter_failure_lines(reactions: list) -> list[str]:
             lines.append(f"{rxn.label}: TS adapter {failure['adapter']!r} raised "
                          f"{failure['exception_type']}: {failure['message']}")
     return lines
+
+
+def _level_label(level: Level) -> str:
+    """
+    Name a level in a warning by its method and basis (``Level.simple()``) plus the dispersion and solvation
+    fields, which ``simple()`` omits, so two levels that differ only in those fields read differently.
+
+    Args:
+        level (Level): The level of theory.
+
+    Returns:
+        str: The label, e.g., ``'b3lyp/def2tzvp, dispersion: gd3bj'``.
+    """
+    label = level.simple()
+    if level.dispersion is not None:
+        label += f', dispersion: {level.dispersion}'
+    if level.solvation_method is not None:
+        label += f', solvation_method: {level.solvation_method}'
+        if level.solvent is not None:
+            label += f', solvent: {level.solvent}'
+    return label
+
+
+def warn_if_arkane_level_differs(arkane_level: Level | None,
+                                 energy_level: Level | None,
+                                 adaptive_levels: dict | None = None,
+                                 ) -> bool:
+    """
+    Warn when Arkane will subtract the atom energies of a level other than the one the species' energies were
+    computed at. Arkane still applies the correction, but the resulting H298 and NASA polynomials then mix two
+    levels and are not formation enthalpies. A dummy ``arkane_level_of_theory`` (for a project whose level Arkane
+    does not know, e.g., when only differences such as bond dissociation energies are of interest) triggers the
+    warning and does not stop the run.
+
+    Levels are compared on their method (with the dispersion correction folded in) and basis, normalized as in
+    Arkane database matching, so spelling variants (``def2-TZVP`` vs. ``def2tzvp``) and refit years are not
+    differences.
+
+    Arkane has energy corrections for gas-phase levels only, so ARC matches no corrections for a solvated Arkane
+    level (and the startup check treats it as a level without corrections). A gas-phase Arkane level set for
+    solvated energy levels does match, and Arkane then subtracts gas-phase atom energies from solvated energies:
+    this function also warns about that, since the two levels compare equal on method and basis.
+
+    Args:
+        arkane_level (Level | None): The level ARC hands Arkane (``arkane_level_of_theory``).
+        energy_level (Level | None): The level the species' energies were computed at (the composite method or
+                                     the sp level).
+        adaptive_levels (dict, optional): The processed adaptive levels. Every sp or composite level in them is
+                                          the energy level of the species in its heavy-atom range, and is checked
+                                          as well.
+
+    Returns:
+        bool: Whether a warning was issued.
+    """
+    if arkane_level is None:
+        return False
+    energy_levels = [energy_level] if energy_level is not None else list()
+    for levels_by_job_type in (adaptive_levels or dict()).values():
+        for job_types, level in levels_by_job_type.items():
+            if 'sp' in job_types or 'composite' in job_types:
+                energy_levels.append(level)
+    arkane_key = normalized_method_and_basis(arkane_level)
+    differing, solvated = list(), list()
+    for level in energy_levels:
+        if normalized_method_and_basis(level) != arkane_key and _level_label(level) not in differing:
+            differing.append(_level_label(level))
+        if level.solvation_method is not None and _level_label(level) not in solvated:
+            solvated.append(_level_label(level))
+    warned = False
+    if differing:
+        logger.warning(f'The Arkane level of theory ({_level_label(arkane_level)}) differs from the level some '
+                       f'species energies are computed at ({"; ".join(differing)}). Arkane will subtract '
+                       f'{_level_label(arkane_level)} atom energies from energies at another level, so the computed '
+                       f'H298 and NASA polynomials of those species are not formation enthalpies.')
+        warned = True
+    if solvated and arkane_level.solvation_method is None:
+        logger.warning(f'Species energies are computed with a solvation method ({"; ".join(solvated)}), but the '
+                       f'Arkane level of theory ({_level_label(arkane_level)}) is a gas-phase level: Arkane will '
+                       f'subtract its gas-phase atom energies from solvated energies (Arkane has no energy '
+                       f'corrections for solvated levels), so the computed H298 and NASA polynomials of those species '
+                       f'are not formation enthalpies.')
+        warned = True
+    return warned
 
 
 def process_adaptive_levels(adaptive_levels: list | None) -> dict | None:

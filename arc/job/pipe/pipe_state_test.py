@@ -14,6 +14,7 @@ import time
 import unittest
 
 from arc.job.pipe.pipe_state import (
+    TaskOwnershipError,
     TaskState,
     PipeRunState,
     TASK_TRANSITIONS,
@@ -21,7 +22,6 @@ from arc.job.pipe.pipe_state import (
     TASK_FAMILY_TO_JOB_TYPE,
     check_valid_transition,
     TaskSpec,
-    TaskOwnershipError,
     TaskStateRecord,
     generate_claim_token,
     initialize_task,

@@ -7,7 +7,7 @@ This module contains unit tests for ARC's common module
 
 import copy
 import datetime
-import logging
+import logging.handlers
 import os
 import shutil
 import tempfile
@@ -198,10 +198,73 @@ class TestCommon(unittest.TestCase):
         self.assertIsInstance(git_commit[0], str)
         self.assertIsInstance(git_commit[1], str)
 
+    def test_the_arc_release_is_read_once(self):
+        """Test that the ARC commit is the one of the first call, also in the log header, after the checkout moved"""
+        common.get_arc_git_head.cache_clear()
+        self.addCleanup(common.get_arc_git_head.cache_clear)
+        with patch('arc.common.get_git_commit', side_effect=[('a' * 40, 'date'), ('b' * 40, 'date')]):
+            with self.assertLogs('arc', level='INFO') as logs:
+                common.log_header(project='release_test')
+            self.assertIn('a' * 40, '\n'.join(logs.output))
+            self.assertEqual(common.get_arc_release(), {'arc_version': common.VERSION, 'arc_git_commit': 'a' * 40})
+
+    def test_an_unreadable_arc_commit_is_none(self):
+        """Test that ARC without a readable git HEAD states its version and a null commit"""
+        common.get_arc_git_head.cache_clear()
+        self.addCleanup(common.get_arc_git_head.cache_clear)
+        with patch('arc.common.get_git_commit', return_value=('', '')):
+            self.assertEqual(common.get_arc_release(), {'arc_version': common.VERSION, 'arc_git_commit': None})
+
+    def test_read_arc_release(self):
+        """Test reading the ARC release beside a log, and that a missing, broken or foreign record reads as None"""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        log = os.path.join(folder, 'output.out')
+        path = os.path.join(folder, common.ARC_RELEASE_FILENAME)
+        self.assertIsNone(common.read_arc_release(None))
+        self.assertIsNone(common.read_arc_release(log))
+        with open(log, 'w') as f:
+            f.write('log')
+        os.utime(log, (4e9, 4e9))
+        self.assertIsNone(common.read_arc_release(log))
+        for content, expected in [
+            ("{arc_version: '1.1.0', arc_git_commit: abc}", {'arc_version': '1.1.0', 'arc_git_commit': 'abc'}),
+            ("{arc_version: '1.1.0', arc_git_commit: null}", {'arc_version': '1.1.0', 'arc_git_commit': None}),
+            ('{arc_version: null}', None), ('[1, 2]', None), ('{unclosed: [', None), ('', None),
+        ]:
+            with self.subTest(content=content):
+                with open(path, 'w') as f:
+                    f.write(content)
+                self.assertEqual(common.read_arc_release(log), expected)
+
+    def test_a_log_older_than_the_record_has_no_arc_release(self):
+        """Test that the record of a job that has not written its log yet is not given to the earlier log beside it"""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        log, path = (os.path.join(folder, name) for name in ('output.out', common.ARC_RELEASE_FILENAME))
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'b' * 40}
+        common.save_yaml_file(path, release)
+        self.assertIsNone(common.read_arc_release(log))
+        with open(log, 'w') as f:
+            f.write('log')
+        for log_time, expected in [(1000, None), (2000, release), (3000, release)]:
+            with self.subTest(log_time=log_time):
+                os.utime(path, (2000, 2000))
+                os.utime(log, (log_time, log_time))
+                self.assertEqual(common.read_arc_release(log), expected)
+
     def test_get_git_branch(self):
         """Test the get_git_branch() function"""
         git_branch = common.get_git_branch()
         self.assertIsInstance(git_branch, str)
+
+    def test_submit_script_memory_mib(self):
+        """Test the submit_script_memory_mib() function"""
+        self.assertEqual(common.submit_script_memory_mib(14), 15770)
+        self.assertEqual(common.submit_script_memory_mib(14, capped=True), 15053)
+        self.assertEqual(common.submit_script_memory_mib(7.3), 8223)
+        self.assertEqual(common.submit_script_memory_mib(7.3, capped=True), 7849)
+        self.assertEqual(common.submit_script_memory_mib(0.5), 564)
 
     def test_time_lapse(self):
         """Test the time_lapse() function"""
@@ -209,6 +272,127 @@ class TestCommon(unittest.TestCase):
         time.sleep(2)
         lap = common.time_lapse(t0)
         self.assertEqual(lap, '00:00:02')
+
+    def test_time_lapse_beyond_a_day(self):
+        """Test that time_lapse() gives a whole number of days and stays readable by timedelta_from_str()"""
+        now = time.time()
+        self.assertEqual(common.time_lapse(now - 30 * 3600), '1 days, 06:00:00')
+        self.assertEqual(common.time_lapse(now - 3 * 86400), '3 days, 00:00:00')
+        self.assertEqual(common.time_lapse(now - (400 * 86400 + 1)), '400 days, 00:00:01')
+        for seconds in [6 * 3600, 23 * 3600 + 59 * 60 + 59, 30 * 3600, 3 * 86400, 400 * 86400 + 1]:
+            lap = common.time_lapse(now - seconds)
+            self.assertEqual(common.timedelta_from_str(lap), datetime.timedelta(seconds=seconds),
+                             msg=f'time_lapse() gave {lap!r}, which does not read back as {seconds} s')
+
+    def test_format_duration(self):
+        """Test the format_duration() function"""
+        self.assertEqual(common.format_duration(datetime.timedelta(0)), '0.0 s')
+        self.assertEqual(common.format_duration(datetime.timedelta(seconds=3.42)), '3.4 s')
+        self.assertEqual(common.format_duration(datetime.timedelta(minutes=7)), '7.0 m')
+        self.assertEqual(common.format_duration(datetime.timedelta(hours=13, minutes=7)), '13.1 h')
+        self.assertEqual(common.format_duration(datetime.timedelta(days=2, hours=3)), '2.1 d')
+        self.assertEqual(common.format_duration(datetime.timedelta(days=140, hours=1)), '140.0 d')
+
+    def test_format_duration_keeps_sub_minute_timings_distinct(self):
+        """Test that the sub-minute TS guess timings of a real run render to three distinct strings"""
+        rendered = [common.format_duration(datetime.timedelta(seconds=seconds))
+                    for seconds in [3.4, 16.8, 18.1]]
+        self.assertEqual(rendered, ['3.4 s', '16.8 s', '18.1 s'])
+        self.assertEqual(len(set(rendered)), 3)
+
+    def test_format_duration_unit_boundaries(self):
+        """Test that format_duration() steps up a unit rather than reporting a full unit's worth of the smaller"""
+        self.assertEqual(common.format_duration(datetime.timedelta(seconds=59.9)), '59.9 s')
+        self.assertEqual(common.format_duration(datetime.timedelta(seconds=59.99)), '1.0 m')
+        self.assertEqual(common.format_duration(datetime.timedelta(seconds=60)), '1.0 m')
+        self.assertEqual(common.format_duration(datetime.timedelta(minutes=59.99)), '1.0 h')
+        self.assertEqual(common.format_duration(datetime.timedelta(hours=23.99)), '1.0 d')
+
+    def test_format_duration_spans_seconds_to_days(self):
+        """Test that format_duration() gives one decimal place and a unit symbol across its whole range"""
+        rendered = [common.format_duration(datetime.timedelta(seconds=seconds))
+                    for seconds in [0, 0.05, 3.4, 59.9, 60, 3599, 3600, 86399, 86400, 12096000, 864000000]]
+        self.assertEqual(rendered, ['0.0 s', '0.1 s', '3.4 s', '59.9 s', '1.0 m', '1.0 h', '1.0 h',
+                                    '1.0 d', '1.0 d', '140.0 d', '10000.0 d'])
+        for cell in rendered:
+            self.assertRegex(cell, r'^\d+\.\d [smhd]$')
+
+    def test_format_duration_from_str(self):
+        """Test that format_duration() accepts the str() representation of a timedelta"""
+        for delta in [datetime.timedelta(seconds=3.42),
+                      datetime.timedelta(hours=13, minutes=7, seconds=6.5),
+                      datetime.timedelta(days=1, seconds=12),
+                      datetime.timedelta(days=2, hours=3)]:
+            self.assertEqual(common.format_duration(str(delta)), common.format_duration(delta))
+
+    def test_format_duration_uninterpretable(self):
+        """Test that format_duration() reports an absent or negative duration as an empty string"""
+        for duration in [None, '', 'not a duration', 24, datetime.timedelta(seconds=-1)]:
+            self.assertEqual(common.format_duration(duration), '')
+
+    def test_format_duration_reads_a_string_exactly_as_timedelta_from_str_does(self):
+        """Test that format_duration() and timedelta_from_str() agree on every duration string"""
+        for time_str in ['0:00:00', '0:00:00.500000', '0:00:03.4', '0:00:03.420000', '0:00:16.8', '0:00:18.1',
+                         '0:17:05', '13:07:06.500000', '1 day, 0:00:00', '2 days, 3:00:00', '400 days, 0:00:01',
+                         '-1 day, 23:59:59', '-3 days, 5:00:00', '1hr2m3s', '45s',
+                         '', '   ', 'not a duration', '3:04', 'None']:
+            self.assertEqual(common.format_duration(time_str),
+                             common.format_duration(common.timedelta_from_str(time_str)),
+                             msg=f'{time_str!r} is read differently by the two entry points')
+        self.assertEqual([common.format_duration(time_str) for time_str in ['0:00:03.4', '0:00:16.8', '0:00:18.1']],
+                         ['3.4 s', '16.8 s', '18.1 s'])
+        self.assertEqual(common.format_duration('0:00:00'), '0.0 s')
+        self.assertEqual(common.format_duration('0:00:00.500000'), '0.5 s')
+        self.assertEqual(common.format_duration('2 days, 3:00:00'), '2.1 d')
+        self.assertEqual(common.format_duration('-1 day, 23:59:59'), '')
+        self.assertEqual(common.timedelta_from_str('-1 day, 23:59:59'), datetime.timedelta(seconds=-1))
+        self.assertEqual(common.format_duration('not a duration'), '')
+
+    def test_format_duration_does_not_warn_for_an_absent_duration(self):
+        """Test that format_duration() reports an absent duration quietly, without a parse warning"""
+        with self.assertNoLogs('arc', level='WARNING'):
+            for duration in [None, '', '   ', datetime.timedelta(seconds=-1)]:
+                self.assertEqual(common.format_duration(duration), '')
+
+    def test_format_table(self):
+        """Test the format_table() function"""
+        table = common.format_table(headers=['Label', ('H298', '(kJ/mol)')],
+                                    rows=[['CH4', '-74.60'], ['a longer label', '1.00']],
+                                    alignments='<>',
+                                    )
+        self.assertEqual(table, ['Label               H298',
+                                 '                (kJ/mol)',
+                                 '--------------  --------',
+                                 'CH4               -74.60',
+                                 'a longer label      1.00'])
+
+    def test_format_table_column_widths(self):
+        """Test that format_table() sizes each column to its widest entry, header or cell"""
+        table = common.format_table(headers=['A', 'BBBBB'], rows=[['CCC', 'D']], separator='|', rule_char='')
+        self.assertEqual(table, ['A  |BBBBB', 'CCC|D'])
+
+    def test_format_table_no_rows(self):
+        """Test that format_table() renders the header alone when there are no rows"""
+        self.assertEqual(common.format_table(headers=['A', 'BB'], rows=[]), ['A  BB', '-  --'])
+
+    def test_format_table_raises_on_a_ragged_row(self):
+        """Test that format_table() rejects a row or an alignment string that does not match the headers"""
+        with self.assertRaises(InputError):
+            common.format_table(headers=['A', 'B'], rows=[['1']])
+        with self.assertRaises(InputError):
+            common.format_table(headers=['A', 'B'], rows=[['1', '2']], alignments='<')
+
+    def test_format_table_raises_input_error_on_a_bad_cell_or_alignment(self):
+        """Test that format_table() reports a non-string cell or an unknown alignment as an InputError"""
+        for row in [[None, '2'], [1, '2'], [['1'], '2']]:
+            with self.assertRaises(InputError):
+                common.format_table(headers=['A', 'B'], rows=[row])
+        with self.assertRaises(InputError):
+            common.format_table(headers=['A', 'B'], rows=[['1', '2']], alignments='<x')
+
+    def test_format_table_with_an_empty_header(self):
+        """Test that format_table() renders a column with an empty multi-line header and no rows"""
+        self.assertEqual(common.format_table(headers=[()], rows=[]), [''])
 
     def test_check_ess_settings(self):
         """Test the check_ess_settings function"""
@@ -689,6 +873,14 @@ class TestCommon(unittest.TestCase):
         self.assertFalse(common.is_str_float('D_3_5_7_4'))
         self.assertFalse(common.is_str_float('--'))
 
+    def test_get_finite_float(self):
+        """Test the get_finite_float() function"""
+        self.assertEqual(common.get_finite_float('125.84'), 125.84)
+        self.assertEqual(common.get_finite_float('-6e02'), -600.0)
+        self.assertEqual(common.get_finite_float(' -39.778648884742 '), -39.778648884742)
+        for value in ['NaN', 'nan', 'inf', '-inf', 'Infinity', '********', 'energy', ' ', '', None]:
+            self.assertIsNone(common.get_finite_float(value), msg=repr(value))
+
     def test_is_str_int(self):
         """Test the is_str_int() function"""
         self.assertTrue(common.is_str_int('0'))
@@ -719,6 +911,23 @@ class TestCommon(unittest.TestCase):
 3    H         u0 {1,S}
 4    H         u0 {1,S}
 5    [O2d,S2d] u0 {2,D}""")
+
+    def test_join_stream_lines(self):
+        """Test the join_stream_lines() function"""
+        self.assertEqual(common.join_stream_lines(None), '')
+        self.assertEqual(common.join_stream_lines([]), '')
+        self.assertEqual(common.join_stream_lines(''), '')
+        self.assertEqual(common.join_stream_lines('  qstat: cannot connect to server  '),
+                         'qstat: cannot connect to server')
+        self.assertEqual(common.join_stream_lines(['qstat: cannot connect to server\n',
+                                                   'qstat: Connection refused\n']),
+                         'qstat: cannot connect to server qstat: Connection refused')
+        self.assertEqual(common.join_stream_lines(('a', 'b')), 'a b')
+        self.assertEqual(common.join_stream_lines([b'qstat: cannot connect to server\n']),
+                         'qstat: cannot connect to server')
+        self.assertEqual(common.join_stream_lines(b'qstat: cannot connect to server'),
+                         'qstat: cannot connect to server')
+        self.assertEqual(common.join_stream_lines([b'\xff invalid utf-8']), '� invalid utf-8')
 
     def test_get_element_mass(self):
         """Test determining the mass of an atom"""
@@ -1082,6 +1291,34 @@ class TestCommon(unittest.TestCase):
         content['running_jobs'] = {'H2O': [{'project_directory': '/stated/proj/'}]}
         self.assertEqual(common.find_old_project_directory(content, '/new'), '/stated/proj')
 
+    def test_get_test_project_name(self):
+        """Test getting a pytest-xdist worker scoped project name"""
+        original = os.environ.get('PYTEST_XDIST_WORKER')
+        self.addCleanup(self._restore_xdist_worker_env, original)
+        os.environ.pop('PYTEST_XDIST_WORKER', None)
+        self.assertEqual(common.get_test_project_name('project_1'), 'project_1')
+        os.environ['PYTEST_XDIST_WORKER'] = 'gw3'
+        self.assertEqual(common.get_test_project_name('project_1'), 'project_1_gw3')
+
+    def test_get_test_project_directory(self):
+        """Test getting a pytest-xdist worker scoped project directory"""
+        original = os.environ.get('PYTEST_XDIST_WORKER')
+        self.addCleanup(self._restore_xdist_worker_env, original)
+        os.environ['PYTEST_XDIST_WORKER'] = 'gw5'
+        self.assertEqual(common.get_test_project_directory('project_2'),
+                         os.path.join(common.ARC_PATH, 'Projects', 'project_2_gw5'))
+        os.environ.pop('PYTEST_XDIST_WORKER', None)
+        self.assertEqual(common.get_test_project_directory('project_2'),
+                         os.path.join(common.ARC_PATH, 'Projects', 'project_2'))
+
+    @staticmethod
+    def _restore_xdist_worker_env(original: str | None):
+        """Restore the PYTEST_XDIST_WORKER environment variable to its original value"""
+        if original is None:
+            os.environ.pop('PYTEST_XDIST_WORKER', None)
+        else:
+            os.environ['PYTEST_XDIST_WORKER'] = original
+
     def test_estimate_orca_mem_cpu_requirement(self):
         """Test estimating memory and cpu requirements for an Orca job."""
         num_heavy_atoms_0 = 0
@@ -1348,6 +1585,41 @@ class TestCommon(unittest.TestCase):
         self.assertIn('0:00:00.5', str_delta)
         reconstructed_delta = common.timedelta_from_str(str_delta)
         self.assertIsInstance(reconstructed_delta, datetime.timedelta)
+        self.assertEqual(reconstructed_delta, delta)
+
+        self.assertEqual(common.timedelta_from_str('0:00:03.420000'),
+                         datetime.timedelta(seconds=3, microseconds=420000))
+        self.assertEqual(common.timedelta_from_str('2 days, 3:00:00'), datetime.timedelta(days=2, hours=3))
+        self.assertEqual(common.timedelta_from_str('1 day, 0:00:00'), datetime.timedelta(days=1))
+        self.assertEqual(common.timedelta_from_str('400 days, 0:00:01'), datetime.timedelta(days=400, seconds=1))
+        self.assertEqual(common.timedelta_from_str('-1 day, 23:59:59'), datetime.timedelta(seconds=-1))
+
+        self.assertEqual(common.timedelta_from_str('0:00:00'), datetime.timedelta(0))
+        self.assertIsNotNone(common.timedelta_from_str('0:00:00'))
+
+        self.assertEqual(common.timedelta_from_str('1hr2m3s'), datetime.timedelta(hours=1, minutes=2, seconds=3))
+        self.assertEqual(common.timedelta_from_str('45s'), datetime.timedelta(seconds=45))
+        self.assertEqual(common.timedelta_from_str('2m'), datetime.timedelta(minutes=2))
+
+        for time_str in ['', '   ', '0', 'None', 'nonsense', '1:2', '3:04', 'hrms', '0:00:03.42x']:
+            self.assertIsNone(common.timedelta_from_str(time_str), msg=f'{time_str!r} must not parse')
+        self.assertIsNone(common.timedelta_from_str(None))
+        self.assertIsNone(common.timedelta_from_str(5))
+
+    def test_timedelta_from_str_round_trip(self):
+        """Test that timedelta_from_str() inverts str() for a spread of durations"""
+        for delta in [datetime.timedelta(0),
+                      datetime.timedelta(microseconds=1),
+                      datetime.timedelta(seconds=0.5),
+                      datetime.timedelta(seconds=3, microseconds=420000),
+                      datetime.timedelta(minutes=17, seconds=5),
+                      datetime.timedelta(hours=26, minutes=3, seconds=9, microseconds=123456),
+                      datetime.timedelta(days=2, hours=3),
+                      datetime.timedelta(days=400, seconds=1),
+                      datetime.timedelta(seconds=-1),
+                      datetime.timedelta(days=-3, hours=5),
+                      ]:
+            self.assertEqual(common.timedelta_from_str(str(delta)), delta, msg=f'failed to round-trip {str(delta)!r}')
 
     def test_torsions_to_scans(self):
         """Test the torsions_to_scans() function"""
@@ -1610,6 +1882,69 @@ class TestInitializeLogDeferredWarnings(unittest.TestCase):
         common.initialize_log(log_file=self.log_file, project='test_deferred_warnings')
         common.initialize_log(log_file=self.log_file, project='test_deferred_warnings')
         self.assertEqual(self._read_log().count('only flushed once'), 1)
+
+
+class TestRouteLoggerToArcLog(unittest.TestCase):
+    """route_logger_to_arc_log() hands a named logger's records to ARC's handlers for one block."""
+
+    name = 'route_logger_to_arc_log_test_package'
+
+    def setUp(self):
+        saved = list(common.logger.handlers)
+        self.addCleanup(self._restore_arc_handlers, saved)
+        for handler in saved:
+            common.logger.removeHandler(handler)
+        self.handler = logging.handlers.BufferingHandler(capacity=100)
+        self.handler.setLevel(logging.DEBUG)
+        common.logger.addHandler(self.handler)
+        self.target = logging.getLogger(self.name)
+        self.addCleanup(self.target.setLevel, logging.NOTSET)
+
+    @staticmethod
+    def _restore_arc_handlers(saved):
+        for handler in list(common.logger.handlers):
+            common.logger.removeHandler(handler)
+        for handler in saved:
+            common.logger.addHandler(handler)
+
+    def test_info_and_above_from_the_logger_and_its_children_are_routed(self):
+        with common.route_logger_to_arc_log(self.name):
+            self.assertFalse(self.target.propagate)
+            logging.getLogger(f'{self.name}.child').debug('debug record')
+            logging.getLogger(f'{self.name}.child').info('info record')
+            self.target.warning('warning record')
+        self.assertEqual([record.getMessage() for record in self.handler.buffer],
+                         ['info record', 'warning record'])
+
+    def test_the_logger_is_restored_when_the_block_raises(self):
+        self.target.setLevel(logging.ERROR)
+
+        def raise_inside_the_block():
+            with common.route_logger_to_arc_log(self.name):
+                raise RuntimeError('raised inside the block')
+
+        self.assertRaises(RuntimeError, raise_inside_the_block)
+        self.assertEqual(self.target.handlers, [])
+        self.assertEqual(self.target.level, logging.ERROR)
+        self.assertTrue(self.target.propagate)
+
+    def test_a_nested_block_adds_no_second_handler(self):
+        with common.route_logger_to_arc_log(self.name):
+            with common.route_logger_to_arc_log(self.name):
+                self.assertEqual(self.target.handlers, [self.handler])
+                self.target.warning('nested record')
+            self.assertEqual(self.target.handlers, [self.handler])
+            self.assertFalse(self.target.propagate)
+        self.assertEqual([record.getMessage() for record in self.handler.buffer], ['nested record'])
+        self.assertEqual(self.target.handlers, [])
+        self.assertTrue(self.target.propagate)
+
+    def test_a_logger_without_arc_handlers_is_left_untouched(self):
+        common.logger.removeHandler(self.handler)
+        with common.route_logger_to_arc_log(self.name):
+            self.assertEqual(self.target.handlers, [])
+            self.assertEqual(self.target.level, logging.NOTSET)
+            self.assertTrue(self.target.propagate)
 
 
 class TestCheckRemotePathsOfPathNamingAdapters(unittest.TestCase):
@@ -1886,6 +2221,8 @@ class TestRebaseRestartPaths(unittest.TestCase):
         path = 'calcs/Species/x/job_a1/output.out'
         self.make_files(f'{self.here}/{path}')
         for name, build in {'checkfile': lambda p: {'checkfile': p},
+                            'conformer_logs': lambda p: {'conformer_logs': [None, p]},
+                            'freq_log_path': lambda p: {'nmd_record': {'freq_log_path': p}},
                             'log_path': lambda p: {'ts_guesses': [{'log_path': p}]},
                             'method_source_paths': lambda p: {'ts_guesses': [{'method_source_paths': {'xtb_gsm': p}}]},
                             'scan_path': lambda p: {'rotors_dict': {0: {'scan_path': p}}},
@@ -1940,7 +2277,9 @@ class TestRebaseRestartPaths(unittest.TestCase):
 
         def species(project: str) -> dict:
             path = f'{project}/{place}'
-            return {'log': {'derived_stability_verdict': {'log': path}},
+            return {'conformer_logs': {'conformer_logs': [None, path]},
+                    'freq_log_path': {'nmd_record': {'freq_log_path': path}},
+                    'log': {'derived_stability_verdict': {'log': path}},
                     'log_path': {'ts_guesses': [{'log_path': path}]},
                     'method_source_paths': {'ts_guesses': [{'method_source_paths': {'xtb_gsm': path}}]},
                     'scan_path': {'rotors_dict': {0: {'scan_path': path}}}}.get(field, {field: path})
@@ -1954,19 +2293,22 @@ class TestRebaseRestartPaths(unittest.TestCase):
 
     def test_left_path_moves_when_its_file_is_only_here(self):
         """Test that each path ARC saves in a species moves with a warning if its file is only in this project"""
-        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+        for field in ['checkfile', 'conformer_logs', 'freq_log_path', 'log', 'log_path', 'method_source_paths',
+                      'scan_path']:
             with self.subTest(field=field):
                 self.check_path_left_in_the_other_project(field, files_in=[self.here], moves=True)
 
     def test_left_path_stays_when_its_file_is_still_there(self):
         """Test that a path of another project stays when its file is there, though this project has one as well"""
-        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+        for field in ['checkfile', 'conformer_logs', 'freq_log_path', 'log', 'log_path', 'method_source_paths',
+                      'scan_path']:
             with self.subTest(field=field):
                 self.check_path_left_in_the_other_project(field, files_in=[self.here, self.other], moves=False)
 
     def test_left_path_stays_when_its_file_is_nowhere(self):
         """Test that a path of another project stays when neither project has its file"""
-        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+        for field in ['checkfile', 'conformer_logs', 'freq_log_path', 'log', 'log_path', 'method_source_paths',
+                      'scan_path']:
             with self.subTest(field=field):
                 self.check_path_left_in_the_other_project(field, files_in=[], moves=False)
 

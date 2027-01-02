@@ -27,30 +27,62 @@ ENGINE_REASON_FUNCTIONS = {'autotst': autotst_ts.engine_unavailable_reason,
                            }
 
 
-def orca_neb_unavailable_reason(ess_settings: dict | None) -> str | None:
+def _ess_server_unavailable_reason(ess_settings: dict | None, ess: str, ess_name: str, adapter_name: str) -> str | None:
     """
-    Report why Orca NEB cannot run. It is a queue adapter that runs Orca on the first server of the ESS
-    settings' 'orca' entry. That server is looked up in the servers settings case-insensitively, as the
-    input check does.
+    Report why a queue adapter that runs on the server of an ESS cannot run. Its job goes to the first server
+    of the ESS settings' entry for that ESS. That server is looked up in the servers settings case-insensitively,
+    as the input check does.
     Empty ESS settings fall back to ``global_ess_settings``, as the job itself does.
 
     Args:
         ess_settings (dict, optional): The run's ESS settings, mapping software to a server or a list of servers.
+        ess (str): The ESS settings key, e.g., ``'orca'``.
+        ess_name (str): The name of the ESS in the reason, e.g., ``'Orca'``.
+        adapter_name (str): The name of the adapter in the reason, e.g., ``'Orca NEB'``.
+
+    Returns:
+        str | None: ``None`` if the adapter has a usable server, otherwise the reason.
+    """
+    effective_ess_settings = ess_settings or global_ess_settings or dict()
+    server = resolve_job_server(effective_ess_settings, ess)
+    if not isinstance(server, str) or not server:
+        return (f"no server is set for {ess!r} in the ESS settings (got {effective_ess_settings.get(ess)!r}), "
+                f"and {adapter_name} runs on the {ess_name} server; map {ess!r} to a server that runs {ess_name} "
+                f"in global_ess_settings")
+    if server.lower() not in {name.lower() for name in servers}:
+        return f"the {ess!r} ESS settings name the server {server!r}, which is not defined in the servers settings"
+    return None
+
+
+def orca_neb_unavailable_reason(ess_settings: dict | None) -> str | None:
+    """
+    Report why Orca NEB, which runs on the Orca server, cannot run.
+
+    Args:
+        ess_settings (dict, optional): The run's ESS settings.
 
     Returns:
         str | None: ``None`` if Orca NEB has a usable server, otherwise the reason.
     """
-    effective_ess_settings = ess_settings or global_ess_settings or dict()
-    server = resolve_job_server(effective_ess_settings, 'orca')
-    if not isinstance(server, str) or not server:
-        return (f"no server is set for 'orca' in the ESS settings (got {effective_ess_settings.get('orca')!r}), "
-                f"and Orca NEB runs on the Orca server; map 'orca' to a server that runs Orca in global_ess_settings")
-    if server.lower() not in {name.lower() for name in servers}:
-        return f"the 'orca' ESS settings name the server {server!r}, which is not defined in the servers settings"
-    return None
+    return _ess_server_unavailable_reason(ess_settings, ess='orca', ess_name='Orca', adapter_name='Orca NEB')
 
 
-SERVER_REASON_FUNCTIONS = {'orca_neb': orca_neb_unavailable_reason}
+def qst2_unavailable_reason(ess_settings: dict | None) -> str | None:
+    """
+    Report why QST2, which runs on the Gaussian server, cannot run.
+
+    Args:
+        ess_settings (dict, optional): The run's ESS settings.
+
+    Returns:
+        str | None: ``None`` if QST2 has a usable server, otherwise the reason.
+    """
+    return _ess_server_unavailable_reason(ess_settings, ess='gaussian', ess_name='Gaussian', adapter_name='QST2')
+
+
+SERVER_REASON_FUNCTIONS = {'orca_neb': orca_neb_unavailable_reason,
+                           'qst2': qst2_unavailable_reason,
+                           }
 
 
 def ts_adapter_unavailable_reason(adapter: str, ess_settings: dict | None) -> str | None:

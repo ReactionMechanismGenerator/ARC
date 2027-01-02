@@ -5,6 +5,7 @@ Includes spawning, terminating, checking, and troubleshooting various jobs
 
 from __future__ import annotations
 
+import ast
 import datetime
 import glob
 import itertools
@@ -24,14 +25,24 @@ import arc.parser.parser as parser
 from arc import plotter
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, get_conformer_job_name, get_i_from_job_name, is_conformer_job,
                                record_ts_check_warning, sum_time_delta)
-from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
+from arc.checks.freq import (FREQ_ONLY_LINEARIZATION_TOLERANCE, LinearModeShortfall, get_linear_mode_count_mismatch,
+                             is_same_linear_geometry)
+from arc.checks.ts import (check_imaginary_frequencies,
+                           check_irc_species_and_rxn,
+                           check_ts,
+                           get_irc_endpoint_start_xyz,
+                           get_ts_reacting_bonds)
 from arc.common import (ARC_PATH,
+                        almost_equal_coords,
                         extremum_list,
+                        format_duration,
+                        format_table,
                         get_angle_in_180_range,
                         get_logger,
                         get_number_with_ordinal_indicator,
                         get_single_bond_length,
                         is_angle_linear,
+                        read_arc_release,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
@@ -41,6 +52,7 @@ from arc.common import (ARC_PATH,
 from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError,
                             InputError,
+                            JobError,
                             QueueQueryError,
                             SchedulerError,
                             SettingsError,
@@ -49,49 +61,61 @@ from arc.exceptions import (DependencyError,
                             )
 from arc.imports import local_settings_keys, repo_default_ts_adapters, settings
 from arc.job.adapters.common import (adopted_reference_is_unrestricted,
-                                     all_families_ts_adapters,
-                                     default_incore_adapters,
-                                     derived_reference_is_unrestricted,
-                                     job_scf_reference_is_restricted,
-                                     level_admits_a_broken_symmetry_reference,
-                                     REFERENCE_CHANGE_AVAILABLE_KEY,
-                                     resolve_ts_adapters,
-                                     ts_adapter_install_targets,
-                                     ts_adapters_by_rmg_family,
-                                     ts_adapters_for_unknown_unimolecular)
+                                      all_families_ts_adapters,
+                                      default_incore_adapters,
+                                      derived_reference_is_unrestricted,
+                                      get_scan_trsh,
+                                      job_has_constraints,
+                                      job_scf_reference_is_restricted,
+                                      level_admits_a_broken_symmetry_reference,
+                                      REFERENCE_CHANGE_AVAILABLE_KEY,
+                                      resolve_ts_adapters,
+                                      ts_adapter_install_targets,
+                                      ts_adapters_by_rmg_family,
+                                      ts_adapters_for_unknown_unimolecular)
 from arc.job.adapters.gaussian import get_gaussian_basis
+from arc.job.adapters.orca import strip_orca_ri_cosx_keywords
 from arc.job.adapters.ts.availability import ts_adapter_unavailable_reason
 from arc.job.adapters.ts.crest import setting_unavailable_reason as crest_setting_unavailable_reason
+from arc.job.adapters.ts.linear_utils.postprocess import has_detached_hydrogen
 from arc.job.factory import job_factory
+from arc.job.input_options import job_input_options, set_recorded_input_options
 from arc.job.local import check_running_jobs_ids
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner
-from arc.job.pipe.pipe_run import rotor_scan_1d_task_id
-from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_task_state
+from arc.job.pipe.pipe_run import is_stale_ts_task, rotor_scan_1d_task_id
+from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_task_spec, read_task_state
 from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, queue_outage_limit
 from arc.job.ssh import queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client
-from arc.job.trsh import (scan_quality_check,
+from arc.job.trsh import (GAUSSIAN_CARTESIAN_JOB_TYPES,
+                          REMEDIES_KEY,
+                          get_gaussian_restart_xyz,
+                          scan_quality_check,
                           trsh_conformer_isomorphism,
                           trsh_ess_job,
                           trsh_negative_freq,
                           trsh_scan_job,
                           )
-from arc.level import Level
+from arc.level import (Level, append_irc_log_entry, get_ess_method_spelling, set_recorded_irc_level,
+                       set_recorded_irc_log_level, set_recorded_level)
 from arc.species.species import (ARCSpecies,
+                                 CONFORMER_ENERGY_KIND_ELECTRONIC,
                                  are_coords_compliant_with_graph,
                                  check_label,
+                                 colliding_atoms,
                                  determine_rotor_symmetry,
                                  is_reactive_ring_rejection,
                                  TSGuess)
 from arc.species.converter import (check_isomorphism,
                                    compare_confs,
+                                   str_to_xyz,
                                    xyz_to_coords_list,
                                    xyz_to_dmat,
                                    xyz_to_str,
                                    )
 from arc.species.perceive import perceive_molecule_from_xyz
-from arc.species.vectors import get_angle, calculate_dihedral_angle
+from arc.species.vectors import calculate_dihedral_angle, calculate_distance, get_angle
 
 if TYPE_CHECKING:
     from arc.job.adapter import JobAdapter
@@ -100,10 +124,17 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 
+
+TS_GEOMETRY_JOB_TYPES: tuple[str, ...] = ('opt', 'optfreq', 'composite', 'freq')
+"""tuple: The job types that determine or validate a TS geometry, and may therefore reject a TS guess.
+Refinement job types (``scan``, ``directed_scan``, ``sp``, ``irc``, ``orbitals``, ``onedmin``) report on a
+geometry rather than establish it, so their failure must not discard an otherwise valid TS."""
+
 _TS_GUESS_METHOD_TO_PATHS_KEY = {
     'orca_neb': 'neb',
     'xtb_gsm': 'gsm',
     'xtb-gsm': 'gsm',
+    'qst2': 'qst2',
 }
 
 
@@ -132,12 +163,24 @@ def get_level_name(level: Level | dict | str) -> str:
     """
     Name a level of theory by what decides its energy, e.g., ``'wb97xd/def2tzvp'`` for wB97XD/def2-TZVP in Gaussian.
 
-    The program, its version, and the ``args`` are left out. The name of a ``def2-`` basis is the one that Gaussian
-    uses, and CBS-QB3-Paraskevas is named CBS-QB3, as it is run.
+    The program, its version, and the ``args`` are left out. The names of the method and of a ``def2-`` basis are the
+    ones that Gaussian uses, and CBS-QB3-Paraskevas is named CBS-QB3, as it is run. The ``/ri`` that the ORCA
+    troubleshooting appends to an F12 method is left out, so that its energy counts as one of the asked level.
     """
     name = level if isinstance(level, str) else Level(repr=level).string_representation(include_args=False)
     name = re.sub(r", software(_version)?: [^,']*", '', name.lower())
+    method, separator, rest = name.replace('-f12/ri', '-f12').partition('/')
+    name = get_ess_method_spelling(method, 'gaussian') + separator + rest
     return name.replace('def2-', 'def2').replace('cbs-qb3-paraskevas', 'cbs-qb3')
+
+
+def with_gaussian_basis_name(level: Level) -> Level:
+    """Get a copy of a level in which the basis set has the name that Gaussian uses, if Gaussian runs the level."""
+    level = level.copy()
+    if level.software == 'gaussian' and level.basis is not None:
+        level.basis = get_gaussian_basis(level.basis)
+    return level
+
 
 LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     default_job_types, default_ts_adapters, max_ess_trsh, max_rotor_trsh, rotor_scan_resolution, servers_dict = \
@@ -146,6 +189,8 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     settings['rotor_scan_resolution'], settings['servers']
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
+LINEAR_MODE_COUNT_MESSAGE = 'wrong number of vibrational frequencies for a linear species; '
+LINEARIZED_GEOMETRY_NOTE = 'Geometry projected onto a line to recover the 3N-5 vibrational modes of a linear species; '
 NO_FREQ_MESSAGE = 'no usable frequencies in the output of a frequency calculation; '
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
@@ -174,6 +219,39 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
                                 'reference followed by MRCI or CASPT2) is what this species calls for; '
 
 MAX_S_SQUARED_DEVIATION = 0.1
+
+GAUSSIAN_OPT_REMEDY_OPTION = r'(?:maxcycles?=\d+|rfo|gdiis|gediis|cartesian|noeigen|calcfc|recalcfc=\d+|calcall)'
+GAUSSIAN_SCF_REMEDY_OPTION = r'(?:x?qc|cdiis|damp|ndamp=\d+|nodiis|fermi|noincfock|novaracc|maxcycles?=\d+)'
+CONVERGENCE_REMEDY_PATTERNS = {
+    'gaussian': {
+        'server': r'.*',
+        'trsh': (rf'opt=\({GAUSSIAN_OPT_REMEDY_OPTION}(?:,{GAUSSIAN_OPT_REMEDY_OPTION})*\)'
+                 rf'|scf=\({GAUSSIAN_SCF_REMEDY_OPTION}(?:,{GAUSSIAN_SCF_REMEDY_OPTION})*\)'
+                 r'|irc=\((?:maxcycle=\d+|lqa)(?:,(?:maxcycle=\d+|lqa))*\)'
+                 r'|nosymm|int=\(acc2e=14\)|guess=indo'),
+    },
+    'qchem': {
+        'server': r'.*',
+        'trsh': r'geom_opt_max_cycles\s+\d+|scf_algorithm\s+diis_gdm|max_scf_cycles\s+\d+|sym_ignore\s+true',
+    },
+    'molpro': {'server': r'.*', 'shift': r'shift,-1\.0,-0\.5;'},
+    'orca': {'server': r'.*'},
+    'terachem': {'server': r'.*'},
+}
+CONVERGENCE_REMEDY_FIELDS = {
+    'gaussian': {'opt': GAUSSIAN_OPT_REMEDY_OPTION, 'opt_max_cycles': r'.*', 'scf': GAUSSIAN_SCF_REMEDY_OPTION,
+                 'xqc_allowed': r'.*', 'irc': r'maxcycle=\d+|lqa', 'guess': r'indo',
+                 'two_electron_accuracy': r'14', 'cc_max_cycles': r'.*', 'nosymm': r'.*'},
+    'qchem': {'geom_opt_max_cycles': r'.*', 'scf_algorithm': r'.*', 'max_scf_cycles': r'.*', 'scf_guess': r'sap',
+              'incdft': r'.*', 'geom_opt_initial_hessian': r'.*', 'geom_opt_recompute_hessian_cycles': r'.*',
+              'geom_opt_coordinates': r'.*', 'ignore_symmetry': r'.*'},
+    'molpro': {'shift_closed': r'.*', 'shift_open': r'.*', 'hf_so_sci': r'.*', 'hf_maxdis': r'.*', 'hf_iptyp': r'.*',
+               'hf_nitord': r'.*', 'memory_mw_per_process': r'.*', 'optg_numhess': r'.*'},
+}
+"""
+The fields of the structured remedies of each ESS (see ``ESSRemedies``) that only help a job converge, with the values
+for which that holds. Every other field or value can change the energy, and stays in ``job_level_signature()``.
+"""
 
 IRC_MIN_ENERGY_DROP = 5.0
 IRC_MIN_ENDPOINT_DISPLACEMENT = 0.3
@@ -222,6 +300,146 @@ the orbitals a ``ROTATE`` would mix needs their index and irreducible representa
 that adapter has neither at the point it writes its input nor a ``nosym`` geometry to make
 unambiguous.
 """
+
+
+def format_energy_gap(energy_gap: float | None) -> str:
+    """
+    Describe how much lower a conformer found by a rotor scan is.
+
+    Args:
+        energy_gap (float, optional): The energy gap in kJ/mol.
+
+    Returns:
+        str: A phrase such as '3.20 kJ/mol lower'.
+    """
+    return f'{energy_gap:.2f} kJ/mol lower' if energy_gap is not None else 'lower by an unknown amount'
+
+
+def is_same_conformer(d_dihedral: float | None,
+                      d_energy: float | None,
+                      energy_gap: float | None = None,
+                      ) -> bool:
+    """
+    Check whether a re-optimization returned to the conformer it started from before a conformer change,
+    or to a symmetry-equivalent copy of it (e.g., a methyl rotated by 120 degrees).
+    A known energy change decides: an unchanged energy means the lower conformer was not reached, whatever the
+    dihedral. When the energy is unknown, or the scan's energy gap is itself below the energy tolerance (a nearly
+    free rotor), the dihedral decides: a missing energy change counts as the same energy, and a missing dihedral
+    change does not count as the same dihedral.
+
+    Args:
+        d_dihedral (float, optional): The absolute change of the scanned dihedral angle in degrees.
+        d_energy (float, optional): The absolute change of the electronic energy in kJ/mol.
+        energy_gap (float, optional): How much lower the scan found the conformer, in kJ/mol.
+
+    Returns:
+        bool: Whether the re-optimization returned to the same conformer.
+    """
+    if d_energy is not None and (energy_gap is None or energy_gap >= 0.1):
+        return d_energy < 0.1
+    return d_dihedral is not None and d_dihedral < 2.0 and (d_energy is None or d_energy < 0.1)
+
+
+def job_level_signature(job: JobAdapter) -> str:
+    """
+    Get the level of theory and energy-affecting or unrecognized troubleshooting arguments of a job.
+    Known convergence remedies and server overrides do not change the signature. A basis override such as
+    Molpro's 'vdz' does. Energies of jobs with different signatures are not comparable.
+
+    Args:
+        job (JobAdapter): The job.
+
+    Returns:
+        str: The signature.
+    """
+    trsh = (job.args or dict()).get('trsh') or dict()
+    return normalize_job_level_signature(
+        f'{job.level} | {sorted(trsh.items()) if isinstance(trsh, dict) else trsh}',
+        software=getattr(job.level, 'software', None))
+
+
+def drop_convergence_remedies(remedies: dict, software: str) -> dict:
+    """
+    Remove the remedies that only help a job converge from structured remedies (see ``CONVERGENCE_REMEDY_FIELDS``).
+
+    Args:
+        remedies (dict): The dictionary representation of the remedies, tagged with their software.
+        software (str): The software of the job's level. Remedies of another software are all kept.
+
+    Returns:
+        dict: The remaining remedies with their software tag, empty if none remain.
+    """
+    fields = CONVERGENCE_REMEDY_FIELDS.get(software, dict()) if remedies.get('software') == software else dict()
+    kept = dict()
+    for name, value in sorted(remedies.items()):
+        values = [item for item in (value if isinstance(value, (list, tuple)) else [value])
+                  if not re.fullmatch(fields.get(name, r'(?!)'), str(item), re.IGNORECASE)]
+        if name != 'software' and values:
+            kept[name] = values if isinstance(value, (list, tuple)) else value
+    return {'software': remedies.get('software'), **kept} if kept else kept
+
+
+def normalize_job_level_signature(signature: str | None, software: str | None = None) -> str | None:
+    """
+    Remove known convergence remedies from a current or restart-file job level signature.
+    Missing signatures and signatures with unrecognized formats are returned unchanged.
+    Unrecognized troubleshooting arguments are retained in the signature.
+    Both structured remedies (under ``REMEDIES_KEY``) and the remedy text of earlier versions of ARC are read.
+
+    Args:
+        signature (str, optional): The stored level and troubleshooting signature.
+        software (str, optional): The job level's software; read from the outer stored level when omitted.
+
+    Returns:
+        str | None: The normalized signature.
+    """
+    if signature is None or ' | ' not in signature:
+        return signature
+    level, _, arguments = signature.rpartition(' | ')
+    try:
+        trsh = dict(ast.literal_eval(arguments))
+    except (ValueError, SyntaxError, TypeError):
+        return signature
+    if software is None:
+        outer_level = re.sub(r", solvation_scheme_level: '.*'(?=, software: |$)", '', level)
+        software_match = re.search(r', software: ([^,]+)', outer_level)
+        software = software_match.group(1) if software_match else ''
+    patterns = CONVERGENCE_REMEDY_PATTERNS.get(software.lower(), {})
+    trsh = {key: value for key, value in trsh.items()
+            if key == 'trsh' or key not in patterns or not isinstance(value, str)
+            or not re.fullmatch(patterns[key], value.strip(), re.IGNORECASE)}
+    if isinstance(trsh.get(REMEDIES_KEY), dict):
+        trsh[REMEDIES_KEY] = drop_convergence_remedies(trsh[REMEDIES_KEY], software=software.lower())
+        if not trsh[REMEDIES_KEY]:
+            del trsh[REMEDIES_KEY]
+    keywords = trsh.get('trsh') or []
+    keywords = [keywords] if isinstance(keywords, str) else keywords
+    remedy = patterns.get('trsh', r'(?!)')
+    keywords = [keyword for keyword in keywords
+                if not re.fullmatch(rf'(?:{remedy})(?:\s+(?:{remedy}))*', keyword.strip(), re.IGNORECASE)]
+    if keywords:
+        trsh['trsh'] = keywords
+    else:
+        trsh.pop('trsh', None)
+    return f'{level} | {sorted(trsh.items())}'
+
+
+def parse_job_e_elect(job: JobAdapter) -> float | None:
+    """
+    Parse the electronic energy of a job, from its output file first, then from its xyz file.
+
+    Args:
+        job (JobAdapter): The job.
+
+    Returns:
+        float | None: The electronic energy in kJ/mol, ``None`` if no existing file of the job gives it.
+    """
+    for path in (job.local_path_to_output_file, job.local_path_to_xyz):
+        if path and os.path.isfile(path):
+            e_elect = parser.parse_e_elect(log_file_path=path)
+            if e_elect is not None:
+                return e_elect
+    return None
 
 
 def hidden_failure_forms(command: str) -> list[str]:
@@ -432,6 +650,34 @@ def describe_irc_path_progress(progress: tuple[float, str] | None) -> str:
     return f'changed the distance of a TS-bonded atom pair by {value:.3f} Angstrom'
 
 
+def irc_paths_leave_ts_on_the_same_side(log_path_1: str, log_path_2: str) -> bool:
+    """
+    Determine whether two IRC paths from one TS start out towards the same side of it.
+
+    The first displacement of each path from the TS is compared in Cartesian coordinates.
+
+    Args:
+        log_path_1 (str): The path to the log of the first IRC job.
+        log_path_2 (str): The path to the log of the second IRC job.
+
+    Raises:
+        ValueError: If either log belongs to an IRC job whose path cannot be read.
+
+    Returns:
+        bool: Whether the angle between the two first displacements is at most 90 degrees.
+              ``False`` if the two paths cannot be compared, e.g., they start from different TS geometries.
+    """
+    trajectories = [parser.parse_irc_traj(log_file_path=log_path) for log_path in [log_path_1, log_path_2]]
+    if any(trajectory is None or len(trajectory) < 2 for trajectory in trajectories):
+        return False
+    ts_1, ts_2 = trajectories[0][0], trajectories[1][0]
+    if ts_1['symbols'] != ts_2['symbols'] or not almost_equal_coords(ts_1, ts_2):
+        return False
+    displacements = [(np.array(trajectory[1]['coords']) - np.array(trajectory[0]['coords'])).ravel()
+                     for trajectory in trajectories]
+    return get_angle(displacements[0], displacements[1]) <= np.pi / 2
+
+
 def irc_ended_usably(server_status: str | None,
                      ess_status: dict,
                      ts_xyz: dict | None = None,
@@ -535,6 +781,11 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
     if not isinstance(conformers_note, str):
         return False
     return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
+
+
+RESTARTABLE_GAUSSIAN_OPT_KEYWORDS = ('MaxOptCycles', 'InternalCoordinateError', 'ZMat', 'OptOrientation', 'SCF',
+                                     'no_xqc', 'Unconverged')
+GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS = ('Memory', 'GaussianMemoryAllocation', 'CheckFile')
 
 
 class Scheduler(object):
@@ -655,6 +906,9 @@ class Scheduler(object):
         running_jobs (dict): A dictionary of currently running jobs (a subset of `job_dict`).
                              Keys are species/TS label, values are lists of job names (e.g. 'conformer3', 'opt_a123').
         server_job_ids (list): A list of relevant job IDs currently running on the server.
+        completed_job_records (list[dict]): Lightweight per-job cost records (name, type, adapter, server, cores,
+                                            run time in seconds, status) accumulated as jobs complete.
+                                            Persisted in the restart file and used for output.yml cost metrics.
         output (dict): Output dictionary with status per job type and final QM file paths for all species.
         output_multi_spc (dict): Output dictionary with status per job type of multi-species clusters.
         ess_settings (dict): A dictionary of available ESS and a corresponding server list.
@@ -764,6 +1018,7 @@ class Scheduler(object):
         self.deferred_jobs = dict()
         self.unsubmitted_jobs = list()
         self.completed_incore_jobs = list()
+        self.completed_job_records = list()
         self.running_jobs = dict()
         self.allow_nonisomorphic_2d = allow_nonisomorphic_2d
         self.testing = testing
@@ -795,6 +1050,8 @@ class Scheduler(object):
         if self.restart_dict is not None:
             self.output = self.restart_dict['output'] if 'output' in self.restart_dict else dict()
             self.output_multi_spc = self.restart_dict['output_multi_spc'] if 'output_multi_spc' in self.restart_dict else dict()
+            self.completed_job_records = self.restart_dict['completed_job_records'] \
+                if 'completed_job_records' in self.restart_dict else list()
             if 'running_jobs' in self.restart_dict:
                 self.restore_running_jobs()
         self.initialize_output_dict()
@@ -811,12 +1068,6 @@ class Scheduler(object):
         self.running_jobs_snapshot_path = os.path.join(self.project_directory, 'running_jobs.yml')
         self.report_time = time.time()  # init time for reporting status every 1 hr
         self._last_status_payload: dict | None = None
-        for jobs in self.job_dict.values():
-            for typed_jobs in jobs.values():
-                for job in typed_jobs.values() if isinstance(typed_jobs, dict) else list():
-                    if getattr(job, 'execution_type', 'incore') != 'incore' and job.server is not None \
-                            and job.server not in self.servers:
-                        self.servers.append(job.server)
         self.remote_project_paths = dict()
         self.composite_method = composite_method
         self.conformer_opt_level = conformer_opt_level
@@ -978,6 +1229,10 @@ class Scheduler(object):
                         self.run_scan_jobs(species.label)
                     continue
                 if species.is_monoatomic():
+                    if species.final_xyz is None:
+                        # Monoatomic species skip opt, so promote the best available xyz to final_xyz
+                        # now — otherwise reaction.done_opt_r_n_p stays False and TS spawning never fires.
+                        species.final_xyz = species.get_xyz(generate=True)
                     if not self.output[species.label]['job_types']['sp'] \
                             and not self.output[species.label]['job_types']['composite'] \
                             and 'sp' not in list(self.job_dict[species.label].keys()) \
@@ -1134,6 +1389,8 @@ class Scheduler(object):
         Pipe runs are not reloaded on restart, so this reads the rotor's task state from the pipe run's
         staging directory. Only a CLAIMED or RUNNING task whose lease has not expired counts. A pending,
         orphaned, terminal, or unreadable task does not, since no session will ingest its results.
+        A task stamped with a TS guess other than the species' current one does not either.
+        Neither does a task cancelled since its geometry was replaced.
 
         Args:
             species (ARCSpecies): The species being restarted.
@@ -1151,8 +1408,11 @@ class Scheduler(object):
             pipe_root = os.path.dirname(os.path.dirname(task_dir))
             try:
                 state = read_task_state(pipe_root, task_id)
+                spec = read_task_spec(pipe_root, task_id)
             except (OSError, ValueError, KeyError) as e:
-                logger.warning(f'Could not read the state of pipe task {task_id} under {pipe_root}: {e}')
+                logger.warning(f'Could not read pipe task {task_id} under {pipe_root}: {e}')
+                continue
+            if is_stale_ts_task(spec, {species.label: species}):
                 continue
             if state.status in (TaskState.CLAIMED.value, TaskState.RUNNING.value) \
                     and state.lease_expires_at is not None and state.lease_expires_at > now:
@@ -1345,6 +1605,8 @@ class Scheduler(object):
             self.unlisted_job_running = False
             self.strand_unreadable_queue_jobs()
             self.submit_unsubmitted_jobs()
+            self.get_server_job_ids()
+            self.get_completed_incore_jobs()
             for label in self.unique_species_labels:
                 if label in self.output and self.output[label]['convergence'] is False:
                     # Skip unconverged species.
@@ -1352,8 +1614,6 @@ class Scheduler(object):
                         del self.running_jobs[label]
                     continue
                 # Look for completed jobs and decide what jobs to run next.
-                self.get_server_job_ids()  # updates ``self.server_job_ids``
-                self.get_completed_incore_jobs()  # updates ``self.completed_incore_jobs``
                 if label not in self.running_jobs.keys():
                     continue
                 job_list = self.running_jobs[label]
@@ -1409,21 +1669,7 @@ class Scheduler(object):
                     if 'tsg' in job_name:
                         job = self.job_dict[label]['tsg'][get_i_from_job_name(job_name)]
                         if not (job.job_id in self.server_job_ids and job.job_id not in self.completed_incore_jobs):
-                            # This is a successfully completed tsg job. It may have resulted in several TSGuesses.
-                            self.end_job(job=job, label=label, job_name=job_name)
-                            if job.local_path_to_output_file.endswith('.yml') or job.local_path_to_output_file.endswith('.log'):
-                                for rxn in job.reactions:
-                                    rxn.ts_species.process_completed_tsg_queue_jobs(path=job.local_path_to_output_file)
-                                self.save_restart_dict()
-                            # Just terminated a tsg job.
-                            # Are there additional tsg jobs currently running for this species?
-                            for spec_jobs in self.unfinished_job_names(label):
-                                if 'tsg' in spec_jobs:
-                                    break
-                            else:
-                                # All tsg jobs terminated. Spawn confs.
-                                logger.info(f'\nTS guess jobs for {label} successfully terminated.\n')
-                                self.run_conformer_jobs(labels=[label])
+                            self.process_completed_tsg_job(job=job, label=label, job_name=job_name)
                             self.timer = False
                             break
                     elif 'opt' in job_name and 'conf_opt' not in job_name:
@@ -1570,11 +1816,14 @@ class Scheduler(object):
                     self.check_all_done(label)
                     if label in self.running_jobs and not self.running_jobs[label]:
                         # Delete the label only if it represents an empty entry.
+                        # It might already be gone, e.g., an IRC species deleted when its TS was switched.
                         del self.running_jobs[label]
 
             # Poll active pipe runs (per-run failures are handled inside poll_pipes).
             if self.active_pipes:
-                self.pipe_coordinator.poll_pipes()
+                self.pipe_coordinator.poll_pipes(
+                    server_job_ids=None if self.queue_query_failures or self.unreadable_queue_servers
+                    else self.server_job_ids)
 
             # Flush deferred pipe batches (SP, freq, IRC, conf_sp) after all
             # newly-ready work has been discovered and before the loop sleeps.
@@ -1589,6 +1838,7 @@ class Scheduler(object):
                 self.report_time = time.time()
                 self.report_running_jobs_snapshot()
 
+        self.record_pending_conformer_changes()
         # Generate a TS report:
         self.generate_final_ts_guess_report()
 
@@ -1666,6 +1916,7 @@ class Scheduler(object):
                 reactions: list[ARCReaction] | None = None,
                 queue: str | None = None,
                 attempted_queues: list | None = None,
+                scan_res: float | None = None,
                 scan_trsh: str | None = '',
                 shift: str | None = '',
                 trsh: str | dict | list | None = None,
@@ -1694,7 +1945,11 @@ class Scheduler(object):
             max_job_time (int, optional): The maximal allowed job time on the server in hours.
             rotor_index (int, optional): The 0-indexed rotor number (key) in the species.rotors_dict dictionary.
             reactions (list[ARCReaction], optional): Entries are ARCReaction instances, used for TS search methods.
-            scan_trsh (str, optional): A troubleshooting method for rotor scans.
+            scan_res (float, optional): The scan resolution in degrees of a ``scan`` job, ahead of the resolution set
+                                        under ``trsh`` and of ``rotor_scan_resolution``.
+            scan_trsh (str, optional): A troubleshooting method for rotor scans, the ``scan_trsh`` of the ``keyword``
+                                       argument. The keywords and blocks of the level of theory are merged with
+                                       those of the job, whose entries win.
             shift (str, optional): A string representation alpha- and beta-spin orbitals shifts (molpro only).
             times_rerun (int, optional): Number of times this job was re-run with the same arguments (no trsh methods).
             torsions (list[list[int]], optional): The 0-indexed atom indices of the torsion(s).
@@ -1738,13 +1993,19 @@ class Scheduler(object):
                         args['trsh'][key] = value
             else:
                 args['trsh'] = trsh
+        if scan_res is not None and job_type == 'scan':
+            args['trsh'] = {**args.get('trsh', dict()), 'scan_res': scan_res}
         args = self.set_scan_resolution(args=args, job_type=job_type)
         if shift:
             args['shift'] = shift
         if scan_trsh:
             args['keyword']['scan_trsh'] = scan_trsh
         if isinstance(level_of_theory, Level) and level_of_theory.args is not None:
-            args.update(level_of_theory.get_args())
+            for key, value in level_of_theory.get_args().items():
+                if isinstance(value, dict) and isinstance(args.get(key), dict):
+                    args[key] = {**value, **args[key]}
+                else:
+                    args[key] = value
 
         job = job_factory(job_adapter=job_adapter,
                           project=self.project,
@@ -1755,7 +2016,8 @@ class Scheduler(object):
                           bath_gas=self.bath_gas,
                           checkfile=checkfile,
                           conformer=conformer,
-                          constraints=None,
+                          constraints=self.get_scan_constraints(label=label, job_adapter=job_adapter, xyz=xyz)
+                          if job_type == 'scan' else None,
                           cpu_cores=cpu_cores,
                           dihedral_increment=dihedral_increment,
                           dihedrals=dihedrals,
@@ -1821,8 +2083,49 @@ class Scheduler(object):
                 self.defer_job_on_unreadable_queue(label=label, job=job)
                 return
         job.execute()
+        if job.execution_type == 'queue' and job.job_id:
+            self.server_job_ids.append(job.job_id)
         self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
         self.save_restart_dict()
+
+    def get_scan_constraints(self,
+                             label: str | list[str] | None,
+                             job_adapter: str,
+                             xyz: dict | None = None,
+                             ) -> list[tuple[list[int], float]] | None:
+        """
+        Get the constraints to apply throughout a rotor scan job.
+
+        The bonds that the reaction forms and breaks are held at their TS lengths in the ORCA scan of a TS.
+        No constraints are applied to a species that is not a TS or in any other ESS, nor to a TS whose reacting
+        bonds cannot be determined with certainty, e.g., if one of them is too long. See ``get_ts_reacting_bonds()``.
+
+        Args:
+            label (str | list[str] | None): The species label, or labels for a multi-species job.
+            job_adapter (str): The job adapter of the scan.
+            xyz (dict, optional): The coordinates the scan starts from. Defaults to the coordinates of the species.
+
+        Returns:
+            list[tuple[list[int], float]] | None:
+                Entries are 1-indexed atom indices and the respective value. ``None`` if nothing is constrained.
+        """
+        if job_adapter != 'orca' or not isinstance(label, str) or not self.species_dict[label].is_ts:
+            return None
+        species = self.species_dict[label]
+        xyz = xyz or species.get_xyz(generate=False)
+        reaction = self.rxn_dict.get(species.rxn_index)
+        bonds = None
+        if reaction is not None and isinstance(xyz, dict):
+            try:
+                bonds = get_ts_reacting_bonds(reaction=reaction, ts_xyz=xyz)
+            except Exception as e:
+                logger.warning(f'Determining the reacting bonds of TS {label} failed with {type(e).__name__}: {e}')
+        if bonds is None:
+            logger.warning(f'Could not determine the reacting bonds of TS {label}. '
+                           f'Running its ORCA rotor scan as a TS optimization with no constraints.')
+            return None
+        return [([atom + 1 for atom in bond], calculate_distance(coords=xyz['coords'], atoms=list(bond)))
+                for bond in bonds]
 
     def set_scan_resolution(self, args: dict, job_type: str) -> dict:
         """
@@ -1856,7 +2159,8 @@ class Scheduler(object):
         """
         Get the level of theory a job of a species runs at: the adaptive level for the job type if one applies,
         otherwise the given level. A conf_opt job tagged with a conformer isomorphism troubleshooting level runs at
-        the given level.
+        the given level. The level of a job of a species with a single electron is then adjusted
+        by :meth:`get_single_electron_level`.
 
         Args:
             label (str | list[str]): The species label.
@@ -1867,15 +2171,65 @@ class Scheduler(object):
         Returns:
             Level | dict | str | None: The level of theory the job runs at.
         """
-        if self.adaptive_levels is None:
+        conformer_trsh_tagged = job_type == 'conf_opt' \
+            and any(method.startswith(CONFORMER_TRSH_TAG_PREFIXES) for method in ess_trsh_methods or list())
+        if self.adaptive_levels is not None and not conformer_trsh_tagged:
+            spc = self.species_dict[label]
+            heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None \
+                else spc.number_of_heavy_atoms
+            level_of_theory = self.determine_adaptive_level(original_level_of_theory=level_of_theory,
+                                                            job_type=job_type,
+                                                            heavy_atoms=heavy_atoms)
+        return self.get_single_electron_level(label=label, level_of_theory=level_of_theory)
+
+    def get_single_electron_level(self,
+                                  label: str | list[str],
+                                  level_of_theory: Level | dict | str | None,
+                                  ) -> Level | dict | str | None:
+        """
+        Get the level of theory a job runs at if all of its species have a single electron and the level is a
+        DLPNO level, which needs electron pairs: the same level with the HF method, without any keyword selecting an
+        RI or COSX approximation of the Coulomb and exchange integrals (these do not cancel for a single electron).
+        Any other level is returned as given, the very same object.
+
+        The level of a multi-species job mixing species with a single electron and other species is returned as
+        given, and a warning names the species with a single electron, which cannot get an energy at a DLPNO level.
+
+        Args:
+            label (str | list[str]): The species label, or the labels of the species of a multi-species job.
+            level_of_theory (Level | dict | str): The level of theory requested for the job.
+
+        Returns:
+            Level | dict | str | None: The level of theory the job runs at.
+        """
+        if level_of_theory is None:
             return level_of_theory
-        if job_type == 'conf_opt' \
-                and any(method.startswith(CONFORMER_TRSH_TAG_PREFIXES) for method in ess_trsh_methods or list()):
+        labels = [label] if isinstance(label, str) else label
+        single_electron_labels = [lbl for lbl in labels if self.species_dict[lbl].has_single_electron()]
+        if not single_electron_labels:
             return level_of_theory
-        spc = self.species_dict[label]
-        heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None else spc.number_of_heavy_atoms
-        return self.determine_adaptive_level(original_level_of_theory=level_of_theory, job_type=job_type,
-                                             heavy_atoms=heavy_atoms)
+        level = Level(repr=level_of_theory)
+        if 'dlpno' not in (level.method or ''):
+            return level_of_theory
+        if len(single_electron_labels) < len(labels):
+            logger.warning(f'The species {single_electron_labels} have a single electron and cannot get an energy '
+                           f'at the DLPNO level {level.simple()}, but share a multi-species job with other species '
+                           f'({labels}), which keeps that level.')
+            return level_of_theory
+        logger.info(f'Using HF/{level.basis} for {label} (single electron, no correlation).')
+        level_dict = level.as_dict()
+        level_dict.pop('method_type', None)
+        level_dict['method'] = 'hf'
+        if level_dict.get('args'):
+            level_dict['args'], dropped, block_keys = strip_orca_ri_cosx_keywords(level_dict['args'])
+            if dropped:
+                logger.info(f'Dropped the RI/COSX keywords {dropped} from the HF level of {label}, '
+                            f'since they make the integrals of a single electron inexact.')
+            for block_key in block_keys:
+                logger.warning(f'The {block_key} block in the args of the level of {label} selects an RI or COSX '
+                               f'approximation, which was left in place. It makes the integrals of a single '
+                               f'electron inexact.')
+        return Level(repr=level_dict)
 
     def deduce_job_adapter(self, level: Level, job_type: str) -> str:
         """
@@ -1913,6 +2267,47 @@ class Scheduler(object):
             job_adapter = level.software
         return job_adapter.lower()
 
+    def process_completed_tsg_job(self,
+                                  job: JobAdapter,
+                                  label: str,
+                                  job_name: str,
+                                  ) -> None:
+        """Finalize one queue TS-guess job and ingest output only after a successful ESS run."""
+        if job_name not in self.running_jobs.get(label, []):
+            return
+
+        successful_server_termination = self.end_job(job=job, label=label, job_name=job_name)
+        ess_succeeded = job.job_status[1]['status'] == 'done'
+        is_log_output = job.local_path_to_output_file.endswith('.log')
+        is_yaml_output = job.local_path_to_output_file.endswith(('.yml', '.yaml'))
+        # Orca NEB writes its geometry before the post-processing that may then fail, so a
+        # non-zero exit does not imply there is nothing to read. Keyed on the adapter, not on
+        # the output file's extension, which several unrelated adapters share.
+        results_survive_ess_error = job.job_adapter == 'orca_neb'
+        should_ingest = successful_server_termination \
+            and (is_yaml_output or (is_log_output and (ess_succeeded or results_survive_ess_error)))
+        if should_ingest:
+            for rxn in job.reactions:
+                rxn.ts_species.process_completed_tsg_queue_jobs(
+                    path=job.local_path_to_output_file, method=job.job_adapter)
+            self.save_restart_dict()
+        elif is_log_output and job.job_status[0] == 'done' and not ess_succeeded:
+            ess_status = job.job_status[1]
+            warning = (f'TS guess job {job.job_name} using {job.job_adapter} failed with ESS status '
+                       f'"{ess_status["status"]}" and keywords {ess_status["keywords"]}.')
+            if ess_status['error']:
+                warning += f' {ess_status["error"]}'
+            if ess_status['line']:
+                warning += f' Error line: "{ess_status["line"]}".'
+            logger.warning(warning)
+            # troubleshoot_ess already handles tsg jobs but was never called with one.
+            if self.trsh_ess_jobs and job.times_rerun == 0:
+                self.troubleshoot_ess(label=label, job=job, level_of_theory=job.level)
+
+        if not any('tsg' in unfinished_job for unfinished_job in self.unfinished_job_names(label)):
+            logger.info(f'\nTS guess jobs for {label} terminated.\n')
+            self.run_conformer_jobs(labels=[label])
+
     def end_job(self, job: JobAdapter,
                 label: str,
                 job_name: str,
@@ -1947,7 +2342,7 @@ class Scheduler(object):
                 if job.job_status[0] == 'running':
                     self.unlisted_job_running = True
                     return False
-            except IOError:
+            except (IOError, JobError):
                 if job.job_type not in ['orbitals', 'stability']:
                     logger.warning(f'Tried to determine status of job {job.job_name}, '
                                    f'but it seems like the job never ran. Re-running job.')
@@ -1961,21 +2356,6 @@ class Scheduler(object):
                 self.running_jobs[label].pop(self.running_jobs[label].index(job_name))
             return False
 
-        if job.job_status[1]['status'] == 'errored' and job.job_status[1]['keywords'] == ['memory']:
-            original_mem = job.job_memory_gb
-            if 'insufficient job memory' in job.job_status[1]['error'].lower():
-                job.job_memory_gb *= 3
-                logger.warning(f'Job {job.job_name} errored because of insufficient memory. '
-                               f'Was {original_mem} GB, rerunning job with {job.job_memory_gb} GB.')
-                self._run_a_job(job=job, label=label)
-            elif 'memory requested is too high' in job.job_status[1]['error'].lower():
-                used_mem = None
-                if 'used only' in job.job_status[1]['error']:
-                    used_mem = int(job.job_status[1]['error'][-2])
-                logger.warning(f'Job {job.job_name} errored because the requested memory is too high. '
-                               f'Was {original_mem} GB, rerunning job with {job.job_memory_gb} GB.')
-                job.job_memory_gb = used_mem * 4.5 if used_mem is not None else job.job_memory_gb * 0.5
-                self._run_a_job(job=job, label=label)
         if job.job_status[1]['status'] == 'errored' and job.job_status[1]['keywords'] == ['ServerTimeLimit']:
                 logger.warning(f'Job {job.job_name} errored because of a server time limit. '
                                f'Rerunning job with {job.max_job_time * 2} hours.')
@@ -2015,6 +2395,7 @@ class Scheduler(object):
                 self.running_jobs[label].pop(self.running_jobs[label].index(job_name))
             self.timer = False
             job.write_completed_job_to_csv_file()
+            self._record_completed_job(job=job, label=label)
             logger.info(f'  Ending job {job_name} for {label} (run time: {job.run_time})')
             if job.job_status[0] != 'done':
                 return False
@@ -2040,8 +2421,34 @@ class Scheduler(object):
                     if rotors_dict['pivots'] in [job.pivots, job.pivots[0]]:
                         rotors_dict['scan_path'] = job.local_path_to_output_file
                         rotors_dict['scan_software'] = job.job_adapter
+            try:
+                job.remove_remote_files()
+            except Exception as e:
+                logger.warning(f'Could not remove remote files for job {job.job_name}: {e}')
             self.save_restart_dict()
             return True
+
+    def _record_completed_job(self, job: JobAdapter, label: str):
+        """
+        Record a lightweight per-job cost entry for a completed job.
+
+        The records are persisted in the restart file (so they survive restarts)
+        and are aggregated into the cost metrics section of output.yml.
+
+        Args:
+            job (JobAdapter): The completed job object.
+            label (str): The species label.
+        """
+        self.completed_job_records.append({
+            'job_name': job.job_name,
+            'label': label,
+            'job_type': job.job_type,
+            'job_adapter': job.job_adapter,
+            'server': job.server,
+            'cpu_cores': job.cpu_cores,
+            'run_time_sec': job.run_time.total_seconds() if job.run_time is not None else None,
+            'job_status': job.job_status[0],
+        })
 
     def _run_a_job(self,
                    job: JobAdapter,
@@ -2538,7 +2945,7 @@ class Scheduler(object):
 
     def get_opt_job_for_sp(self, label: str, level: Level | None = None) -> JobAdapter | None:
         """
-        Get the optimization job of this session whose output holds the sp energy of a species.
+        Get the optimization job of this session that ran at the sp level of a species.
 
         This job made the geometry of the species, and ran at the level that the sp job would run at. There is none
         if the configured sp and opt levels differ, if the method is composite, or for a TS at an xtb level.
@@ -2548,22 +2955,24 @@ class Scheduler(object):
             level (Level, optional): The sp level. Defaults to ``self.sp_level``.
 
         Returns:
-            JobAdapter | None: The optimization job, or ``None`` if an sp job is needed.
+            JobAdapter | None: The optimization job, or ``None`` if there is none.
         """
         level = level or self.sp_level
         if level != self.opt_level or self.composite_method \
                 or (level.software == 'xtb' and self.species_dict[label].is_ts):
             return None
-        sp_level = self.get_job_level(label, level, 'sp').copy()
-        if sp_level.software == 'gaussian' and sp_level.basis is not None:
-            sp_level.basis = get_gaussian_basis(sp_level.basis)
+        sp_level = with_gaussian_basis_name(self.get_job_level(label, level, 'sp'))
         geo_path = self.output[label].get('paths', dict()).get('geo')
         return next((job for job in self.job_dict.get(label, dict()).get('opt', dict()).values()
-                     if geo_path and job.local_path_to_output_file == geo_path and job.level == sp_level), None)
+                     if geo_path and job.local_path_to_output_file == geo_path
+                     and with_gaussian_basis_name(job.level) == sp_level), None)
 
     def sp_reuses_opt_output(self, label: str, level: Level | None = None) -> bool:
         """
         Whether the sp energy of a species is parsed from its optimization output, so that no sp job is needed.
+
+        This holds when ``get_opt_job_for_sp`` finds an optimization job, unless the job ran in Molpro, or in xtb for
+        a TS. The software is that of the job, so an adaptive level decides it where one applies.
 
         Args:
             label (str): The species label.
@@ -2572,7 +2981,9 @@ class Scheduler(object):
         Returns:
             bool: ``True`` if the optimization output serves as the sp output.
         """
-        return self.get_opt_job_for_sp(label, level) is not None
+        opt_job = self.get_opt_job_for_sp(label, level)
+        return opt_job is not None and opt_job.level.software != 'molpro' \
+            and not (opt_job.level.software == 'xtb' and self.species_dict[label].is_ts)
 
     def lacks_active_space(self, label: str, level: Level | None) -> bool:
         """
@@ -2622,22 +3033,9 @@ class Scheduler(object):
         logger.error(f'{reason}{source}. Not running the sp job of {label}.')
         self.output[label]['errors'] += f'Error: {reason}; '
 
-    def replace_dlpno_of_h_atom(self, label: str, level: Level) -> Level:
-        """
-        Get the sp level of a species with HF in place of DLPNO, which needs electron pairs, for a single-electron atom.
-        Heavier monoatomics (e.g. [O], [N]) run DLPNO fine in ORCA and are left alone.
-        """
-        if not self.species_dict[label].is_monoatomic() or 'dlpno' not in level.method \
-                or self.species_dict[label].mol.atoms[0].element.symbol not in ('H', 'D', 'T'):
-            return level
-        level_dict = level.as_dict()
-        level_dict.pop('method_type', None)
-        level_dict['method'] = 'hf'
-        return Level(repr=level_dict)
-
     def get_asked_sp_level(self, label: str) -> Level:
         """Get the level at which the main sp job of a species runs."""
-        return self.get_job_level(label, self.replace_dlpno_of_h_atom(label, self.sp_level), 'sp')
+        return self.get_job_level(label, self.sp_level, 'sp')
 
     def drop_sp_at_another_level(self, label: str) -> bool:
         """
@@ -2686,6 +3084,7 @@ class Scheduler(object):
         output['job_types']['sp'], output['convergence'] = False, None
         self.output_multi_spc.get(species.multi_species, dict()).pop('sp', None)
         species.e_elect, species.t1, species.sp_level = None, None, None
+        self.record_job_level(label=label, job_key='sp', level=None)
         for rxn in self.rxn_list:
             if label in rxn.reactants + rxn.products + [rxn.ts_label]:
                 rxn.ts_species.ts_checks.update({'E0': None, 'e_elect': None})
@@ -2723,7 +3122,7 @@ class Scheduler(object):
                          conformer=conformer)
             return
         opt_job = self.get_opt_job_for_sp(label, level)
-        if opt_job is not None:
+        if self.sp_reuses_opt_output(label, level):
             logger.info(f'Not running an sp job for {label} at {level} since the optimization was done at the '
                         f'same level of theory. Using the optimization output to parse the sp energy.')
             opt_job.rename_output_file()
@@ -2737,7 +3136,8 @@ class Scheduler(object):
             raise SchedulerError(f'run_sp_job() was called for {label} which has a composite method level of theory')
         sp_level = self.get_job_level(label, level, 'sp')
         is_multireference = 'mrci' in sp_level.method or 'rs2' in sp_level.method
-        if self.job_types['sp'] and level == self.opt_level and self.output[label]['paths'].get('geo') \
+        if self.job_types['sp'] and opt_job is None and level == self.opt_level \
+                and self.output[label]['paths'].get('geo') \
                 and not (level.software == 'xtb' and self.species_dict[label].is_ts) \
                 and not (is_multireference and self.job_dict[label]['sp']):
             logger.info(f'Running an sp job for {label} at {sp_level}: no optimization job of this session is known '
@@ -2753,6 +3153,7 @@ class Scheduler(object):
                 if self.lacks_active_space(label, sp_level):
                     self.fail_sp_with_no_active_space(label=label, level=sp_level, prelim_path=prelim_path)
                     self.output[label]['paths']['sp'] = ''
+                    self.record_job_level(label=label, job_key='sp', level=None)
                     return
             else:
                 logger.info(f'Running a CCSD/cc-pVDZ job for {label} before the multireference job')
@@ -2761,9 +3162,6 @@ class Scheduler(object):
                              level_of_theory=prelim_level,
                              job_type='sp')
                 return
-        if self.replace_dlpno_of_h_atom(label, level) is not level:
-            logger.info(f'Using HF/{level.basis} for {label} (single electron, no correlation).')
-            level = self.replace_dlpno_of_h_atom(label, level)
         if self.job_types['sp']:
             if self.species_dict[label].multi_species:
                 if self.output_multi_spc[self.species_dict[label].multi_species].get('sp', False):
@@ -2872,28 +3270,39 @@ class Scheduler(object):
                         self.output_multi_spc[self.species_dict[label].multi_species]['scan'] = True
                         job_label = [species.label for species in self.species_list
                                      if species.multi_species == self.species_dict[label].multi_species]
-                    self.run_job(label=job_label,
-                                 xyz=self.species_dict[label].get_xyz(generate=False),
-                                 level_of_theory=self.scan_level,
-                                 job_type='scan',
-                                 torsions=torsions,
-                                 rotor_index=i,
-                                 )
+                    try:
+                        self.run_job(label=job_label,
+                                     xyz=self.species_dict[label].get_xyz(generate=False),
+                                     level_of_theory=self.scan_level,
+                                     job_type='scan',
+                                     torsions=torsions,
+                                     rotor_index=i,
+                                     )
+                    except NotImplementedError as e:
+                        logger.warning(f'Not scanning rotor {rotor["pivots"]} of {label} in ESS: {e}')
+                        rotor['success'] = False
+                        rotor['invalidation_reason'] = f'the scan is not implemented for the ESS: {e}'
+                        self.save_restart_dict()
 
     def run_irc_job(self, label, irc_direction='forward'):
         """
-        Spawn an IRC job.
+        Spawn an IRC job. A job refused with an ``InputError`` when it is created is recorded as a failed IRC
+        (see ``record_failed_irc()``).
 
         Args:
             label (str): The species label.
             irc_direction (str): The IRC job direction, either 'forward' or 'reverse'.
         """
-        self.run_job(label=label,
-                     xyz=self.species_dict[label].get_xyz(generate=False),
-                     level_of_theory=self.irc_level,
-                     job_type='irc',
-                     irc_direction=irc_direction,
-                     )
+        try:
+            self.run_job(label=label,
+                         xyz=self.species_dict[label].get_xyz(generate=False),
+                         level_of_theory=self.irc_level,
+                         job_type='irc',
+                         irc_direction=irc_direction,
+                         )
+        except InputError as e:
+            self.record_failed_irc(label=label, job=None, ess_status=dict(error=str(e)),
+                                   irc_direction=irc_direction)
 
     def run_orbitals_job(self, label):
         """
@@ -3705,8 +4114,10 @@ class Scheduler(object):
 
         # Spawn post sp actions if this is a composite job.
         if composite and self.composite_method:
+            composite_job = self.job_dict[label]['composite'][job_name]
             self.post_sp_actions(label=label,
-                                 sp_path=self.job_dict[label]['composite'][job_name].local_path_to_output_file)
+                                 sp_path=composite_job.local_path_to_output_file,
+                                 level=composite_job.level)
 
         # Spawn orbitals job.
         if self.job_types['orbitals'] and 'orbitals' not in self.job_dict[label].keys():
@@ -3810,7 +4221,7 @@ class Scheduler(object):
         """
         Check if any new reaction has all of its reactants and products optimized,
         and if so spawn the respective TSG jobs.
-        Don't spawn TS jobs if the multiplicity of the reaction could not be determined.
+        Don't spawn TS jobs if the multiplicity or the charge of the reaction could not be determined.
 
         A TS-search adapter that runs as a queue job is submitted here and tracked as a running ``tsg`` job; its
         guesses are ingested when it completes, and the TS conformer jobs wait for it.
@@ -3828,8 +4239,9 @@ class Scheduler(object):
         for rxn in self.rxn_list:
             rxn.check_done_opt_r_n_p()
             if rxn.done_opt_r_n_p and not rxn.ts_species.tsg_spawned:
-                if rxn.multiplicity is None:
-                    logger.info(f'Not spawning TS search jobs for reaction {rxn} for which the multiplicity is unknown.')
+                if rxn.multiplicity is None or rxn.charge is None:
+                    logger.info(f'Not spawning TS search jobs for reaction {rxn} for which the multiplicity '
+                                f'or the charge is unknown.')
                 else:
                     rxn.ts_species.tsg_spawned = True
                     if rxn.family is not None:
@@ -4352,7 +4764,10 @@ class Scheduler(object):
                         ):
         """
         Parse E0 (kJ/mol) from the conformer opt output file.
-        For species, save it in the Species.conformer_energies attribute.
+        For species, save it in the Species.conformer_energies attribute, and record the level of the job
+        (Species.conformer_levels, Species.conformer_logs, Species.conformer_input_options and
+        Species.conformer_arc_releases for the geometry of a conformer opt job, and Species.conformer_energy_sources,
+        with the job's input options and ARC release, for the energy).
         Fot TSs, save it in the TSGuess.energy attribute, and also parse the geometry.
 
         Args:
@@ -4380,8 +4795,20 @@ class Scheduler(object):
                 else:
                     logger.debug(f'Energy for TSGuess {i} of {label} is None')
             else:
-                self.species_dict[label].conformer_energies[i] = energy
-                self.species_dict[label].conformers[i] = xyz
+                species = self.species_dict[label]
+                input_options = job_input_options(job, label)
+                arc_release = read_arc_release(job.local_path_to_output_file)
+                if xyz is not None:
+                    species.conformers[i] = xyz
+                if xyz is not None or job.job_type == 'conf_sp':
+                    species.conformer_energies[i] = energy
+                    species.record_conformer_energy_source(
+                        i, CONFORMER_ENERGY_KIND_ELECTRONIC if energy is not None else None, job.level,
+                        input_options=input_options if energy is not None else None,
+                        arc_release=arc_release if energy is not None else None)
+                if xyz is not None and job.job_type != 'conf_sp':
+                    species.record_conformer_geometry_level(i, job.level, log_path=job.local_path_to_output_file,
+                                                            input_options=input_options, arc_release=arc_release)
                 if energy is not None:
                     logger.debug(f'Energy for conformer {i} of {label} is {energy:.2f}')
                 else:
@@ -4610,11 +5037,15 @@ class Scheduler(object):
             self.species_dict[label].ts_guesses_exhausted = True
             for tsg in self.species_dict[label].ts_guesses:
                 if tsg.success and tsg.energy is not None and tsg.opt_xyz is not None \
-                        and (e_min is None or tsg.energy < e_min) \
-                        and (tsg.imaginary_freqs is None or check_imaginary_frequencies(tsg.imaginary_freqs)) \
                         and tsg.index not in self.species_dict[label].chosen_ts_list:
-                    e_min = tsg.energy
-                    selected_i = tsg.index
+                    if has_detached_hydrogen(tsg.opt_xyz) \
+                            and (tsg.initial_xyz is None or not has_detached_hydrogen(tsg.initial_xyz)):
+                        logger.warning(f'Skipping TS guess {tsg.index} ({tsg.method}) of {label}: '
+                                       f'a hydrogen atom detached from the molecule during the guess optimization.')
+                    elif (e_min is None or tsg.energy < e_min) \
+                            and (tsg.imaginary_freqs is None or check_imaginary_frequencies(tsg.imaginary_freqs)):
+                        e_min = tsg.energy
+                        selected_i = tsg.index
             e_min = None
             if selected_i is None:
                 logger.warning(f'Could not determine a likely TS conformer for {label}')
@@ -4629,6 +5060,7 @@ class Scheduler(object):
                 # Reset e_min to the lowest value regardless of other criteria (imaginary frequencies, IRC, normal modes).
                 if tsg.energy is not None and (e_min is None or tsg.energy < e_min):
                     e_min = tsg.energy
+            reported_tsgs = list()
             for tsg in self.species_dict[label].ts_guesses:
                 if tsg.index == selected_i:
                     self.species_dict[label].chosen_ts = selected_i
@@ -4640,23 +5072,35 @@ class Scheduler(object):
                     paths_key, log_path = _ts_guess_path_provenance(tsg)
                     if paths_key and log_path:
                         self.output[label]['paths'][paths_key] = log_path
-                if tsg.success and tsg.energy is not None:  # guess method and ts_level opt were both successful
+                if tsg.energy is not None:
                     tsg.energy -= e_min
-                    im_freqs = f', imaginary frequencies {tsg.imaginary_freqs}' if tsg.imaginary_freqs is not None else ''
-                    execution_time = str(tsg.execution_time)
-                    execution_time = execution_time[:execution_time.index('.') + 2] \
-                        if '.' in execution_time else execution_time
-                    aux = f' {tsg.errors}.' if tsg.errors else '.'
+                if tsg.success and tsg.energy is not None:  # guess method and ts_level opt were both successful
                     methods_str = tsg.method
                     if other_sources := tsg.other_method_sources():
                         methods_str += f' (also: {", ".join(other_sources)})'
-                    logger.info(f'TS guess {tsg.index:2} for {label}. '
-                                f'Method: {methods_str}, '
-                                f'relative energy: {tsg.energy:8.2f} kJ/mol, '
-                                f'guess ex time: {execution_time}{im_freqs}'
-                                f'{aux}')
-                    # for TSs, only use `draw_3d()`, not `show_sticks()` which gets connectivity wrong:
-                    plotter.draw_structure(xyz=tsg.initial_xyz, method='draw_3d')
+                    reported_tsgs.append((tsg, [str(tsg.index),
+                                                methods_str,
+                                                f'{tsg.energy:.2f}',
+                                                format_duration(tsg.execution_time),
+                                                ', '.join(f'{freq:.1f}' for freq in tsg.imaginary_freqs)
+                                                if tsg.imaginary_freqs is not None else '']))
+            headers = ['TS Guess', 'Method', ('Rel. Energy', '(kJ/mol)'),
+                       'Guess Time', ('Img Freq', '(cm-1)')]
+            alignments = '><>>>'
+            if any(tsg.errors for tsg, _ in reported_tsgs):
+                headers.append('Status')
+                alignments += '<'
+                for tsg, row in reported_tsgs:
+                    row.append(tsg.errors)
+            table = format_table(headers=headers,
+                                 rows=[row for _, row in reported_tsgs],
+                                 alignments=alignments,
+                                 )
+            for line in table:
+                logger.info(line)
+            for tsg, _ in reported_tsgs:
+                plotter.draw_structure(xyz=tsg.initial_xyz, method='draw_3d')
+            self.report_omitted_ts_guesses(label=label)
             logger.info('\n')
             if self.species_dict[label].chosen_ts is None:
                 raise SpeciesError(f'Could not pair most stable conformer {selected_i} of {label} to a respective '
@@ -4681,6 +5125,30 @@ class Scheduler(object):
             if len(self.species_dict[label].ts_guesses) <= 1:
                 self.species_dict[label].ts_guesses_exhausted = True
 
+    def report_omitted_ts_guesses(self, label: str):
+        """
+        Report the TS guesses that were omitted from the guess list reported for a TS species,
+        and the reason each one was omitted.
+
+        Guesses that did not succeed or that have no energy are not reported individually,
+        which leaves unexplained gaps in the reported guess indices. This method only reports,
+        the guesses are omitted either way.
+
+        Args:
+            label (str): The TS species label.
+        """
+        unsuccessful = [tsg.index for tsg in self.species_dict[label].ts_guesses if not tsg.success]
+        no_energy = [tsg.index for tsg in self.species_dict[label].ts_guesses
+                     if tsg.success and tsg.energy is None]
+        reasons = list()
+        if unsuccessful:
+            reasons.append(f'{", ".join(str(index) for index in unsuccessful)} '
+                           f'(the guess method or its optimization did not succeed)')
+        if no_energy:
+            reasons.append(f'{", ".join(str(index) for index in no_energy)} (no energy was obtained)')
+        if reasons:
+            logger.info(f'TS guesses not listed above for {label}: {"; ".join(reasons)}.')
+
     def parse_composite_geo(self,
                             label: str,
                             job: JobAdapter,
@@ -4702,14 +5170,17 @@ class Scheduler(object):
         freq_ok = False
         if job.job_status[1]['status'] == 'done':
             self.species_dict[label].final_xyz = parser.parse_geometry(log_file_path=job.local_path_to_output_file)
+            self.record_geo_job_e_elect(label=label, job=job)
             self.output[label]['job_types']['composite'] = True
             self.output[label]['job_types']['opt'] = True
             self.output[label]['job_types']['sp'] = True
             if self.job_types['fine']:
                 self.output[label]['job_types']['fine'] = True  # all composite jobs are fine if fine was asked for
             self.output[label]['paths']['composite'] = os.path.join(job.local_path_to_output_file)
-            if self.composite_method is not None:
-                self.species_dict[label].opt_level = self.composite_method.simple()
+            self.record_job_level(label=label, job_key='composite', level=job.level,
+                                  input_options=job_input_options(job, label))
+            if job.level is not None:
+                self.species_dict[label].opt_level = job.level.simple()
             rxn_str = ''
             if self.species_dict[label].is_ts:
                 rxn_str = f' of reaction {self.species_dict[label].rxn_label}' \
@@ -4728,8 +5199,6 @@ class Scheduler(object):
             frequencies = parser.parse_frequencies(job.local_path_to_output_file, job.job_adapter)
             freq_ok, _ = self.check_negative_freq(label=label, job=job, vibfreqs=frequencies)
             if freq_ok:
-                # Update restart dictionary and save a restart file:
-                self.save_restart_dict()
                 success = True  # run freq / scan jobs on this optimized geometry
                 if not self.species_dict[label].is_ts:
                     is_isomorphic = self.species_dict[label].check_xyz_isomorphism(
@@ -4739,7 +5208,12 @@ class Scheduler(object):
                     else:
                         self.output[label]['isomorphism'] += 'composite did not pass isomorphism check; '
                     success &= is_isomorphic
+                if success:
+                    self.check_change_conformer_reopt(label=label, job=job)
+                self.save_restart_dict()
                 return success
+            elif self.troubleshoot_linear_mode_count(label=label, job=job, vibfreqs=frequencies):
+                return False
             elif not self.species_dict[label].is_ts and self.trsh_ess_jobs:
                 self.troubleshoot_negative_freq(label=label, job=job)
         if job.job_status[1]['status'] != 'done' or (not freq_ok and not self.species_dict[label].is_ts):
@@ -4765,8 +5239,7 @@ class Scheduler(object):
                     self.species_dict[spc.label].e_elect = parser.parse_e_elect(log_file_path=self.multi_species_path_dict[spc.label])
                     self.save_e_elect(spc.label)
         else:
-            e_elect_value = parser.parse_e_elect(log_file_path=job.local_path_to_xyz or job.local_path_to_output_file) \
-                if label in self.species_dict.keys() else dict()
+            e_elect_value = parse_job_e_elect(job) if label in self.species_dict.keys() else dict()
             self.species_dict[label].e_elect = e_elect_value
             self.save_e_elect(label)
 
@@ -4830,13 +5303,14 @@ class Scheduler(object):
                 else:
                     self.species_dict[label].final_xyz = opt_xyz
                     self.post_opt_geo_work(label, job)
+                    self.record_geo_job_e_elect(label=label, job=job)
                 if 'optfreq' in job.job_name:
                     self.check_freq_job(label, job)
-                self.save_restart_dict()
                 if not multi_species:
                     if not self.species_dict[label].is_ts:
                         plotter.draw_structure(species=self.species_dict[label], project_directory=self.project_directory)
                         if self.species_dict[label].irc_label is not None:
+                            self.save_restart_dict()
                             self.check_irc_species(label=label)
                             return False
                         is_isomorphic = self.species_dict[label].check_xyz_isomorphism(
@@ -4852,8 +5326,14 @@ class Scheduler(object):
                         plotter.draw_structure(species=self.species_dict[label],
                                                project_directory=self.project_directory,
                                                method='draw_3d')
+                    if success:
+                        if self.runs_separate_freq_job(label):
+                            self.stage_change_conformer_reopt(label=label, job=job)
+                        else:
+                            self.check_change_conformer_reopt(label=label, job=job)
+                self.save_restart_dict()
         elif self.trsh_ess_jobs:
-            self.troubleshoot_opt_jobs(label=label)
+            self.troubleshoot_opt_jobs(label=label, job=job)
         return success
 
     def post_opt_geo_work(self, 
@@ -4881,6 +5361,231 @@ class Scheduler(object):
         logger.info(f'\nOptimized geometry for {spc_label}{rxn_str} at {job.level.simple()}:\n'
                     f'{xyz_to_str(self.species_dict[spc_label].final_xyz)}\n')
         self.output[spc_label]['paths']['geo'] = job.local_path_to_output_file  # will be overwritten with freq
+        self.record_job_level(label=spc_label, job_key='opt', level=job.level,
+                              input_options=job_input_options(job, spc_label))
+
+    def runs_separate_freq_job(self, label: str) -> bool:
+        """
+        Whether a converged opt of the species is followed by a separate freq job (see ``spawn_post_opt_jobs``).
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: ``True`` if a freq job will check the optimized geometry.
+        """
+        return bool(self.job_types['freq'] and self.species_dict[label].number_of_atoms > 1
+                    and self.species_dict[label].irc_label is None)
+
+    def record_geo_job_e_elect(self, label: str, job: JobAdapter) -> None:
+        """
+        Store the electronic energy and the level signature of the opt (or composite) job whose geometry became
+        the species ``final_xyz`` as ``geo_e_elect`` and ``geo_level`` in the output dict.
+        Both are ``None`` if the job's energy cannot be parsed, or if the job is
+        not of the type the baseline energy comes from (an opt troubleshooting a composite run).
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The converged opt or composite job.
+        """
+        e_elect = parse_job_e_elect(job) if job.job_type == ('composite' if self.composite_method else 'opt') \
+            else None
+        self.output[label]['geo_e_elect'] = e_elect
+        self.output[label]['geo_level'] = job_level_signature(job) if e_elect is not None else None
+
+    def get_latest_geo_job_e_elect(self, label: str) -> tuple[float | None, str | None]:
+        """
+        Get the electronic energy of the opt (or composite) job whose geometry is the species ``final_xyz``, and its
+        level. The values stored by ``record_geo_job_e_elect`` are used, an explicit ``None`` included. Without them
+        (output written before they existed), only the latest successful job is read.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            tuple[float | None, str | None]: The electronic energy in kJ/mol and the job's level signature
+                (see ``job_level_signature``), both ``None`` if no such job output is available.
+        """
+        entry = self.output.get(label) or dict()
+        if 'geo_e_elect' in entry:
+            return entry['geo_e_elect'], entry.get('geo_level')
+        job_type = 'composite' if self.composite_method else 'opt'
+        done_jobs = [job for job in self.job_dict.get(label, dict()).get(job_type, dict()).values()
+                     if job.job_status[1]['status'] == 'done']
+        e_elect = parse_job_e_elect(done_jobs[-1]) if done_jobs else None
+        return (e_elect, job_level_signature(done_jobs[-1])) if e_elect is not None else (None, None)
+
+    def pending_conformer_changes(self, label: str) -> list[dict]:
+        """
+        Get the 'change conformer' records of a species that were not judged yet.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            list[dict]: The pending records.
+        """
+        rotors_dict = self.species_dict[label].rotors_dict or dict()
+        return [method for rotor in rotors_dict.values() for method in rotor.get('trsh_methods', list())
+                if 'change conformer' in method and 'verified' in method and method['verified'] is None]
+
+    def record_pending_conformer_changes(self) -> None:
+        """
+        Record in the output dict how many 'change conformer' records of each species were not judged.
+        Called at the end of the run (also a restarted one).
+        """
+        for label in self.species_dict:
+            if label in self.output:
+                self.output[label]['conformer_change_pending'] = len(self.pending_conformer_changes(label))
+
+    def stage_change_conformer_reopt(self, label: str, job: JobAdapter) -> None:
+        """
+        Store the energy and level of a re-opt on its pending records, to be judged once its freq job passes.
+        The staged energy and level persist across restarts.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The converged opt job.
+        """
+        if job.job_type != ('composite' if self.composite_method else 'opt'):
+            return
+        e_elect, level = parse_job_e_elect(job), job_level_signature(job)
+        for method in self.pending_conformer_changes(label):
+            method['reopt_e_elect'], method['reopt_level'] = e_elect, level
+
+    def check_change_conformer_reopt(self, label: str, job: JobAdapter | None = None) -> None:
+        """
+        Check that a re-optimization started from a lower conformer found by a rotor scan reached a new geometry.
+        The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
+        lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
+        An electronic energy higher than before the change by 0.1 kJ/mol or more marks the
+        record as not verified and flags the species, whatever the dihedral.
+        The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
+        A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared. Without
+        a dihedral, the change stays pending unless a known energy decides (see ``is_same_conformer``).
+        Only a job of the type the baseline energy came from (composite or opt) is compared; an opt troubleshooting
+        a composite run is not.
+        The energies are not compared when the jobs ran at different effective levels (``job_level_signature``).
+        Records written before this check existed (no ``'verified'`` key) are not re-judged.
+        Without a job, the energy and level staged by ``stage_change_conformer_reopt`` are used.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter, optional): The converged opt or composite job.
+        """
+        pending = self.pending_conformer_changes(label)
+        if not pending:
+            return
+        record = max(enumerate(pending), key=lambda item: (item[1].get('change_index', -1), item[0]))[1]
+        if job is not None:
+            if job.job_type != ('composite' if self.composite_method else 'opt'):
+                return
+            new_e_elect = parse_job_e_elect(job)
+            new_level = job_level_signature(job) if record.get('pre_level') is not None else None
+        elif 'reopt_level' in record:
+            new_e_elect, new_level = record['reopt_e_elect'], record['reopt_level']
+        else:
+            return
+        new_xyz = self.species_dict[label].final_xyz
+        pre_e_elect = record.get('pre_e_elect')
+        d_dihedral = None
+        if record.get('pre_xyz') is not None and new_xyz is not None:
+            d_dihedral = abs(get_angle_in_180_range(
+                calculate_dihedral_angle(coords=new_xyz, torsion=record['torsion'], index=1)
+                - calculate_dihedral_angle(coords=record['pre_xyz'], torsion=record['torsion'], index=1)))
+            if not np.isfinite(d_dihedral):
+                d_dihedral = None
+        if record.get('pre_level') is not None \
+                and normalize_job_level_signature(record['pre_level']) != normalize_job_level_signature(new_level):
+            new_e_elect = None
+        e_rise = new_e_elect - pre_e_elect if new_e_elect is not None and pre_e_elect is not None else None
+        if e_rise is not None and not np.isfinite(e_rise):
+            e_rise = None
+        d_energy = abs(e_rise) if e_rise is not None else None
+        energy_gap = record.get('energy_gap')
+        energy_decides = d_energy is not None and (energy_gap is None or energy_gap >= 0.1)
+        if d_dihedral is None and not energy_decides and (d_energy is None or d_energy < 0.1):
+            logger.warning(f'Could not compare the re-optimized geometry of {label} with the one before the '
+                           f'conformer change; its conformer stays unverified.')
+            return
+        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap)
+        energy_rose = e_rise is not None and e_rise >= 0.1
+        for method in pending:
+            method['verified'] = not same_conformer and not energy_rose
+        if energy_rose:
+            job_type = 'composite' if self.composite_method else 'opt'
+            self.flag_conformer_not_verified(
+                label=label,
+                cause=f'Re-optimization of {label} from the conformer the scan of torsion {record["torsion"]} '
+                      f'found {format_energy_gap(record.get("energy_gap"))} at the scan level ended '
+                      f'{e_rise:.2f} kJ/mol above the energy before the conformer change, both at the '
+                      f'{job_type} level; the geometry used is higher than the one it replaced.')
+        elif same_conformer:
+            energy_txt = f'energy change {d_energy:.2f} kJ/mol' if d_energy is not None else 'energy not compared'
+            dihedral_txt = f'dihedral change {d_dihedral:.1f} deg' if d_dihedral is not None else 'dihedral not compared'
+            self.flag_conformer_not_verified(
+                label=label,
+                cause=f'Re-optimization of {label} from the lower conformer found by the scan of torsion '
+                      f'{record["torsion"]} returned to the previous geometry or a symmetry-equivalent copy of it '
+                      f'({energy_txt}, {dihedral_txt}); the conformer {format_energy_gap(energy_gap)} '
+                      f'was not reached.')
+
+    def flag_unresolved_lower_conformer(self,
+                                        label: str,
+                                        rotor_index: int,
+                                        energy_gap: float | None,
+                                        reason: str,
+                                        ) -> None:
+        """
+        Flag a species whose rotor scan found a lower conformer that ARC will not move to.
+
+        Args:
+            label (str): The species label.
+            rotor_index (int): The rotor index in the species rotors_dict.
+            energy_gap (float, optional): How much lower the conformer is in kJ/mol.
+            reason (str): Why the lower conformer is left unresolved.
+        """
+        scan = self.species_dict[label].rotors_dict[rotor_index]['scan']
+        self.flag_conformer_not_verified(
+            label=label,
+            cause=f'Rotor scan of torsion {scan} of {label} still finds a conformer {format_energy_gap(energy_gap)}, '
+                  f'and {reason}; the geometry used is not the lowest conformer found.')
+
+    def flag_conformer_not_verified(self, label: str, cause: str) -> None:
+        """
+        Mark a species as not verified to be at the lowest conformer found, and record the cause.
+
+        Args:
+            label (str): The species label.
+            cause (str): The reason.
+        """
+        logger.warning(f'\n\nSPECIES {label} IS NOT VERIFIED: {cause}\n')
+        previous_cause = self.output[label].get('conformer_verified_cause') or '' \
+            if self.output[label].get('conformer_verified') is False else ''
+        if cause not in previous_cause:
+            self.output[label]['conformer_verified_cause'] = f'{previous_cause} {cause}'.strip()
+        self.output[label]['conformer_verified'] = False
+        self.output[label]['warnings'] += f'{cause}; '
+
+    def set_conformer_verified(self, label: str) -> None:
+        """
+        Set ``conformer_verified`` to ``True`` once every rotor of the species was scanned and passed the scan check
+        (each has a scan output and ``success`` is ``True``), and no lower conformer is pending or unresolved.
+        A ``False`` value is kept. A species without scanned rotors keeps ``None``.
+
+        Args:
+            label (str): The species label.
+        """
+        if self.output[label].get('conformer_verified') is False:
+            return
+        self.output[label]['conformer_verified'] = None
+        rotors = list((self.species_dict[label].rotors_dict or dict()).values())
+        if not rotors or any(rotor['success'] is not True or not rotor.get('scan_path') for rotor in rotors):
+            return
+        if any('change conformer' in method and 'verified' in method and method['verified'] is None
+               for rotor in rotors for method in rotor.get('trsh_methods', list())):
+            return
+        self.output[label]['conformer_verified'] = True
 
     def get_chosen_tsg(self, label: str) -> TSGuess | None:
         """
@@ -4913,7 +5618,8 @@ class Scheduler(object):
                        ):
         """
         Check that a freq job converged successfully. Also checks (QA) that no imaginary frequencies were assigned for
-        stable species, and that exactly one imaginary frequency was assigned for a TS.
+        stable species, and that exactly one imaginary frequency was assigned for a TS. A stable species whose
+        frequencies fall short of the 3N-5 of a linear molecule is troubleshot by ``troubleshoot_linear_mode_count``.
 
         The SCF reference this job declared is recorded only if its geometry survives the check. A
         TS whose normal mode displacement fails is switched to a different guess inside
@@ -4935,6 +5641,8 @@ class Scheduler(object):
             if freq_ok and not switched_ts:
                 self.record_scf_reference(label=label, job=job)
             if not freq_ok:
+                if self.troubleshoot_linear_mode_count(label=label, job=job, vibfreqs=vibfreqs):
+                    return
                 if not self.species_dict[label].is_ts and self.trsh_ess_jobs:
                     # Only trsh neg freq here for non TS species, trsh TS species is done in check_negative_freq().
                     self.troubleshoot_negative_freq(label=label, job=job)
@@ -5006,8 +5714,11 @@ class Scheduler(object):
                             f'Searching for a better TS conformer...')
                 self.switch_ts(label)
                 switch_ts = True
-        for message in [WRONG_FREQ_MESSAGE, NO_FREQ_MESSAGE]:
+        for message in [WRONG_FREQ_MESSAGE, LINEAR_MODE_COUNT_MESSAGE, NO_FREQ_MESSAGE]:
             self.output[label]['warnings'] = self.output[label]['warnings'].replace(message, '')
+        if not switch_ts and getattr(job, 'job_type', 'freq') != 'optfreq':
+            self.check_change_conformer_reopt(label=label)
+            self.save_restart_dict()
         if not switch_ts and species_has_sp(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
         return True, switch_ts
@@ -5019,6 +5730,8 @@ class Scheduler(object):
                             ) -> tuple[bool, bool]:
         """
         A helper function for determining the number of negative frequencies. Also logs appropriate errors.
+        A species that is not a TS must not have fewer vibrational frequencies than the 3N-5 of a linear molecule
+        where its geometry makes it linear (see ``get_linear_mode_shortfall``).
 
         A TS guess with no usable frequencies (``vibfreqs`` is ``None``) cannot be confirmed: it is recorded as
         tried, so that it is not selected again, and a different TS guess is looked for. If no guess was chosen
@@ -5030,7 +5743,8 @@ class Scheduler(object):
             vibfreqs (list | np.ndarray | None): The vibrational frequencies, or ``None`` if they could not be parsed.
 
         Returns:
-            tuple[bool, bool]: Whether the number of negative frequencies is as expected,
+            tuple[bool, bool]: Whether the number of negative frequencies (and of a linear species' frequencies)
+                               is as expected,
                                and whether a different TS guess was selected as a result.
         """
         if vibfreqs is None:
@@ -5067,8 +5781,18 @@ class Scheduler(object):
                                                       f'({neg_freqs}); '
                 return False, False
             else:
+                shortfall = self.get_linear_mode_shortfall(label=label, vibfreqs=vibfreqs, level=job.level)
+                if shortfall is not None:
+                    logger.error(f'Species {label} is linear and should have {shortfall.expected} (3N-5) vibrational '
+                                 f'frequencies, but its freq job gave {shortfall.found}. '
+                                 f'Treating the freq job as unsuccessful.')
+                    if LINEAR_MODE_COUNT_MESSAGE not in self.output[label]['warnings']:
+                        self.output[label]['warnings'] += LINEAR_MODE_COUNT_MESSAGE
+                    return False, False
                 self.output[label]['job_types']['freq'] = True
                 self.output[label]['paths']['freq'] = job.local_path_to_output_file
+                self.record_job_level(label=label, job_key='freq', level=freq_level_of_job(job),
+                                      input_options=job_input_options(job, label))
                 if not self.testing:
                     # Update restart dictionary and save the yaml restart file:
                     self.save_restart_dict()
@@ -5125,6 +5849,8 @@ class Scheduler(object):
                 self.output[label]['info'] += f'Imaginary frequency: {neg_freqs[0] if len(neg_freqs) == 1 else neg_freqs}; '
                 self.output[label]['job_types']['freq'] = True
                 self.output[label]['paths']['freq'] = job.local_path_to_output_file
+                self.record_job_level(label=label, job_key='freq', level=freq_level_of_job(job),
+                                      input_options=job_input_options(job, label))
                 if len(self.species_dict[label].ts_guesses):
                     plotter.save_conformers_file(
                         project_directory=self.project_directory,
@@ -5151,7 +5877,7 @@ class Scheduler(object):
     def check_rxn_e0_by_spc(self, label: str):
         """
         Check the E0 (electronic energy + ZPE) of reactions related to a specific species.
-        Requires all opt + freq computations to be converged for all species (and TS) participating in each reaction.
+        Requires SP energies for all participants and frequencies for all non-monoatomic participants.
 
         Args:
             label (str): A label representing a species.
@@ -5159,8 +5885,8 @@ class Scheduler(object):
         for rxn in self.rxn_list:
             labels = rxn.reactants + rxn.products + [rxn.ts_label]
             if label in labels and rxn.ts_species.ts_checks['E0'] is None \
-                    and all([species_has_sp_and_freq(output_dict, self.species_dict[spc_label].yml_path)
-                             for spc_label, output_dict in self.output.items() if spc_label in labels]):
+                    and all([species_is_ready_for_e0(self.output[spc_label], self.species_dict[spc_label])
+                             for spc_label in set(labels) if spc_label in self.output]):
                 check_ts(reaction=rxn,
                          checks=['energy'],
                          species_dict=self.species_dict,
@@ -5186,7 +5912,10 @@ class Scheduler(object):
 
     def carry_stability_verdict_across_ts_switch(self, label: str):
         """
-        Reduce a TS's stability verdict to what still holds once its geometry is abandoned.
+        Reduce a species' stability verdict to what still holds once its geometry is abandoned.
+
+        The geometry is abandoned when a TS switches to its next guess, and when a rotor scan of a TS or of any
+        other species finds a lower conformer. In the second case the "next guess" below is that conformer.
 
         An adopted external instability is kept, and it is kept because carrying it is cheap rather
         than because it is known to transfer. Distinct saddles of one reaction do NOT always agree:
@@ -5218,7 +5947,7 @@ class Scheduler(object):
         for the guess it is carried to and the carried verdict is never contradicted by a later
         one. Its reference is already decided, and a fresh analysis of the unrestricted reference
         the next guess runs on measures a different question than the one that was adopted. The
-        guess the carried verdict was measured on is recorded alongside it.
+        guess the carried verdict was measured on is recorded alongside it, also when it is carried again.
 
         THE RELAXED CONSTRAINTS ARE CARRIED, unlike the rest of the detail, because they name the
         CLASS of the instability rather than its size at one geometry, and that class is what the
@@ -5253,7 +5982,7 @@ class Scheduler(object):
         from stays with it, so a carried decision still names the analysis that made it.
 
         Args:
-            label (str): The TS species label.
+            label (str): The species label.
 
         Returns:
             None
@@ -5275,20 +6004,20 @@ class Scheduler(object):
             species.stability_analysis_ran = False
             return
         if not adopted_reference_is_unrestricted(species):
-            logger.info(f'Dropping the wavefunction stability verdict of {label}, which was measured on the TS '
-                        f'guess being abandoned and does not decide the reference of the next one. The next '
-                        f'guess is measured in its turn.')
+            logger.info(f'Dropping the wavefunction stability verdict of {label}, which was measured on the '
+                        f'geometry being abandoned and does not decide the reference of the next one. The next '
+                        f'geometry is measured in its turn.')
             species.derived_stability_verdict = None
             species.stability_analysis_ran = False
             return
         species.derived_stability_verdict = {'verdict': verdict['verdict'],
                                              'restricted': verdict['restricted'],
                                              'relaxations': verdict.get('relaxations') or list(),
-                                             'measured_on_ts_guess': species.chosen_ts,
+                                             'measured_on_ts_guess': verdict.get('measured_on_ts_guess', species.chosen_ts),
                                              'log': verdict.get('log'),
                                              }
-        logger.info(f'Carrying the external instability found for {label} over to its next TS guess, without the '
-                    f'stability-matrix detail of the abandoned geometry: the next guess runs unrestricted from '
+        logger.info(f'Carrying the external instability found for {label} over to its next geometry, without the '
+                    f'stability-matrix detail of the abandoned one: the next geometry runs unrestricted from '
                     f'its first job.')
 
     def switch_ts(self, label: str):
@@ -5304,10 +6033,16 @@ class Scheduler(object):
         self.carry_stability_verdict_across_ts_switch(label=label)
         self.determine_most_likely_ts_conformer(label=label)  # Look for a different TS guess.
         self.delete_all_species_jobs(label=label)  # Delete other currently running jobs for this TS.
+        self.pipe_coordinator.cancel_stale_ts_tasks(label)
         freq_path = os.path.join(self.project_directory, 'output', 'rxns', label, 'geometry', 'freq.out')
         if os.path.isfile(freq_path):
             os.remove(freq_path)
         self.species_dict[label].populate_ts_checks()  # Restart the TS checks dict.
+        self.species_dict[label].e0 = None
+        self.species_dict[label].e0_atom_corrections_applied = None
+        self.species_dict[label].e0_bond_corrections_applied = None
+        self.species_dict[label].e0_aec_yml_sha256 = None
+        self.species_dict[label].arkane_rotor_modes = None
         if self.job_types['rotors'] and self.species_dict[label].rotors_dict is not None:
             # Reset rotors so they are re-determined from the new TS geometry.
             # rotors_dict=None is a sentinel meaning "skip rotor scans"; preserve it.
@@ -5318,6 +6053,8 @@ class Scheduler(object):
         if not self.species_dict[label].ts_guesses_exhausted and self.species_dict[label].chosen_ts is not None:
             logger.info(f'Optimizing species {label} again using a different TS guess: '
                         f'conformer {self.species_dict[label].chosen_ts}')
+            self.output[label]['conformer_verified'] = None
+            self.output[label]['conformer_verified_cause'] = ''
             if not self.composite_method:
                 self.run_opt_job(label, fine=self.fine_only)
             else:
@@ -5339,6 +6076,8 @@ class Scheduler(object):
                 and 'mrci' not in job.level.method and 'rs2' not in job.level.method \
                 and not self.is_solvation_scheme_sp(label):
             self.output[label]['paths']['sp'] = job.local_path_to_output_file
+            self.record_job_level(label=label, job_key='sp', level=job.level,
+                                  input_options=job_input_options(job, label))
             self.run_sp_job(label)
         elif job.job_status[1]['status'] == 'done':
             self.post_sp_actions(label,
@@ -5367,22 +6106,32 @@ class Scheduler(object):
                         sp_path: str,
                         level: Level | None = None,
                         job: JobAdapter | None = None,
+                        input_options: str | None = None,
                         ):
         """
         Perform post-sp actions.
 
-        ``job`` is the job whose log the electronic energy is read from, which is the sp job
-        where one ran and the optimization job where the sp level equals the opt level and no
-        sp job was submitted. Its SCF reference is recorded here, under 'sp', because it is the
-        job that supplied the energy whichever of the two it is. A caller that has no job to
-        name, which is a composite job's or a pipe run's, records nothing.
-        No E0 check and no solvation-scheme sp follows a job at another level than the asked one.
+        ``job`` is the job whose log the electronic energy is read from: the sp job, or the optimization job where
+        the sp level equals the opt level and no sp job was submitted. Its SCF reference is recorded under 'sp'.
+        Without a job (the composite path of ``spawn_post_opt_jobs`` or the pipe finalizer of an ``species_sp`` task)
+        no SCF reference is recorded. No E0 check and no solvation-scheme sp follows a job at another level than the
+        asked one.
+
+        The level recorded under 'sp' is that of ``job``; without a job it is the recorded opt level when
+        ``sp_path`` is the geometry log, and otherwise ``level``. The input options recorded under 'sp' are those
+        ``job`` wrote; without a job they are the recorded opt options when ``sp_path`` is the geometry log, the
+        recorded composite options when it is the composite log, and otherwise ``input_options``.
+
+        With a solvation scheme, a scheme sp stores only its ``sp_sol`` or ``sp_no_sol`` path, and leaves the
+        species' 'sp' path, level, electronic energy and T1 diagnostic unchanged.
 
         Args:
             label (str): The species label.
             sp_path (str): The path to 'output.out' for the single point job.
             level (Level, optional): The level of theory used for the sp job.
             job (JobAdapter, optional): The job whose log the electronic energy is read from.
+            input_options (str, optional): The options the sp job wrote into its input deck, for a job-less sp
+                                           whose log is neither the geometry log nor the composite log.
         """
         if self.is_solvation_scheme_sp(label):
             # A scheme-level sp only stores its path; the species keeps its main-level sp results.
@@ -5393,15 +6142,28 @@ class Scheduler(object):
             return
         if job is not None:
             self.record_scf_reference(label=label, job=job, reference_key='sp')
+        if job is not None:
+            sp_recorded_level = job.level
+            sp_input_options = job_input_options(job, label)
+        elif sp_path == self.output[label]['paths'].get('geo'):
+            sp_recorded_level = self.output[label].get('levels', dict()).get('opt')
+            sp_input_options = self.output[label].get('input_options', dict()).get('opt')
+        else:
+            sp_recorded_level = level
+            sp_input_options = self.output[label].get('input_options', dict()).get('composite') \
+                if sp_path and sp_path == self.output[label]['paths'].get('composite') else input_options
         self.output[label]['paths']['sp'] = sp_path
+        self.record_job_level(label=label, job_key='sp', level=sp_recorded_level, input_options=sp_input_options)
         if self.sp_level is not None and 'ccsd' in self.sp_level.method:
             self.species_dict[label].t1 = parser.parse_t1(self.output[label]['paths']['sp'])
+        else:
+            self.species_dict[label].t1 = None
         self.species_dict[label].e_elect = parser.parse_e_elect(self.output[label]['paths']['sp'])
         self.species_dict[label].sp_level = get_level_name(level) if level is not None else None
         self.check_spin_contamination(label=label, sp_path=self.output[label]['paths']['sp'])
         if level is not None and level.method_type == 'wavefunction' and self.species_dict[label].active is None:
-            self.species_dict[label].active = parser.parse_active_space(sp_path=self.output[label]['paths']['sp'],
-                                                                        species=self.species_dict[label])
+            self.species_dict[label].active = parser.parse_active_space(
+                sp_path=self.output[label]['paths']['sp'], species=self.species_dict[label])
         if self.species_dict[label].t1 is not None:
             txt = ''
             if self.species_dict[label].t1 > 0.02:
@@ -5423,7 +6185,7 @@ class Scheduler(object):
             # the scheme sps: one that reuses the opt output returns within run_sp_job()
             self.output[label]['job_types']['sp'] = True
 
-        if species_has_freq(self.output[label], self.species_dict[label].yml_path):
+        if species_is_ready_for_e0(self.output[label], self.species_dict[label]):
             self.check_rxn_e0_by_spc(label)
 
         if self.report_e_elect:
@@ -5485,7 +6247,9 @@ class Scheduler(object):
         is ``done`` or its converged path got far enough from the TS (see ``irc_path_got_far_enough()``).
         Any other job, e.g., one the server errored, or one that stopped near the TS on whatever ESS error,
         is recorded as a failed IRC (see ``record_failed_irc()``), with how far its path got, and nothing
-        is spawned.
+        is spawned. The path of an ORCA job that did not end normally is used only if ORCA stopped it at its
+        iteration limit. The second ORCA IRC job of a TS is also recorded as a failed IRC if its path leaves
+        the TS on the same side as that of the first (see ``irc_paths_leave_ts_on_the_same_side()``).
         So is an output that holds no complete geometry, or one whose parsing raises ``IndexError`` or ``ValueError``.
 
         Args:
@@ -5497,15 +6261,21 @@ class Scheduler(object):
         server_status = job_status[0] if job_status else None
         ended_normally = ess_status.get('status') == 'done'
         ts_xyz = getattr(job, 'xyz', None) or self.species_dict[label].get_xyz(generate=False)
-        judge_path = server_status == 'done' and not ended_normally
+        is_orca = getattr(job, 'job_adapter', None) == 'orca'
+        unfinished_orca_path = is_orca and not ended_normally \
+            and 'MaxIter' not in (ess_status.get('keywords') or list())
+        judge_path = server_status == 'done' and not ended_normally and not unfinished_orca_path
         try:
             irc_points = parser.parse_irc_path(log_file_path=job.local_path_to_output_file) if judge_path else None
             ts_energy = parser.parse_irc_ts_energy(log_file_path=job.local_path_to_output_file) \
                 if judge_path else None
             usable = irc_ended_usably(server_status=server_status, ess_status=ess_status,
                                       ts_xyz=ts_xyz, irc_points=irc_points, ts_energy=ts_energy)
-            xyz = parser.parse_geometry(log_file_path=job.local_path_to_output_file) \
-                if usable and ended_normally else None
+            xyz = get_irc_endpoint_start_xyz(job.local_path_to_output_file, ended_normally=ended_normally) \
+                if usable else None
+            previous_logs = self.output[label]['paths']['irc']
+            same_side = usable and is_orca and len(previous_logs) == 1 and os.path.isfile(previous_logs[0]) \
+                and irc_paths_leave_ts_on_the_same_side(previous_logs[0], job.local_path_to_output_file)
         except (IndexError, ValueError) as e:
             self.record_failed_irc(label=label, job=job, ess_status=ess_status,
                                    parse_error=f'{type(e).__name__}: {e}')
@@ -5515,14 +6285,20 @@ class Scheduler(object):
             get_irc_path_progress(irc_points=irc_points, ts_energy=ts_energy, ts_xyz=ts_xyz))
         if not usable:
             path_note = None
-            if judge_path:
+            if unfinished_orca_path:
+                path_note = 'ORCA did not finish the IRC path'
+            elif judge_path:
                 path_note = f'its {n_points} converged IRC point{"s" if n_points != 1 else ""} {progress}, ' \
                             f'too near the TS for an endpoint' if n_points else 'no IRC point converged'
             self.record_failed_irc(label=label, job=job, ess_status=ess_status, server_status=server_status,
                                    path_note=path_note)
             return
+        if same_side:
+            self.record_failed_irc(label=label, job=job, ess_status=ess_status,
+                                   path_note='its path leaves the TS on the same side as that of the other '
+                                             'IRC job')
+            return
         if not ended_normally:
-            xyz = irc_points[-1]['xyz']
             logger.warning(f'IRC job {job.job_name} of {label} did not end normally (ESS keywords: '
                            f'{", ".join(ess_status.get("keywords") or list()) or "none"}) after {n_points} '
                            f'converged points, which {progress}. Its endpoint is its last converged point.')
@@ -5530,9 +6306,9 @@ class Scheduler(object):
             self.record_failed_irc(label=label, job=job, ess_status=ess_status)
             return
         self.output[label]['paths']['irc'].append(job.local_path_to_output_file)
-        self.output[label]['paths'].setdefault('irc_directions', list()).append(
-            getattr(job, 'irc_direction', None)
-        )
+        irc_direction = getattr(job, 'irc_direction', None)
+        append_irc_log_entry(self.output[label]['paths'], 'irc_directions', irc_direction)
+        self.record_irc_level(label=label, level=job.level, input_options=job_input_options(job, label))
         index = 1
         if len(self.output[label]['paths']['irc']) == 2:
             index = 2
@@ -5556,6 +6332,7 @@ class Scheduler(object):
         self.species_list.append(irc_spc)
         self.species_dict[irc_spc.label] = irc_spc
         self.initialize_output_dict(label=irc_spc.label)
+        self.output[irc_spc.label]['irc_direction'] = irc_direction if irc_direction in ('forward', 'reverse') else None
         self.run_job(label=irc_spc.label,
                      xyz=self.species_dict[irc_spc.label].get_xyz(),
                      level_of_theory=self.opt_level if not self.composite_method else self.freq_level,
@@ -5587,11 +6364,12 @@ class Scheduler(object):
 
     def record_failed_irc(self,
                           label: str,
-                          job: JobAdapter,
+                          job: JobAdapter | None,
                           ess_status: dict,
                           parse_error: str | None = None,
                           server_status: str | None = None,
                           path_note: str | None = None,
+                          irc_direction: str | None = None,
                           ) -> None:
         """
         Record an IRC job that gave no usable endpoint as a failed IRC of its TS.
@@ -5602,11 +6380,12 @@ class Scheduler(object):
 
         Args:
             label (str): The TS species label.
-            job (JobAdapter): The failed IRC job object.
+            job (JobAdapter | None): The failed IRC job object, ``None`` if the job could not be created.
             ess_status (dict): The ESS status of the job, with optional ``error`` and ``keywords`` entries.
             parse_error (str, optional): The error the geometry parser raised, if it raised one.
             server_status (str, optional): The server status of the job.
             path_note (str, optional): How far the converged IRC points got from the TS.
+            irc_direction (str, optional): The direction of an IRC job that could not be created.
         """
         error = ess_status.get('error')
         if server_status not in (None, 'done'):
@@ -5618,10 +6397,14 @@ class Scheduler(object):
             reason += f'; {path_note}'
         if parse_error:
             reason += f'; parsing raised {parse_error}'
-        direction = getattr(job, 'irc_direction', None)
-        job_description = f'IRC job {job.job_name} ({direction})' if direction else f'IRC job {job.job_name}'
-        logger.error(f'{job_description} of TS {label} gave no usable endpoint in '
-                     f'{job.local_path_to_output_file}: {reason}. The IRC of {label} is not verified; '
+        if job is None:
+            job_description = f'The {irc_direction} IRC job'
+            outcome = 'was not created'
+        else:
+            direction = getattr(job, 'irc_direction', None)
+            job_description = f'IRC job {job.job_name} ({direction})' if direction else f'IRC job {job.job_name}'
+            outcome = f'gave no usable endpoint in {job.local_path_to_output_file}'
+        logger.error(f'{job_description} of TS {label} {outcome}: {reason}. The IRC of {label} is not verified; '
                      f'continuing with the other jobs.')
         self.output[label]['errors'] += f'Error: {job_description} failed: {reason}; '
         ts_species = self.species_dict[label]
@@ -5664,6 +6447,10 @@ class Scheduler(object):
                 check_irc_species_and_rxn(xyz_1=self.output[irc_species_labels[0]]['paths']['geo'],
                                           xyz_2=self.output[irc_species_labels[1]]['paths']['geo'],
                                           rxn=rxn,
+                                          endpoint_labels=tuple(irc_species_labels[:2]),
+                                          irc_log_paths=list(self.output[ts_label]['paths']['irc']),
+                                          endpoint_log_paths=[self.output[irc_label]['paths']['geo']
+                                                              for irc_label in irc_species_labels[:2]],
                                           )
                 self.process_irc_verdict(ts_label=ts_label, rxn=rxn)
 
@@ -5728,7 +6515,7 @@ class Scheduler(object):
         # An 'Internal coordinate error' cannot be handled by troubleshooting, so we don't even try.
         # It is usually related to bond or angle changes which mess up the internal coordinates during the scan.
         invalidate, actions, energies, angles = False, list(), list(), list()
-        invalidation_reason, message = '', ''
+        invalidation_reason, message, conformer_changed = '', '', False
         if job.job_status[1]['status'] != 'done':
             if job.job_status[1]['error'] == 'Internal coordinate error':
                 invalidate = True
@@ -5777,6 +6564,8 @@ class Scheduler(object):
                     original_xyz=self.species_dict[label].final_xyz,
                 )
 
+                if 'change conformer' in actions:
+                    actions['energy_gap'] = float(energies[0] - np.min(energies))
                 if len(list(actions.keys())) \
                         and 'pivTS' not in self.species_dict[label].rotors_dict[job.rotor_index]['invalidation_reason'] \
                         and self.trsh_ess_jobs and self.trsh_rotors:
@@ -5793,18 +6582,26 @@ class Scheduler(object):
                         # Detailed reasons are logged in the troubleshoot_scan_job().
                         invalidation_reason += ' But unable to propose troubleshooting methods.'
                     else:
-                        # Record actions, only if the method is valid.
-                        self.species_dict[label].rotors_dict[job.rotor_index]['trsh_methods'].append(actions)
+                        conformer_changed = 'change conformer' in actions
+                        if not conformer_changed:
+                            self.species_dict[label].rotors_dict[job.rotor_index]['trsh_methods'].append(actions)
+                elif 'change conformer' in actions \
+                        and 'pivTS' not in self.species_dict[label].rotors_dict[job.rotor_index]['invalidation_reason']:
+                    self.flag_unresolved_lower_conformer(label=label, rotor_index=job.rotor_index,
+                                                         energy_gap=actions['energy_gap'],
+                                                         reason='rotor troubleshooting was not applied')
 
             if invalidate:
                 self.species_dict[label].rotors_dict[job.rotor_index]['success'] = False
-                self.species_dict[label].rotors_dict[job.rotor_index]['invalidation_reason'] = invalidation_reason
+                if not conformer_changed:
+                    self.species_dict[label].rotors_dict[job.rotor_index]['invalidation_reason'] = invalidation_reason
             else:
                 self.species_dict[label].rotors_dict[job.rotor_index]['success'] = True
                 self.species_dict[label].rotors_dict[job.rotor_index]['symmetry'] = determine_rotor_symmetry(
                     label=label,
                     pivots=self.species_dict[label].rotors_dict[job.rotor_index]['pivots'],
-                    rotor_path=job.local_path_to_output_file)[0]
+                    rotor_path=job.local_path_to_output_file,
+                    species=self.species_dict[label])[0]
                 logger.info(
                     f'Rotor scan {self.species_dict[label].rotors_dict[job.rotor_index]["scan"]} between pivots '
                     f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]} for {label} '
@@ -5818,9 +6615,10 @@ class Scheduler(object):
 
         # Save the path and invalidation reason for debugging and tracking the file.
         # If ``success`` is None, it means that the job is being troubleshooted.
-        self.species_dict[label].rotors_dict[job.rotor_index]['scan_path'] = job.local_path_to_output_file
-        self.species_dict[label].rotors_dict[job.rotor_index]['scan_software'] = job.job_adapter
-        self.species_dict[label].rotors_dict[job.rotor_index]['invalidation_reason'] += invalidation_reason
+        if not conformer_changed:
+            self.species_dict[label].rotors_dict[job.rotor_index]['scan_path'] = job.local_path_to_output_file
+            self.species_dict[label].rotors_dict[job.rotor_index]['scan_software'] = job.job_adapter
+            self.species_dict[label].rotors_dict[job.rotor_index]['invalidation_reason'] += invalidation_reason
 
         # If energies were obtained, draw the scan curve.
         if energies is not None and len(energies) and angles is not None and len(angles):
@@ -5911,7 +6709,8 @@ class Scheduler(object):
                         rotor_dict['success'] = True
                         rotor_dict['symmetry'] = determine_rotor_symmetry(label=label,
                                                                           pivots=rotor_dict['pivots'],
-                                                                          energies=energies)[0]
+                                                                          energies=energies,
+                                                                          species=self.species_dict[label])[0]
                         logger.info(f'Rotor scan {scan} between pivots {pivots} for {label} has symmetry '
                                     f'{rotor_dict["symmetry"]}')
                     else:
@@ -5965,6 +6764,8 @@ class Scheduler(object):
                          f'unreadable queue to answer before they are submitted.')
             return
         all_converged = True
+        if label in self.output and label in self.species_dict:
+            self.set_conformer_verified(label)
         if label in self.output and not self.output[label]['convergence']:
             # A TS that failed the E0 or the IRC check should stay unconverged even if all jobs succeeded.
             if self.species_dict[label].is_ts \
@@ -6037,9 +6838,10 @@ class Scheduler(object):
         the start of its first failed round, and warned about at most every ``QUEUE_OUTAGE_WARNING_INTERVAL`` seconds. A
         server past the outage limit is not queried at all (see ``strand_unreadable_queue_jobs()``).
 
-        A check of all servers skips a server where ARC tracks no queue job. A check of a specific server (the job
-        limit check before a submission) queries it anyway. A check of all servers also lists as running each job
-        whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds ago (see ``record_job_query_failure()``).
+        A check of all servers skips a server where ARC tracks no queue job, except the local server while a pipe run is
+        active. A check of a specific server (the job limit check before a submission) queries it anyway. A check of all
+        servers also lists as running each job whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds
+        ago (see ``record_job_query_failure()``).
 
         A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC at
         once. Once a server has answered, a later 127 is an outage like any other failure. On the local machine a 127
@@ -6056,7 +6858,8 @@ class Scheduler(object):
         for server in self.servers:
             if specific_server is not None and server != specific_server or server in self.unreadable_queue_servers:
                 continue
-            if specific_server is None and not tracked_queue_job_ids(self.job_dict, self.running_jobs, server):
+            if specific_server is None and not tracked_queue_job_ids(self.job_dict, self.running_jobs, server) \
+                    and not (server == 'local' and self.active_pipes):
                 continue
             failure, now = self.queue_query_failures.get(server), self.queue_clock()
             if failure is not None and now - failure['last_attempt'] < QUEUE_QUERY_COOLDOWN:
@@ -6086,11 +6889,11 @@ class Scheduler(object):
                 self.queue_query_failures[server] = failure
                 tracked = tracked_queue_job_ids(self.job_dict, self.running_jobs, server)
                 elapsed, left = ended - failure['since'], max(self.queue_outage_limit - (ended - failure['since']), 0)
-                message = (f'Could not read the job queue on {server} for {format_duration(elapsed)} '
+                message = (f'Could not read the job queue on {server} for {format_outage_duration(elapsed)} '
                            f'(exit status {e.exit_status}: {e.output}). ARC keeps the {len(tracked)} jobs it tracks '
                            f'there as running (and puts off new submissions there if max_simultaneous_jobs is set); '
                            f'it stops polling {server} in '
-                           f'{format_duration(left)} (queue_outage_limit_hrs).')
+                           f'{format_outage_duration(left)} (queue_outage_limit_hrs).')
                 if failure['last_warning'] is None or ended - failure['last_warning'] >= QUEUE_OUTAGE_WARNING_INTERVAL:
                     logger.warning(message)
                     failure['last_warning'] = ended
@@ -6175,8 +6978,8 @@ class Scheduler(object):
             self.unreadable_queue_servers[server] = record
             self.queue_query_failures.pop(server, None)
             self.job_query_failures.pop(server, None)
-            logger.error(f'The {what} on {server} has been unreadable for {format_duration(elapsed)}, past the '
-                         f'{format_duration(self.queue_outage_limit)} limit (queue_outage_limit_hrs). ARC stops '
+            logger.error(f'The {what} on {server} has been unreadable for {format_outage_duration(elapsed)}, past the '
+                         f'{format_outage_duration(self.queue_outage_limit)} limit (queue_outage_limit_hrs). ARC stops '
                          f'polling {server}. No job was ended or deleted: the {len(job_ids)} jobs ARC tracked there '
                          f'{job_ids} stay listed as running in {self.restart_path}. Once the queue answers, restart '
                          f'ARC to pick them up: {self.restart_command()}\n'
@@ -6502,6 +7305,7 @@ class Scheduler(object):
             self.species_dict[label].conformers_before_opt = tuple(confs)
             self.species_dict[label].conformer_energies = [None] * len(confs)
             self.output[label]['conformers'] += CONFORMER_SET_REPLACED_NOTE
+            self.species_dict[label].reset_conformer_provenance()
             self.job_dict[label]['conf_opt'] = dict()  # initialize the conformer job dictionary
             for i, xyz in enumerate(self.species_dict[label].conformers):
                 self.run_job(label=label,
@@ -6511,6 +7315,161 @@ class Scheduler(object):
                              conformer=i,
                              )
 
+    def can_reoptimize_linearized_geometry(self) -> bool:
+        """
+        Check whether a linearized geometry can be re-optimized: optimization is among the job types and there is an
+        optimization level (a composite method has none).
+
+        Returns:
+            bool: Whether a linearized geometry can be re-optimized.
+        """
+        return bool(self.job_types.get('opt')) and self.opt_level is not None
+
+    def get_linear_mode_shortfall(self,
+                                  label: str,
+                                  vibfreqs: list | np.ndarray | None,
+                                  level: Level | None = None,
+                                  ) -> LinearModeShortfall | None:
+        """
+        Check whether the frequencies of a species, computed at its current geometry, fall short of the 3N-5 of a
+        linear molecule (see ``get_linear_mode_count_mismatch``).
+
+        A shortfall that only the molecular graph makes linear (a geometry farther than
+        ``LINEAR_GEOMETRY_TOLERANCE`` from a line) is accepted as bent, with a warning, if a linearized geometry of
+        the species was already re-optimized after a freq job at ``level`` (a record with the ``'opt'`` remedy),
+        or if a linearized geometry cannot be re-optimized (``can_reoptimize_linearized_geometry``).
+
+        Args:
+            label (str): The species label.
+            vibfreqs (list | np.ndarray | None): The vibrational frequencies.
+            level (Level, optional): The level of the frequency job.
+
+        Returns:
+            LinearModeShortfall | None: The shortfall, ``None`` if there is none or it is accepted as bent.
+        """
+        species = self.species_dict[label]
+        shortfall = get_linear_mode_count_mismatch(species=species,
+                                                   xyz=species.get_xyz(generate=False),
+                                                   vibfreqs=vibfreqs)
+        if shortfall is None or not shortfall.graph_only:
+            return shortfall
+        records = self.output[label].get('linearized_geometries') or list()
+        if any(record.get('remedy') == 'opt' and record['level'] == str(level) for record in records):
+            logger.warning(f'The molecular graph of {label} is linear and its geometry is '
+                           f'{shortfall.max_distance:.3f} Angstrom from a line, after a linearized geometry of '
+                           f'{label} was re-optimized. Accepting its {shortfall.found} vibrational frequencies '
+                           f'(3N-6) for a bent geometry.')
+            return None
+        if not self.can_reoptimize_linearized_geometry():
+            logger.warning(f'The molecular graph of {label} is linear and its geometry is '
+                           f'{shortfall.max_distance:.3f} Angstrom from a line, but a linearized geometry cannot be '
+                           f're-optimized in this run. Accepting its {shortfall.found} vibrational frequencies '
+                           f'(3N-6) for a bent geometry.')
+            return None
+        return shortfall
+
+    def troubleshoot_linear_mode_count(self,
+                                       label: str,
+                                       job: JobAdapter,
+                                       vibfreqs: list | np.ndarray | None,
+                                       ) -> bool:
+        """
+        Troubleshoot a freq job (or an optfreq or a composite job) of a species whose frequencies fall short of the
+        3N-5 of a linear molecule (see ``get_linear_mode_shortfall``), typically the 3N-6 of an ESS that treated a
+        geometry a few thousandths of a degree from linear as bent.
+
+        The geometry is projected onto the best-fit line through its atoms and becomes the species' final
+        geometry. The remedy is:
+
+        - ``'composite'`` for a composite job: it is rerun as a composite job;
+        - ``'freq'`` for a geometry within ``FREQ_ONLY_LINEARIZATION_TOLERANCE`` of a line, or within
+          ``LINEAR_GEOMETRY_TOLERANCE`` when a linearized geometry cannot be re-optimized
+          (``can_reoptimize_linearized_geometry``): it is rerun as a freq job;
+        - ``'opt'`` otherwise: it is re-optimized at the optimization level, and the post-optimization jobs follow.
+
+        A rerun keeps the level, software, memory, cores, troubleshooting keywords and orbital shifts of the job.
+        The projected geometry is recorded under ``output[label]['linearized_geometries']`` with the job name,
+        level and remedy. If the same remedy was already applied at the level of the job to the same projected
+        geometry (``is_same_linear_geometry``), an error is recorded instead and nothing is rerun. A second call
+        for a job that was already linearized does nothing.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The frequency (or optfreq, or composite) job object.
+            vibfreqs (list | np.ndarray | None): The vibrational frequencies parsed from the job.
+
+        Returns:
+            bool: Whether the job fell short of the frequencies of a linear molecule, in which case it was handled
+                  here and must not also be troubleshot for negative frequencies.
+        """
+        species = self.species_dict[label]
+        if species.is_ts or vibfreqs is None or not len(vibfreqs) or any(freq < 0 for freq in vibfreqs):
+            return False
+        records = self.output[label].get('linearized_geometries') or list()
+        if any(record['job'] == job.job_name for record in records):
+            return True
+        shortfall = self.get_linear_mode_shortfall(label=label, vibfreqs=vibfreqs, level=job.level)
+        if shortfall is None:
+            return False
+        level = str(job.level)
+        if job.job_type == 'composite':
+            remedy = 'composite'
+        elif shortfall.max_distance > FREQ_ONLY_LINEARIZATION_TOLERANCE and self.can_reoptimize_linearized_geometry():
+            remedy = 'opt'
+        else:
+            remedy = 'freq'
+        for record in records:
+            if record.get('remedy') == remedy and record['level'] == level \
+                    and is_same_linear_geometry(str_to_xyz(record['xyz']), shortfall.linear_xyz):
+                logger.error(f'Job {job.job_name} of {label} gave {shortfall.found} instead of {shortfall.expected} '
+                             f'(3N-5) vibrational frequencies at a geometry {shortfall.max_distance:.1e} Angstrom from '
+                             f'a line, which projects onto the geometry already linearized after job '
+                             f'{record["job"]} at {level} and given the same remedy ({remedy}):\n{record["xyz"]}\n'
+                             f'Not troubleshooting it again. {label} may be quasi-linear, or have a symmetry-broken '
+                             f'2Pi reference that gives a spurious imaginary bend at the linear geometry.')
+                error = f'Error: {shortfall.found} instead of {shortfall.expected} (3N-5) vibrational frequencies ' \
+                        f'for {label} in job {job.job_name}, at the geometry already linearized after job ' \
+                        f'{record["job"]} with the {remedy} remedy; {label} may be quasi-linear or have a ' \
+                        f'symmetry-broken 2Pi reference (a spurious imaginary bend at linear); '
+                if error not in self.output[label]['errors']:
+                    self.output[label]['errors'] += error
+                return True
+        if not self.trsh_ess_jobs:
+            logger.warning(f'Not troubleshooting the vibrational frequency count of {label} in job {job.job_name}. '
+                           f'To enable troubleshooting, set the "trsh_ess_jobs" argument to "True".')
+            return True
+        logger.info(f'Projecting the geometry of {label} onto a line (largest atom displacement '
+                    f'{shortfall.max_distance:.2e} Angstrom) and running a {remedy} job from it:\n'
+                    f'{xyz_to_str(shortfall.linear_xyz)}')
+        records.append({'job': job.job_name, 'level': level, 'remedy': remedy,
+                        'xyz': xyz_to_str(shortfall.linear_xyz)})
+        self.output[label]['linearized_geometries'] = records
+        if LINEARIZED_GEOMETRY_NOTE not in self.output[label]['info']:
+            self.output[label]['info'] += LINEARIZED_GEOMETRY_NOTE
+        species.final_xyz = shortfall.linear_xyz
+        plotter.save_geo(species=species, project_directory=self.project_directory)
+        if remedy == 'opt':
+            self.run_job(label=label,
+                         xyz=shortfall.linear_xyz,
+                         level_of_theory=self.opt_level,
+                         job_type='opt',
+                         fine=False,
+                         )
+        else:
+            self.run_job(label=label,
+                         xyz=shortfall.linear_xyz,
+                         level_of_theory=job.level,
+                         job_adapter=job.job_adapter,
+                         job_type=remedy,
+                         fine=job.fine if remedy == 'composite' else False,
+                         memory=job.job_memory_gb,
+                         cpu_cores=job.cpu_cores,
+                         trsh=job.args['trsh'] if 'trsh' in job.args else {},
+                         shift=job.args['shift'] if 'shift' in job.args else '',
+                         ess_trsh_methods=list(job.ess_trsh_methods or list()),
+                         )
+        return True
+
     def troubleshoot_scan_job(self,
                               job: JobAdapter,
                               methods: dict | None = None,
@@ -6518,9 +7477,17 @@ class Scheduler(object):
         """
         Troubleshooting rotor scans
         Using the following methods:
-        1. freeze: freezing specific internal coordinates or all torsions other than the scan's pivots
+        1. freeze: freezing specific internal coordinates or all torsions other than the scan's pivots.
+           Not available in ORCA, where only the resolution is increased if both are requested.
         2. inc_res: increasing the scan resolution.
-        3. change conformer: changing to a conformer with a lower energy
+        3. change conformer: changing to a conformer with a lower energy. The ``ts_checks`` of a TS are reset and the
+           stability verdict is reduced to what still holds, since they describe the geometry that is replaced.
+
+        A 'change conformer' to a conformer already tried keeps the current results and flags the species.
+        Otherwise all jobs of the species are deleted. For an isomorphic conformer, the completed rotor results are
+        reset (``times_dihedral_set`` and the 'change conformer' records are kept), the change record is attached
+        to the rotor, and opt (or composite) is re-run on the new geometry. A non-isomorphic conformer ends the
+        species.
 
         Args:
             job (JobAdapter): The scan Job object.
@@ -6552,62 +7519,92 @@ class Scheduler(object):
                          f"{label} was troubleshooted for "
                          f"{self.species_dict[label].rotors_dict[job.rotor_index]['trsh_counter']} times, "
                          f"will not troubleshoot for the {next_with_ordinal} time.")
+            if 'change conformer' in methods:
+                self.flag_unresolved_lower_conformer(
+                    label=label, rotor_index=job.rotor_index, energy_gap=methods.get('energy_gap'),
+                    reason=f'the rotor was already troubleshot {max_rotor_trsh} times (max_rotor_trsh)')
             return trsh_success, actual_actions
         # Increase the trsh_counter.
         self.species_dict[label].rotors_dict[job.rotor_index]['trsh_counter'] += 1
 
         # A lower conformation was found.
         if 'change conformer' in methods:
-            # We will delete all of the jobs no matter we can successfully change to the conformer.
-            # If success, we have to cancel jobs to avoid conflicts
-            # If not succeed, we are in a situation that we find a lower conformer, but either
-            # this is an incorrect conformer or we have applied this troubleshooting before, but it
-            # didn't yield a good result.
-            self.delete_all_species_jobs(label)
-
             new_xyz = methods['change conformer']
-            # Check if the same conformer is used in previous troubleshooting
-            for used_trsh_method in used_trsh_methods:
-                if 'change conformer' in used_trsh_method \
-                        and compare_confs(new_xyz, used_trsh_method['change conformer']):
-                    # Find we have used this conformer for troubleshooting. Invalid the troubleshooting.
-                    logger.error(f'The change conformer method for {label} is invalid. '
-                                 f'ARC will not change to the same conformer twice.')
-                    break
-            else:
-                # If 'change conformer' is not used, check for isomorphism.
-                if self.species_dict[label].is_ts:
-                    is_isomorphic = True
-                else:
-                    is_isomorphic = self.species_dict[label].check_xyz_isomorphism(
-                        allow_nonisomorphic_2d=self.allow_nonisomorphic_2d,
-                        xyz=new_xyz)
-                if is_isomorphic:
-                    self.species_dict[label].final_xyz = new_xyz
-                    # Remove all completed rotor calculation information.
-                    for rotor in self.species_dict[label].rotors_dict.values():
-                        # Don't initialize all parameters, e.g., `times_dihedral_set` needs to remain as is.
-                        rotor['scan_path'] = ''
-                        rotor['invalidation_reason'] = ''
-                        rotor['success'] = None
-                        rotor['symmetry'] = None
-                        if rotor['scan'] == torsions_to_scans(job.torsions)[0]:
-                            rotor['times_dihedral_set'] += 1
-                        # We can save the change conformer trsh info, but other trsh methods like
-                        # freezing or increasing scan resolution can be cleaned, otherwise, they may
-                        # not be troubleshot.
-                        rotor['trsh_methods'] = [trsh_method for trsh_method in rotor['trsh_methods']
-                                                 if 'change conformer' in trsh_method]
-                    # Re-run opt (or composite) on the new initial_xyz with the desired dihedral.
-                    if not self.composite_method:
-                        self.run_opt_job(label)
-                    else:
-                        self.run_composite_job(label)
-                    trsh_success = True
-                    actual_actions = methods
-                    return trsh_success, actual_actions
+            duplicate = any(
+                'change conformer' in used_trsh_method
+                and compare_confs(new_xyz, used_trsh_method['change conformer'])
+                for used_trsh_method in used_trsh_methods
+            )
 
-            # The conformer is wrong, or we are in a loop changing to the same conformers again.
+            if duplicate:
+                # The "lower" frame from the scan re-opts back to the source geometry,
+                # so the scan reported a sub-kcal numerical artifact rather than a real
+                # lower minimum. Preserve the species' existing converged opt/freq/sp
+                # results — fail only this rotor.
+                rotor = self.species_dict[label].rotors_dict[job.rotor_index]
+                pivots = rotor['pivots']
+                rotor['success'] = False
+                rotor['invalidation_reason'] += (
+                    'change conformer trsh proposed an already-tried conformer '
+                    '(re-opt of the rotor-scan minimum returns the source geometry); '
+                    'rotor disabled, species jobs preserved. '
+                )
+                logger.warning(
+                    f'Rotor {pivots} of {label}: change-conformer troubleshoot proposed '
+                    f'a conformer already tried (lowest scan frame opts back to source). '
+                    f'Disabling this rotor and keeping the existing opt/freq/sp results.'
+                )
+                self.flag_unresolved_lower_conformer(
+                    label=label, rotor_index=job.rotor_index, energy_gap=methods.get('energy_gap'),
+                    reason='the scan proposed the same lower conformer that was already tried')
+                return trsh_success, actual_actions
+            pre_e_elect, pre_level = self.get_latest_geo_job_e_elect(label)
+            pre_xyz = self.species_dict[label].final_xyz
+            change_index = 1 + sum('change conformer' in method
+                                   for rotor in self.species_dict[label].rotors_dict.values()
+                                   for method in rotor['trsh_methods'])
+            self.delete_all_species_jobs(label)
+            if self.species_dict[label].is_ts:
+                is_isomorphic = True
+            else:
+                is_isomorphic = self.species_dict[label].check_xyz_isomorphism(
+                    allow_nonisomorphic_2d=self.allow_nonisomorphic_2d,
+                    xyz=new_xyz)
+            if is_isomorphic:
+                self.species_dict[label].final_xyz = new_xyz
+                self.species_dict[label].initial_xyz = new_xyz
+                self.species_dict[label].populate_ts_checks()
+                self.carry_stability_verdict_across_ts_switch(label=label)
+                self.output[label]['geo_e_elect'], self.output[label]['geo_level'] = None, None
+                self.output[label]['conformer_verified'] = None
+                self.output[label]['conformer_verified_cause'] = ''
+                for rotor in self.species_dict[label].rotors_dict.values():
+                    rotor['scan_path'] = ''
+                    rotor['invalidation_reason'] = ''
+                    rotor['success'] = None
+                    rotor['symmetry'] = None
+                    if rotor['scan'] == torsions_to_scans(job.torsions)[0]:
+                        rotor['times_dihedral_set'] += 1
+                    rotor['trsh_methods'] = [trsh_method for trsh_method in rotor['trsh_methods']
+                                             if 'change conformer' in trsh_method]
+                trsh_success = True
+                actual_actions = {'change conformer': new_xyz,
+                                  'energy_gap': methods.get('energy_gap'),
+                                  'pre_xyz': pre_xyz,
+                                  'pre_e_elect': pre_e_elect,
+                                  'pre_level': pre_level,
+                                  'torsion': torsions_to_scans(job.torsions)[0],
+                                  'verified': None,
+                                  'change_index': change_index,
+                                  }
+                self.species_dict[label].rotors_dict[job.rotor_index]['trsh_methods'].append(actual_actions)
+                if not self.composite_method:
+                    self.run_opt_job(label)
+                else:
+                    self.run_composite_job(label)
+                return trsh_success, actual_actions
+
+            # The proposed lower conformer is non-isomorphic — real chemistry mismatch.
             self.output[label]['errors'] += \
                 f'A lower conformer was found for {label} via a torsion mode, ' \
                 f'but it is not isomorphic with the 2D graph representation ' \
@@ -6616,6 +7613,8 @@ class Scheduler(object):
             self.output[label]['conformers'] += 'Unconverged'
             self.output[label]['convergence'] = False
         else:
+            if job.job_adapter == 'orca' and 'inc_res' in methods:
+                methods = {'inc_res': methods['inc_res']}
             # Get the scan_list, useful for freezing or increasing the scan resolution.
             scan_list = [rotor_dict['scan'] for rotor_dict in
                          self.species_dict[label].rotors_dict.values()]
@@ -6626,6 +7625,7 @@ class Scheduler(object):
                                                     scan_list=scan_list,
                                                     methods=methods,
                                                     log_file=job.local_path_to_output_file,
+                                                    xyz=job.xyz,
                                                     )
             except TrshError as e:
                 logger.error(f'Troubleshooting of the rotor scan of pivots '
@@ -6633,6 +7633,9 @@ class Scheduler(object):
                              f'{label} failed. Got:\n{e}\nJob info:\n{job}')
             except InputError as e:
                 logger.debug(f'Got invalid input for trsh_scan_job: {e}\nJob info:\n{job}')
+            except NotImplementedError as e:
+                logger.error(f'Cannot troubleshoot the rotor scan of pivots '
+                             f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]} for {label}: {e}')
             else:
                 if scan_trsh or job.scan_res != scan_res:
                     for action in used_trsh_methods:
@@ -6654,7 +7657,46 @@ class Scheduler(object):
                                      )
         return trsh_success, actual_actions
 
-    def troubleshoot_opt_jobs(self, label):
+    def get_latest_opt_job(self, label: str) -> JobAdapter | None:
+        """
+        Get the most recently spawned ``opt`` job of a species.
+
+        Recency is taken from the insertion order of ``job_dict[label]['opt']``, not from the job
+        number: job numbers are only monotonic within a single execution, so a project that was
+        restarted holds jobs from several numbering eras at once and the highest number can belong
+        to an old job.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            JobAdapter | None: The most recently spawned ``opt`` job, or ``None`` if there is none.
+        """
+        opt_jobs = list(self.job_dict.get(label, dict()).get('opt', dict()).values())
+        return opt_jobs[-1] if opt_jobs else None
+
+    def get_preceding_opt_job(self, label: str, job: JobAdapter) -> JobAdapter | None:
+        """
+        Get the ``opt`` job of a species that was spawned immediately before ``job``.
+
+        The match is done on the job's identity rather than on its name or number, so that the
+        result is the actual predecessor of the given job.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The job to find the predecessor of.
+
+        Returns:
+            JobAdapter | None: The preceding ``opt`` job, or ``None`` if ``job`` is the first one
+                                  or is not registered for this species.
+        """
+        opt_jobs = list(self.job_dict.get(label, dict()).get('opt', dict()).values())
+        for i, candidate in enumerate(opt_jobs):
+            if candidate is job:
+                return opt_jobs[i - 1] if i else None
+        return None
+
+    def troubleshoot_opt_jobs(self, label, job=None):
         """
         We're troubleshooting for opt jobs.
         First check for server status and troubleshoot if needed. Then check for ESS status and troubleshoot
@@ -6662,20 +7704,20 @@ class Scheduler(object):
 
         Args:
             label (str): The species label.
+            job (JobAdapter, optional): The opt job to troubleshoot. Callers that already hold the
+                                        job which failed must pass it: resolving it here instead
+                                        can select a different job than the one that failed.
         """
         if not self.trsh_ess_jobs:
             logger.warning(f'Not troubleshooting failed opt job for {label}. To enable troubleshooting, set the '
                            f'"trsh_ess_jobs" to "True".')
             return None
 
-        previous_job_num, latest_job_num = -1, -1
-        job = None
-        for job_name in self.job_dict[label]['opt'].keys():  # get the latest Job object for the species / TS
-            job_name_int = int(job_name[5:])
-            if job_name_int > latest_job_num:
-                previous_job_num = latest_job_num
-                latest_job_num = job_name_int
-                job = self.job_dict[label]['opt'][job_name]
+        job = job if job is not None else self.get_latest_opt_job(label)
+        if job is None:
+            logger.error(f'Cannot troubleshoot an opt job for {label}, no opt job was found.')
+            return None
+        previous_job = self.get_preceding_opt_job(label=label, job=job)
         if job.job_status[0] == 'done':
             if job.job_status[1]['status'] == 'done':
                 if job.fine:
@@ -6696,8 +7738,7 @@ class Scheduler(object):
             else:
                 trsh_opt = True
                 # job passed on the server, but failed in ESS calculation
-                if previous_job_num >= 0 and job.fine:
-                    previous_job = self.job_dict[label]['opt']['opt_a' + str(previous_job_num)]
+                if previous_job is not None and job.fine:
                     if not previous_job.fine and previous_job.job_status[0] == 'done' \
                             and previous_job.job_status[1]['status'] == 'done' \
                                 and 'all_attempted' in job.ess_trsh_methods:
@@ -6758,7 +7799,17 @@ class Scheduler(object):
                          conformer: int | None = None,
                          ):
         """
-        Troubleshoot issues related to the electronic structure software, such as conversion.
+        Troubleshoot issues related to the electronic structure software, such as conversion. A rotor scan is rerun
+        as a scan at its scan resolution, and with the internal coordinates it freezes (``scan_trsh``) frozen. The job
+        has constraints for the troubleshooting if it has constraints of its own or is a rotor scan that freezes
+        internal coordinates (see ``job_has_constraints``).
+
+        When troubleshooting is exhausted, the failed job type determines the response. Only a
+        ``TS_GEOMETRY_JOB_TYPES`` job may reject a TS guess and trigger ``switch_ts()``; a failed
+        refinement job reports on a geometry rather than establishing one, and must not discard a TS
+        that has already passed its checks. An exhausted rotor scan invalidates just that rotor, since
+        leaving its ``'success'`` entry as ``None`` would make ``run_scan_jobs()`` re-spawn the very
+        scan that just exhausted troubleshooting.
 
         Args:
             label (str): The species label.
@@ -6774,7 +7825,9 @@ class Scheduler(object):
         level_of_theory = Level(repr=level_of_theory)
         logger.info('\n')
         # log job failure information before troubleshooting
-        warning_message = f'{label} Job {job.job_name} failed'
+        finished = job.job_status[1]['status'] == 'done'
+        warning_message = f'{label} Job {job.job_name} ' + \
+                          ('finished without an ESS error but its results were rejected' if finished else 'failed')
         if job.job_status[1]["status"] and job.job_status[1]["status"] != 'done':
             warning_message += f' with status: "{job.job_status[1]["status"]},"'
         if job.job_status[1]["keywords"]:
@@ -6813,14 +7866,18 @@ class Scheduler(object):
             logger.info(f'Could not troubleshoot {job.job_type} for {label}. '
                         f'Reached max troubleshooting attempts ({max_ess_trsh}).')
             self.output[label]['errors'] += f'Error: ESS troubleshooting attempts exhausted for {label} {job.job_type}; '
+            if self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
+                    and conformer is None and self.ts_geometry_failure_discards_guess(label=label, job=job):
+                logger.info(f'TS {label} did not converge. '
+                            f'Status is:\n{self.species_dict[label].ts_checks}\n'
+                            f'Searching for a better TS conformer...')
+                self.switch_ts(label=label)
             return
         logger.warning(f'Troubleshooting {label} job {job.job_name} '
                            f'(attempt number {next_attempt}).')
         job.ess_trsh_methods.append('trsh_attempt')
 
-        # Determine if the species is a hydrogen atom (or its isotope).
-        is_h = self.species_dict[label].number_of_atoms == 1 and \
-            self.species_dict[label].mol.atoms[0].element.symbol in ['H', 'D', 'T']
+        is_h = self.species_dict[label].has_single_electron()
 
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, \
             software, job_type, fine, trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = \
@@ -6830,6 +7887,7 @@ class Scheduler(object):
                          job_status=job.job_status[1],
                          is_h=is_h,
                          is_monoatomic=self.species_dict[label].is_monoatomic(),
+                         is_ts=self.species_dict[label].is_ts,
                          job_type=job.job_type,
                          num_heavy_atoms=self.species_dict[label].number_of_heavy_atoms,
                          software=job.job_adapter,
@@ -6837,6 +7895,8 @@ class Scheduler(object):
                          memory_gb=job.job_memory_gb,
                          cpu_cores=job.cpu_cores,
                          ess_trsh_methods=job.ess_trsh_methods,
+                         job_args=job.args,
+                         has_constraints=job_has_constraints(job.job_type, job.constraints, job.args),
                          )
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
@@ -6847,6 +7907,12 @@ class Scheduler(object):
         job.ess_trsh_methods = ess_trsh_methods
 
         if not couldnt_trsh:
+            restart_xyz = self.get_restart_xyz(label=label, job=job)
+            if restart_xyz is not None:
+                logger.info(f'Restarting {label} job {job.job_name} from a geometry of the failed job.')
+                xyz = restart_xyz
+            elif self.keeps_input_geometry(job=job):
+                xyz = job.xyz
             self.run_job(label=label,
                          xyz=xyz,
                          level_of_theory=level_of_theory,
@@ -6861,10 +7927,15 @@ class Scheduler(object):
                          dihedrals=job.dihedrals,
                          directed_scan_type=job.directed_scan_type,
                          rotor_index=job.rotor_index,
+                         irc_direction=job.irc_direction,
                          cpu_cores=cpu_cores,
                          shift=shift,
+                         scan_res=job.scan_res if job_type == 'scan' else None,
+                         scan_trsh=get_scan_trsh(job.args) if job_type == 'scan' else '',
                          )
-        elif self.species_dict[label].is_ts and job.job_type == 'scan':
+        elif (self.species_dict[label].is_ts and job.job_type == 'scan') \
+                or (job.job_type in ('scan', 'directed_scan')
+                    and job.rotor_index in (self.species_dict[label].rotors_dict or dict())):
             rotor = (self.species_dict[label].rotors_dict or dict()).get(job.rotor_index)
             if rotor is not None:
                 reason = f'Scan job {job.job_name} failed ({job.job_status[1]["error"]}) ' \
@@ -6872,22 +7943,121 @@ class Scheduler(object):
                 rotor['success'] = False
                 if reason not in (rotor.get('invalidation_reason') or ''):
                     rotor['invalidation_reason'] = (rotor.get('invalidation_reason') or '') + reason
-            logger.warning(f'Could not troubleshoot scan job {job.job_name} of TS {label} '
+            logger.warning(f'Could not troubleshoot scan job {job.job_name} of {label} '
                            f'(rotor {rotor["pivots"] if rotor is not None else job.rotor_index}). '
-                           f'Leaving this rotor as a harmonic mode; not switching the TS guess.')
+                           f'Leaving this rotor as a harmonic mode and keeping {label}.')
         elif self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
-                and conformer is None:
+                and conformer is None and self.ts_geometry_failure_discards_guess(label=label, job=job):
             # Only switch TS guess when a full optimization fails, not when a single
             # conformer search job fails. Other conformers may still be running.
             logger.info(f'TS {label} did not converge. '
                         f'Status is:\n{self.species_dict[label].ts_checks}\n'
                         f'Searching for a better TS conformer...')
             self.switch_ts(label=label)
+        elif self.species_dict[label].is_ts and conformer is None \
+                and job.job_type not in TS_GEOMETRY_JOB_TYPES:
+            logger.error(f'Could not troubleshoot the {job.job_type} job of TS {label}. This job type does not '
+                         f'determine the TS geometry, so the TS is kept and not replaced; {label} will likely be '
+                         f'reported as unconverged.')
         elif conformer is not None and couldnt_trsh:
             logger.warning(f'Could not troubleshoot conformer {conformer} for {label}. '
                            f'Abandoning this conformer; waiting for others to finish.')
 
         self.save_restart_dict()
+
+    def ts_geometry_failure_discards_guess(self, label: str, job: JobAdapter) -> bool:
+        """
+        Check whether an unrecoverable ESS failure of a job should discard the current TS guess.
+
+        Only a failure of a job that determines the TS geometry (``TS_GEOMETRY_JOB_TYPES``) discards the guess,
+        and only while the TS has not passed its frequency validation. A failure of any other job, such as a rotor
+        scan, a single point or an IRC, leaves the TS in place whether or not the TS was validated. A TS left without
+        a single point energy does not converge, and no rate coefficient is computed for its reaction.
+
+        Args:
+            label (str): The TS species label.
+            job (JobAdapter): The failed job.
+
+        Returns:
+            bool: Whether to switch to another TS guess.
+        """
+        if job.job_type not in TS_GEOMETRY_JOB_TYPES:
+            logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
+                           f'Keeping the current TS guess, since this job does not determine its geometry.'
+                           + (f' Without a single point energy {label} will not converge, and no rate coefficient '
+                              f'will be computed for its reaction.' if job.job_type == 'sp' else ''))
+            return False
+        if self.species_dict[label].ts_checks.get('freq'):
+            logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
+                           f'Keeping the current TS guess, since it already passed the frequency validation.')
+            return False
+        return True
+
+    def keeps_input_geometry(self, job: JobAdapter) -> bool:
+        """
+        Check whether the job that replaces a failed job starts from the failed job's input geometry.
+
+        A directed scan job does after any failure and in any ESS. Its input geometry has the dihedral angles of its
+        scan point, which its energy is recorded under, and the geometry the species holds does not.
+
+        A Gaussian optimization does if the failure has nothing to do with the geometry
+        (``GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS``), such as a lack of memory. The input geometry of a job that was
+        itself restarted from a geometry of an earlier job is further along than the geometry the species holds.
+
+        Args:
+            job (JobAdapter): The failed job.
+
+        Returns:
+            bool: Whether to start from ``job.xyz``.
+        """
+        if job.job_type == 'directed_scan':
+            return job.xyz is not None
+        return job.job_adapter == 'gaussian' and job.job_type in GAUSSIAN_CARTESIAN_JOB_TYPES \
+            and any(keyword in job.job_status[1]['keywords'] for keyword in GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS) \
+            and not job.run_multi_species and job.xyz is not None
+
+    def get_restart_xyz(self, label: str, job: JobAdapter) -> dict | None:
+        """
+        Get the geometry of a Gaussian optimization that failed part way, to restart the job from.
+
+        The geometry is chosen by the kind of failure (see ``arc.job.trsh.select_gaussian_restart_step``). It is
+        used when the job optimizes, failed with an error that is not a failure of its input, and completed at
+        least one optimization step. It is not used if its atom count differs from the species', if it has
+        colliding atoms or, for a species that is not a TS, if it is not isomorphic with the species' 2D structure.
+        The lowest-energy step after an Unconverged failure is chosen only for a level whose SCF energy is the
+        energy being optimized (see ``level_admits_a_broken_symmetry_reference``).
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The failed job.
+
+        Returns:
+            dict | None: The geometry to restart from, or ``None`` if the job should restart from its input.
+        """
+        if job.job_adapter != 'gaussian' or job.job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES \
+                or job.run_multi_species \
+                or not any(keyword in job.job_status[1]['keywords'] for keyword in RESTARTABLE_GAUSSIAN_OPT_KEYWORDS):
+            return None
+        path = job.local_path_to_output_file
+        if not os.path.isfile(path):
+            return None
+        steps = parser.parse_opt_steps(log_file_path=path)
+        if steps is None or steps < 2:
+            return None
+        spc = self.species_dict[label]
+        xyz = get_gaussian_restart_xyz(path, keywords=job.job_status[1]['keywords'], is_ts=spc.is_ts,
+                                       energy_is_scf_energy=level_admits_a_broken_symmetry_reference(job.level))
+        if xyz is None or len(xyz['symbols']) != spc.number_of_atoms:
+            return None
+        if colliding_atoms(xyz, mol=None if spc.is_ts else spc.mol):
+            logger.info(f'The restart geometry of the failed job {job.job_name} of {label} has colliding atoms. '
+                        f'Not restarting from it.')
+            return None
+        if not spc.is_ts and spc.mol is not None and not spc.check_xyz_isomorphism(xyz=xyz, verbose=False):
+            logger.info(f'The restart geometry of the failed job {job.job_name} of {label} is not isomorphic with '
+                        f'the 2D structure of the species. Not restarting from it.')
+            return None
+        return xyz
 
     def troubleshoot_conformer_isomorphism(self, label: str):
         """
@@ -6987,12 +8157,17 @@ class Scheduler(object):
         """
         Delete all jobs of a species/TS.
 
+        If the species is a TS, the IRC species it spawned are deleted as well. They are removed
+        from ``self.species_list`` in-place (slice assignment), so the removal is seen through
+        every reference to that list object, including ``ARC.species``, which is the same object.
+
         Jobs put off while a queue could not be read are dropped too, and are not submitted later.
         Jobs left on a queue that stayed unreadable past the outage limit (``stranded_jobs``) are dropped as well,
         and restart.yml no longer lists them. A stranded job that was submitted is deleted on its server like a
         running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
         ID, which may still run there, and the job is dropped anyway.
         A stranded job that was never submitted has nothing to delete on a server.
+        Rotor scans of the species that run in pipe mode are abandoned, so their results are not used.
 
         Args:
             label (str): The species label.
@@ -7018,7 +8193,7 @@ class Scheduler(object):
         self.stranded_jobs.pop(label, None)
         self.unsubmitted_jobs = [(job_label, job) for job_label, job in self.unsubmitted_jobs if job_label != label]
         self.output[label]['paths'] = {
-            key: list() if key in ('irc', 'irc_directions') else ''
+            key: list() if key in ('irc', 'irc_directions', 'irc_levels', 'irc_input_options') else ''
             for key in self.output[label]['paths'].keys()
         }
         for job_type in self.output[label]['job_types']:
@@ -7030,10 +8205,15 @@ class Scheduler(object):
             else:
                 self.output[label]['job_types'][job_type] = False
         self.output[label]['convergence'] = None
+        self.output[label]['levels'] = dict()
+        self.output[label]['input_options'] = dict()
         self._pending_pipe_sp.discard(label)
         self._pending_pipe_freq.discard(label)
         self._pending_pipe_irc.discard((label, 'forward'))
         self._pending_pipe_irc.discard((label, 'reverse'))
+        pipe_coordinator = getattr(self, 'pipe_coordinator', None)
+        if pipe_coordinator is not None:
+            pipe_coordinator.abandon_rotor_scans(label)
         # Clean up any IRC species spawned from this TS.
         if label in self.species_dict and self.species_dict[label].is_ts:
             irc_labels_str = self.species_dict[label].irc_label
@@ -7048,7 +8228,7 @@ class Scheduler(object):
                     if irc_label in self.output:
                         del self.output[irc_label]
                     if irc_label in self.species_dict:
-                        self.species_list = [spc for spc in self.species_list if spc.label != irc_label]
+                        self.species_list[:] = [spc for spc in self.species_list if spc.label != irc_label]
                         del self.species_dict[irc_label]
                     if irc_label in self.unique_species_labels:
                         self.unique_species_labels.remove(irc_label)
@@ -7059,11 +8239,14 @@ class Scheduler(object):
         """
         Make Job objects for jobs which were running in the previous session.
         Important for the restart feature so long jobs won't run twice.
+        The servers of the restored jobs are added to ``self.servers``.
 
         Rebuilding a job adapter re-composes its input file, which recomputes the SCF reference
         from the species' state as it is now. The reference the queued job actually ran with is
         therefore restored onto the rebuilt adapter from the restart file, so that a job which was
         submitted before a stability verdict was adopted still reports the reference it declared.
+        The options the job wrote into its input deck (``input_options``) are restored the same way,
+        and are ``None`` for a job whose restart entry predates them.
         """
         jobs = self.restart_dict['running_jobs']
         if not jobs or not any([job for job in jobs.values()]):
@@ -7118,9 +8301,23 @@ class Scheduler(object):
                     if 'reaction_indices' in job_description:
                         del job_description['reaction_indices']
                     restricted_used = job_description.pop('restricted_used', None)
-                    job = job_factory(**job_description)
+                    input_options = job_description.pop('input_options', None)
+                    try:
+                        job = job_factory(**job_description)
+                    except NotImplementedError as e:
+                        self.running_jobs[spc_label].pop()
+                        logger.warning(f"Not restoring job {job_description.get('job_name')} of {spc_label}, which "
+                                       f"its job adapter does not implement: {e}")
+                        rotor_index = job_description.get('rotor_index')
+                        rotors_dict = self.species_dict[spc_label].rotors_dict
+                        if job_description.get('job_type') == 'scan' and rotor_index in rotors_dict:
+                            rotors_dict[rotor_index]['success'] = False
+                            rotors_dict[rotor_index]['invalidation_reason'] = \
+                                f'the scan is not implemented for the ESS: {e}'
+                        continue
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
+                    job.input_options = input_options if isinstance(input_options, dict) else None
                     unsubmitted = job.execution_type != 'incore' and job.job_id is None \
                         and job.job_status[0] == 'initializing'
                     if unsubmitted:
@@ -7154,6 +8351,8 @@ class Scheduler(object):
                         self.job_dict[spc_label]['tsg'][int(job_description['tsg'])] = job
                     if not unsubmitted:
                         self.server_job_ids.append(job.job_id)
+                    if job.execution_type != 'incore' and job.server is not None and job.server not in self.servers:
+                        self.servers.append(job.server)
             if self.job_dict:
                 content = 'Restarting ARC, tracking the following jobs spawned in a previous session:'
                 for spc_label in self.job_dict.keys():
@@ -7171,6 +8370,29 @@ class Scheduler(object):
                 content += '\n\n'
                 logger.info(content)
 
+    def save_atom_maps_in_restart_dict(self):
+        """
+        Record the stored atom map of each reaction, with its source and method, in the restart dictionary.
+
+        Only the atom map entries of the reaction entries already in ``restart_dict['reactions']`` are updated.
+        A reaction is matched to its entry by its index, or by its label if it has no index. A reaction without
+        an entry is skipped, and nothing happens if the restart dictionary has no reactions. A map is never
+        computed here.
+        """
+        entries = self.restart_dict.get('reactions') if self.restart_dict is not None else None
+        if not entries:
+            return
+        for rxn in self.rxn_list:
+            if rxn.index is not None:
+                matches = [entry for entry in entries if entry.get('index') == rxn.index]
+            else:
+                matches = [entry for entry in entries if entry.get('label') == rxn.label]
+            if len(matches) != 1:
+                logger.debug(f'Not recording the atom map of reaction {rxn.label} in the restart file: '
+                             f'found {len(matches)} matching reaction entries.')
+                continue
+            rxn.write_atom_map_to_dict(matches[0])
+
     def save_restart_dict(self):
         """
         Update the restart_dict and save the restart.yml file.
@@ -7182,6 +8404,7 @@ class Scheduler(object):
             logger.debug('Creating a restart file...')
             self.restart_dict['output'] = self.output
             self.restart_dict['output_multi_spc'] = self.output_multi_spc
+            self.restart_dict['completed_job_records'] = self.completed_job_records
             species_dicts = list()
             for spc in self.species_dict.values():
                 species_dict = spc.as_dict()
@@ -7189,6 +8412,7 @@ class Scheduler(object):
                     species_dict.pop('tsg_spawned', None)
                 species_dicts.append(species_dict)
             self.restart_dict['species'] = species_dicts
+            self.save_atom_maps_in_restart_dict()
             self.restart_dict['running_jobs'] = dict()
             running_jobs = {label: list(job_names) for label, job_names in self.running_jobs.items()}
             for held in (self.stranded_jobs, self.deferred_jobs):
@@ -7347,6 +8571,56 @@ class Scheduler(object):
                     participants[pos] = copy_label
             rxn.label = rxn.arrow.join([rxn.plus.join(rxn.reactants), rxn.plus.join(rxn.products)])
 
+    def record_job_level(self,
+                         label: str,
+                         job_key: str,
+                         level: Level | dict | None,
+                         input_options: str | None = None,
+                         ):
+        """
+        Record the level of theory of the job whose log path was just stored in ``self.output[label]['paths']``,
+        and the options that job wrote into its input deck.
+
+        The level lives in ``self.output[label]['levels'][job_key]`` as an independent plain dictionary
+        (``Level.as_dict()`` without a ``solvation_scheme_level``), and the options in
+        ``self.output[label]['input_options'][job_key]``, so both are saved to and restored from restart.yml.
+        A ``None`` level, or one that is empty, removes the level record, and ``None`` options remove the options
+        record. The entries are created if the output dictionary is of an older restart that has neither.
+
+        Args:
+            label (str): The species label.
+            job_key (str): 'opt', 'freq', 'sp', 'composite', or 'irc'.
+            level (Level | dict, optional): The level of the job, either a Level object or a stored level dictionary.
+            input_options (str, optional): The options the job wrote into its input deck (``job.input_options``).
+                                           Not recorded for 'irc', whose options are kept per log.
+        """
+        if label not in self.output:
+            return
+        set_recorded_level(self.output[label].setdefault('levels', dict()), job_key, level)
+        if job_key != 'irc':
+            set_recorded_input_options(self.output[label], job_key, input_options)
+
+    def record_irc_level(self, label: str, level: Level | None, input_options: str | None = None):
+        """
+        Record the level of the IRC jobs of a TS, and the options each wrote into its input deck.
+
+        Forward and reverse IRC logs are exported together under one level key. The first log records its level;
+        a second log at a different level makes the level of the pair undeterminable, so it is removed. The level
+        and the input options of each log are also kept in lockstep with the logs, in ``paths['irc_levels']`` and
+        ``paths['irc_input_options']``.
+
+        Args:
+            label (str): The TS label.
+            level (Level, optional): The level of the IRC job whose log was just recorded.
+            input_options (str, optional): The options that IRC job wrote into its input deck.
+        """
+        if label not in self.output:
+            return
+        set_recorded_irc_level(self.output[label].setdefault('levels', dict()), level,
+                               len(self.output[label]['paths']['irc']))
+        set_recorded_irc_log_level(self.output[label]['paths'], level)
+        append_irc_log_entry(self.output[label]['paths'], 'irc_input_options', input_options)
+
     def initialize_output_dict(self, label: str | None = None):
         """
         Initialize self.output.
@@ -7380,10 +8654,18 @@ class Scheduler(object):
                             self.output[species.label]['paths']['irc'] = list()
                         if 'irc_directions' not in self.output[species.label]['paths']:
                             self.output[species.label]['paths']['irc_directions'] = list()
+                        if 'irc_levels' not in self.output[species.label]['paths']:
+                            self.output[species.label]['paths']['irc_levels'] = list()
+                        if 'irc_input_options' not in self.output[species.label]['paths']:
+                            self.output[species.label]['paths']['irc_input_options'] = list()
                         if 'neb' not in self.output[species.label]['paths']:
                             self.output[species.label]['paths']['neb'] = ''
                         if 'gsm' not in self.output[species.label]['paths']:
                             self.output[species.label]['paths']['gsm'] = ''
+                    if 'levels' not in self.output[species.label]:
+                        self.output[species.label]['levels'] = dict()
+                    if 'input_options' not in self.output[species.label]:
+                        self.output[species.label]['input_options'] = dict()
                     if 'job_types' not in self.output[species.label]:
                         self.output[species.label]['job_types'] = dict()
                     for job_type in list(set(self.job_types.keys())) + ['opt', 'freq', 'sp', 'composite', 'onedmin']:
@@ -7400,6 +8682,10 @@ class Scheduler(object):
                                 self.output[species.label][key] = None
                             else:
                                 self.output[species.label][key] = ''
+                    if 'conformer_verified' not in self.output[species.label]:
+                        self.output[species.label]['conformer_verified'] = None
+                    if 'conformer_verified_cause' not in self.output[species.label]:
+                        self.output[species.label]['conformer_verified_cause'] = ''
 
     def has_ts_results(self, species: ARCSpecies) -> bool:
         """
@@ -7603,7 +8889,7 @@ def strip_unreadable_queue_errors(errors: str) -> str:
     return errors
 
 
-def format_duration(seconds: float) -> str:
+def format_outage_duration(seconds: float) -> str:
     """
     Format a duration in whole hours and minutes.
 
@@ -7615,6 +8901,23 @@ def format_duration(seconds: float) -> str:
     """
     hours, minutes = divmod(int(max(seconds, 0) // 60), 60)
     return f'{hours} h {minutes} min' if hours else f'{minutes} min'
+
+
+def freq_level_of_job(job: JobAdapter) -> Level | None:
+    """
+    The level of the frequency calculation whose log a job wrote.
+
+    A composite job's log holds the frequencies of the composite method's own geometry level, which the
+    job's level (the composite method) does not name, so the level is unknown and ``None`` is returned;
+    a record of such a log's frequencies pairs with ``levels.composite`` instead.
+
+    Args:
+        job (JobAdapter): The job whose log is the frequency log.
+
+    Returns:
+        Level | None: The job's level, or ``None`` for a composite job.
+    """
+    return None if getattr(job, 'job_type', None) == 'composite' else job.level
 
 
 def species_has_freq(species_output_dict: dict,
@@ -7691,3 +8994,12 @@ def species_has_sp_and_freq(species_output_dict: dict,
         Whether a species has a valid converged single-point energy and frequencies.
     """
     return species_has_sp(species_output_dict, yml_path) and species_has_freq(species_output_dict, yml_path)
+
+
+def species_is_ready_for_e0(species_output_dict: dict,
+                            species: ARCSpecies,
+                            ) -> bool:
+    """Check whether a species has the SP energy and, when applicable, frequencies needed to compute its E0."""
+    if species.is_monoatomic():
+        return species_has_sp(species_output_dict, species.yml_path)
+    return species_has_sp_and_freq(species_output_dict, species.yml_path)

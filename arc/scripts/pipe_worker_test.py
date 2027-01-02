@@ -9,11 +9,14 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from arc.common import read_arc_release
+from arc.job.pipe.pipe_run import PipeRun
 from arc.job.pipe.pipe_state import (
     TaskOwnershipError,
     TaskState,
@@ -24,8 +27,8 @@ from arc.job.pipe.pipe_state import (
     read_task_state,
     update_task_state,
 )
-from arc.scripts.pipe_worker import (LeaseHeartbeat, claim_task, run_task, main, logger as worker_logger,
-                                     _get_family_extra_kwargs)
+from arc.scripts.pipe_worker import (LeaseHeartbeat, claim_task, lease_duration_seconds, run_task, main,
+                                     logger as worker_logger, _dispatch_execution, _get_family_extra_kwargs)
 from arc.species import ARCSpecies
 
 
@@ -54,6 +57,16 @@ class TestClaimTask(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_default_lease_duration(self):
+        with patch.dict('arc.scripts.pipe_worker.pipe_settings', {}, clear=True):
+            self.assertEqual(lease_duration_seconds(), 3600)
+
+    def test_claim_sets_lease_from_setting(self):
+        initialize_task(self.tmpdir, _make_h2o_spec('task_l'))
+        with patch.dict('arc.scripts.pipe_worker.pipe_settings', {}, clear=True):
+            _, state, _ = claim_task(self.tmpdir, 'worker-1')
+        self.assertAlmostEqual(state.lease_expires_at - state.claimed_at, 3600, places=3)
 
     def test_claims_pending_task(self):
         initialize_task(self.tmpdir, _make_h2o_spec('task_a'))
@@ -164,6 +177,18 @@ class TestRunTask(unittest.TestCase):
             result = json.load(f)
         self.assertEqual(result['status'], 'FAILED')
         self.assertIsNotNone(result['failure_class'])
+
+    def test_the_worker_records_its_own_arc_release_beside_the_output(self):
+        """The attempt's output folder names the ARC that the worker ran, which wrote the task's input."""
+        spec = _make_h2o_spec('sp_release')
+        initialize_task(self.tmpdir, spec)
+        state, token = self._claim('sp_release')
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'c' * 40}
+        with patch('arc.job.adapter.get_arc_release', return_value=release):
+            run_task(self.tmpdir, 'sp_release', state, 'test-worker', token)
+        with open(os.path.join(get_task_attempt_dir(self.tmpdir, 'sp_release', 0), 'result.json')) as f:
+            output_path = json.load(f)['canonical_output_path']
+        self.assertEqual(read_arc_release(output_path), release)
 
     def test_output_preservation(self):
         spec = _make_h2o_spec('sp_h2o_out')
@@ -382,6 +407,44 @@ class TestRunTask(unittest.TestCase):
         final = read_task_state(self.tmpdir, 'io_fail')
         self.assertIn(final.status, ('FAILED_RETRYABLE', 'FAILED_TERMINAL'))
 
+    def _result(self, task_id):
+        """Read the result.json of a task's first attempt."""
+        with open(os.path.join(get_task_attempt_dir(self.tmpdir, task_id, 0), 'result.json')) as f:
+            return json.load(f)
+
+    def test_result_json_carries_the_input_options_the_job_wrote(self):
+        """The options the job captured when it wrote its deck are stored in result.json for ingestion"""
+        spec = _make_h2o_spec('sp_options', task_family='species_freq')
+        initialize_task(self.tmpdir, spec)
+        state, token = self._claim('sp_options')
+        with patch('arc.scripts.pipe_worker._dispatch_execution', return_value={'H2O': '#P freq b3lyp/6-31g'}):
+            run_task(self.tmpdir, 'sp_options', state, 'test-worker', token)
+        self.assertEqual(read_task_state(self.tmpdir, 'sp_options').status, 'COMPLETED')
+        self.assertEqual(self._result('sp_options')['input_options'], {'H2O': '#P freq b3lyp/6-31g'})
+
+    def test_result_json_states_no_input_options_for_an_adapter_that_writes_no_deck(self):
+        """The mock adapter writes no ESS deck, so the result states null options"""
+        spec = _make_h2o_spec('sp_no_options')
+        initialize_task(self.tmpdir, spec)
+        state, token = self._claim('sp_no_options')
+        run_task(self.tmpdir, 'sp_no_options', state, 'test-worker', token)
+        self.assertIn('input_options', self._result('sp_no_options'))
+        self.assertIsNone(self._result('sp_no_options')['input_options'])
+
+    def test_the_dispatched_job_returns_its_input_options(self):
+        """_dispatch_execution returns the options the reconstructed job recorded, as an independent dict"""
+        spec = _make_h2o_spec('freq_dispatch', task_family='species_freq')
+        options = {'H2O': '#P freq b3lyp/6-31g'}
+        for job_options, expected in ((options, options), (None, None)):
+            with self.subTest(job_options=job_options):
+                job = SimpleNamespace(local_path=self.tmpdir, local_path_to_output_file=None,
+                                      input_options=job_options, execute=lambda: None)
+                with patch('arc.scripts.pipe_worker.job_factory', return_value=job):
+                    returned = _dispatch_execution(spec, self.tmpdir)
+                self.assertEqual(returned, expected)
+                if expected is not None:
+                    self.assertIsNot(returned, job_options)
+
 
 class TestLeaseHeartbeat(unittest.TestCase):
     """The worker keeps renewing its lease while its task runs."""
@@ -413,6 +476,13 @@ class TestLeaseHeartbeat(unittest.TestCase):
         stopped_at = read_task_state(self.tmpdir, 'hb_renew').lease_expires_at
         time.sleep(0.2)
         self.assertEqual(read_task_state(self.tmpdir, 'hb_renew').lease_expires_at, stopped_at)
+
+    def test_default_interval_is_capped(self):
+        """The default interval is a third of the lease, at most 5 min, so several failed renewals fit in a lease."""
+        for lease_seconds, expected in ((0.9, 0.3), (60, 20), (3600, 300), (86400, 300)):
+            with self.subTest(lease_seconds=lease_seconds):
+                beat = LeaseHeartbeat(self.tmpdir, 'hb', 'w', 't', lease_seconds=lease_seconds)
+                self.assertAlmostEqual(beat.interval, expected)
 
     def test_heartbeat_stops_when_ownership_is_lost(self):
         _, token = self._claim('hb_lost', lease_seconds=60)
@@ -530,6 +600,12 @@ class TestFamilyExtraKwargs(unittest.TestCase):
     def test_rotor_scan_omits_args_when_scan_res_absent(self):
         kwargs = _get_family_extra_kwargs(self._rotor_spec({'torsions': [[2, 0, 1, 5]], 'rotor_index': 0}))
         self.assertNotIn('args', kwargs)
+
+    def test_rotor_scan_forwards_constraints(self):
+        payload = {'torsions': [[2, 0, 1, 5]], 'rotor_index': 0}
+        self.assertNotIn('constraints', _get_family_extra_kwargs(self._rotor_spec(payload)))
+        kwargs = _get_family_extra_kwargs(self._rotor_spec({**payload, 'constraints': [[[1, 2], 1.38]]}))
+        self.assertEqual(kwargs['constraints'], [[[1, 2], 1.38]])
 
 
 if __name__ == '__main__':

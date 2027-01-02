@@ -2,6 +2,7 @@
 An adapter for parsing YAML log files created by ARC for other packages.
 """
 
+import os
 from abc import ABC
 
 import numpy as np
@@ -17,6 +18,7 @@ CARTESIAN_CONVENTION = 'cartesian_unit_norm'
 LEGACY_CONVENTION = 'legacy_mass_deweighted_unnormalized'
 MASS_WEIGHTED_MARGIN = 0.5
 CENTER_OF_MASS_RESIDUAL_FLOOR = 0.05
+PROGRAM_VERSION_KEYS = {'pyscf_version': 'PySCF'}
 
 
 def get_weighted_residual(displacements: np.ndarray,
@@ -118,6 +120,68 @@ class YAMLParser(ESSAdapter, ABC):
         if self.data.get('success') is False:
             return self.data.get('error') or 'The in-core ESS job reported a failure.'
         return None
+
+    def has_mapping_content(self) -> bool:
+        """
+        Determine whether the file holds a mapping, the only content the provenance methods read.
+
+        A warning is logged for a file that holds anything else, such as a list.
+
+        Returns: bool
+            Whether the file content is a dictionary.
+        """
+        if isinstance(self.data, dict):
+            return True
+        logger.warning(f'Expected {self.log_file_path} to hold a mapping, got a {type(self.data).__name__}.')
+        return False
+
+    def parse_ess_version(self) -> str | None:
+        """
+        Parse the version of the program whose results the file holds: the program name and version
+        of the first ``PROGRAM_VERSION_KEYS`` key the file states, e.g. ``'PySCF 2.13.1'``.
+
+        Returns: str | None
+            The version string, or ``None`` for a file that states no program version.
+        """
+        if not self.has_mapping_content():
+            return None
+        for key, program in PROGRAM_VERSION_KEYS.items():
+            version = self.data.get(key)
+            if isinstance(version, (str, int, float)) and not isinstance(version, bool) and str(version).strip():
+                return f'{program} {str(version).strip()}'
+        return None
+
+    def parse_ess_software(self) -> str | None:
+        """
+        Parse the name of the program whose results the file holds, from its ``adapter`` key.
+
+        Returns: str | None
+            The lowercase adapter name, e.g. ``'pyscf'``, or ``None`` for a file without one
+            (e.g. legacy ASE/TorchANI output) or one that does not hold a mapping.
+        """
+        if not self.has_mapping_content():
+            return None
+        adapter = self.data.get('adapter')
+        if isinstance(adapter, str) and adapter.strip():
+            return adapter.strip().lower()
+        return None
+
+    def parse_native_log(self) -> str | None:
+        """
+        Parse the path of the program's own log, which the ``log_file`` key names relative to the
+        directory of this file.
+
+        Returns: str | None
+            The absolute path of that log, or ``None`` when the key is absent, is not a bare file
+            name, or names a file that does not exist, and for a file that does not hold a mapping.
+        """
+        if not self.has_mapping_content():
+            return None
+        log_file = self.data.get('log_file')
+        if not isinstance(log_file, str) or not log_file or os.path.basename(log_file) != log_file:
+            return None
+        path = os.path.join(os.path.dirname(os.path.abspath(self.log_file_path)), log_file)
+        return path if os.path.isfile(path) else None
 
     def parse_geometry(self) -> dict[str, tuple] | None:
         """

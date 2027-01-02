@@ -233,6 +233,21 @@ class TestKinBotAdapter(unittest.TestCase):
         self.assertEqual(ts_guesses[1].method_direction, 'R')
         self.assertEqual(ts_guesses[1].method_index, 1)
 
+    def test_repeated_species_side_is_not_explored(self):
+        """Test that no well is set up for a side with a repeated species (cyclobutane <=> 2 C2H4)."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='cb', smiles='C1CCC1')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C')],
+                          reactants=['cb'], products=['C2H4', 'C2H4'])
+        rxn.family = '2+2_cycloaddition'
+        adapter = self.get_adapter(dir_name='tst_repeated')
+        adapter.reactions = [rxn]
+        with mock.patch.object(kinbot_ts, 'KINBOT_PYTHON', kinbot_ts.__file__), \
+                mock.patch.object(adapter, 'write_kinbot_input_file') as write_mock, \
+                mock.patch.object(adapter, 'run_kinbot_subprocess', return_value=list()), \
+                mock.patch.object(adapter, 'parse_kinbot_results'):
+            adapter.execute_incore()
+        self.assertEqual(list(write_mock.call_args.kwargs['species_to_explore']), ['F'])
+
     def ts13_reaction(self) -> ARCReaction:
         """
         Build the pentyl1 <=> pentyl2 reaction of the fixture, with the atom map of the original run.

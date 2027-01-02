@@ -266,7 +266,6 @@ class RitSAdapter(JobAdapter):
 
     def execute_incore(self):
         """Execute the RitS job locally (in-process subprocess)."""
-        self._log_job_execution()
         self.initial_time = self.initial_time if self.initial_time else datetime.datetime.now()
         self.execute_rits()
         self.final_time = datetime.datetime.now()
@@ -339,6 +338,7 @@ class RitSAdapter(JobAdapter):
         # Incore: subprocess into rits_script.py inside rits_env.
         # Pass argv as a list (not shell=True) so paths containing spaces or
         # shell-special characters are handled safely without quoting.
+        self._log_job_execution()
         cmd = [RITS_PYTHON, RITS_SCRIPT_PATH, '--yml_in_path', self.yml_in_path]
         timeout_s = getattr(self, 'rits_subprocess_timeout', 600)
         try:

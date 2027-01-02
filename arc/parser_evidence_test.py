@@ -249,6 +249,34 @@ class TestEvidenceProducer(unittest.TestCase):
         self.assertEqual(point["geometry_xyz_text"].splitlines()[1], "")
         self.assertFalse(point["geometry_xyz_text"].endswith("\n"))
 
+    def test_orca_irc_points_come_from_the_log_and_its_trajectory_file(self):
+        logs = []
+        for name in ("orca_hcn_irc_f", "orca_hcn_irc_b"):
+            shutil.copytree(os.path.join(ARC_TESTING_PATH, "irc", name), self.root / "calcs" / name)
+            logs.append(f"calcs/{name}/input.log")
+        record = {"label": "TS0", "irc_logs": logs, "irc_log_directions": ["forward", "reverse"]}
+        envelope = _build_irc(record, self.root)
+        self.assertNotIn("omitted_source_paths", envelope["value"])
+        for trajectory, direction, n_points, letter in zip(
+                envelope["value"]["trajectories"], ("forward", "reverse"), (23, 35), "FB"):
+            points = trajectory["points"]
+            self.assertEqual(trajectory["declared_direction"], direction)
+            self.assertEqual({point["direction"] for point in points}, {direction})
+            self.assertEqual([point["source_point_index"] for point in points], list(range(1, n_points + 1)))
+            self.assertNotIn("reaction_coordinate_sqrt_amu_bohr", points[0])
+            self.assertLess(points[-1]["electronic_energy_hartree"], points[0]["electronic_energy_hartree"])
+            self.assertIn("max_gradient_hartree_per_bohr", points[0])
+            trajectory_file = self.root / Path(trajectory["source_log"]).parent / f"input_IRC_{letter}_trj.xyz"
+            last_row = trajectory_file.read_text().strip().splitlines()[-1].split()
+            reported = points[-1]["geometry_xyz_text"].splitlines()[-1].split()
+            self.assertEqual(reported[0], last_row[0])
+            for value, expected in zip(reported[1:], last_row[1:]):
+                self.assertAlmostEqual(float(value), float(expected), places=6)
+        (self.root / "calcs" / "orca_hcn_irc_b" / "input_IRC_B_trj.xyz").unlink()
+        envelope = _build_irc(record, self.root)
+        self.assertEqual(envelope["value"]["omitted_source_paths"], [logs[1]])
+        self.assertEqual(len(envelope["value"]["trajectories"]), 1)
+
     @patch("arc.parser_evidence.parse_irc_traj", return_value=[XYZ_DICT])
     @patch("arc.parser_evidence.parse_irc_path", return_value=None)
     def test_geometry_only_irc_fallback(self, rich, geometry):

@@ -46,6 +46,44 @@ pipe_settings, output_filenames = settings['pipe_settings'], settings.get('outpu
 
 logger = logging.getLogger('pipe_worker')
 
+_diagnostics_logged = False
+
+
+def _log_node_diagnostics() -> None:
+    """Dump hostname, PBS/Slurm array context, PATH, PYTHONPATH, TMPDIR, and
+    group membership on first task failure. A dead compute node otherwise
+    leaves no trace of *which* node it was — the PBS `.e` file records the
+    array index but not the hostname, and ``tracejob`` is admin-only on
+    many sites. Logging once per worker process keeps the volume bounded
+    when one bad node drains many tasks.
+    """
+    global _diagnostics_logged
+    if _diagnostics_logged:
+        return
+    _diagnostics_logged = True
+    import socket
+    import subprocess
+    try:
+        host = socket.gethostname()
+    except Exception:
+        host = 'unknown'
+    logger.error('--- NODE DIAGNOSTICS (first task failure on this worker) ---')
+    logger.error(f'hostname={host}')
+    for k in ('PBS_JOBID', 'PBS_ARRAY_INDEX', 'PBS_O_WORKDIR',
+              'SLURM_JOB_ID', 'SLURM_ARRAY_TASK_ID', 'SLURM_NODELIST'):
+        v = os.environ.get(k)
+        if v is not None:
+            logger.error(f'{k}={v}')
+    logger.error(f'PATH={os.environ.get("PATH", "")}')
+    logger.error(f'PYTHONPATH={os.environ.get("PYTHONPATH", "")}')
+    logger.error(f'TMPDIR={os.environ.get("TMPDIR", "")}')
+    try:
+        id_out = subprocess.run(['id'], capture_output=True, text=True, timeout=5).stdout.strip()
+        logger.error(f'id={id_out}')
+    except Exception as exc:
+        logger.error(f'id=<failed: {exc}>')
+    logger.error('--- END NODE DIAGNOSTICS ---')
+
 
 def setup_logging(log_path: str) -> None:
     """Configure logging. Safe to call multiple times."""
@@ -62,6 +100,10 @@ def setup_logging(log_path: str) -> None:
     logger.setLevel(logging.INFO)
 
 
+MAX_RENEWAL_INTERVAL_S = 300.0
+STOP_TIMEOUT_S = 35.0
+
+
 def lease_duration_seconds() -> float:
     """
     The lease a worker holds on a task, in seconds, from ``pipe_settings['lease_duration_hrs']``.
@@ -69,16 +111,16 @@ def lease_duration_seconds() -> float:
     Returns:
         float: The lease duration in seconds.
     """
-    return pipe_settings.get('lease_duration_hrs', 24) * 3600
+    return pipe_settings.get('lease_duration_hrs', 1) * 3600
 
 
 class LeaseHeartbeat(threading.Thread):
     """
     A background thread that renews a worker's lease on a task while the task runs.
 
-    It renews the lease every ``interval`` seconds (a third of the lease by default) under the task's
-    lock. It ends when it is stopped, or when the worker no longer owns the task, which sets ``lost``.
-    Use it as a context manager around the task's execution.
+    It renews the lease every ``interval`` seconds (by default a third of the lease, at most
+    ``MAX_RENEWAL_INTERVAL_S``) under the task's lock. It ends when it is stopped, or when the worker no
+    longer owns the task, which sets ``lost``. Use it as a context manager around the task's execution.
     """
 
     def __init__(self,
@@ -96,13 +138,14 @@ class LeaseHeartbeat(threading.Thread):
             worker_id (str): The worker that holds the claim.
             claim_token (str): The claim token the worker received at claim time.
             lease_seconds (float, optional): The lease length each renewal sets. Default: the pipe settings lease.
-            interval (float, optional): Seconds between renewals. Default: a third of ``lease_seconds``.
+            interval (float, optional): Seconds between renewals. Default: a third of ``lease_seconds``,
+                                        at most ``MAX_RENEWAL_INTERVAL_S``.
         """
         super().__init__(name=f'lease-heartbeat-{task_id}', daemon=True)
         self.pipe_root, self.task_id = pipe_root, task_id
         self.worker_id, self.claim_token = worker_id, claim_token
         self.lease_seconds = lease_seconds if lease_seconds is not None else lease_duration_seconds()
-        self.interval = interval if interval is not None else self.lease_seconds / 3
+        self.interval = interval if interval is not None else min(self.lease_seconds / 3, MAX_RENEWAL_INTERVAL_S)
         self.lost = False
         self._stop_event = threading.Event()
 
@@ -119,10 +162,10 @@ class LeaseHeartbeat(threading.Thread):
                 logger.warning(f'Task {self.task_id}: could not renew the lease ({e}); will retry.')
 
     def stop(self) -> None:
-        """Stop renewing and wait for the thread to end."""
+        """Stop renewing and wait for the thread to end, at most ``STOP_TIMEOUT_S`` seconds."""
         self._stop_event.set()
         if self.is_alive():
-            self.join()
+            self.join(timeout=STOP_TIMEOUT_S)
 
     def __enter__(self) -> 'LeaseHeartbeat':
         self.start()
@@ -230,7 +273,8 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         scratch_dir = tempfile.mkdtemp(prefix=f'pipe_{task_id}_')
         result = _make_result_template(task_id, state.attempt_index, started_at)
         with LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token):
-            _dispatch_execution(spec, scratch_dir)
+            input_options = _dispatch_execution(spec, scratch_dir)
+            result['input_options'] = input_options if isinstance(input_options, dict) else None
             _copy_outputs(scratch_dir, attempt_dir)
         ended_at = time.time()
         result['ended_at'] = ended_at
@@ -279,6 +323,7 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         failure_class = type(e).__name__
         ended_at = time.time()
         logger.error(f'Task {task_id} failed: {failure_class}: {e}')
+        _log_node_diagnostics()
         if scratch_dir:
             _copy_outputs(scratch_dir, attempt_dir)
         result = locals().get('result') or _make_result_template(task_id, state.attempt_index, started_at)
@@ -326,6 +371,7 @@ def _make_result_template(task_id: str, attempt_index: int, started_at: float) -
         'failure_class': None,
         'parser_summary': None,
         'result_fields': {},
+        'input_options': None,
     }
 
 # ---------------------------------------------------------------------------
@@ -353,10 +399,13 @@ def _get_family_extra_kwargs(spec: TaskSpec) -> dict:
         torsions = payload.get('torsions')
         rotor_index = payload.get('rotor_index')
         scan_res = payload.get('scan_res')
+        constraints = payload.get('constraints')
         if torsions is not None:
             kwargs['torsions'] = torsions
         if rotor_index is not None:
             kwargs['rotor_index'] = rotor_index
+        if constraints is not None:
+            kwargs['constraints'] = constraints
         if scan_res is not None:
             # Carry the staging-time resolution into the reconstructed job the way trsh does, so the
             # ASE scan runs ARC's intended resolution and not the worker node's settings default.
@@ -365,7 +414,7 @@ def _get_family_extra_kwargs(spec: TaskSpec) -> dict:
     return kwargs
 
 
-def _dispatch_execution(spec: TaskSpec, scratch_dir: str) -> None:
+def _dispatch_execution(spec: TaskSpec, scratch_dir: str) -> dict | None:
     """
     Dispatch execution by task_family.
 
@@ -373,15 +422,18 @@ def _dispatch_execution(spec: TaskSpec, scratch_dir: str) -> None:
     ``TASK_FAMILY_TO_JOB_TYPE`` mapping in ``pipe_state.py``.
     Family-specific extra kwargs (e.g. irc_direction, torsions)
     are extracted by ``_get_family_extra_kwargs``.
+
+    Returns:
+        dict | None: The options the job wrote into its input deck, see ``_run_adapter``.
     """
     job_type = TASK_FAMILY_TO_JOB_TYPE.get(spec.task_family)
     if job_type is None:
         raise ValueError(f'Unsupported task_family for execution: {spec.task_family}')
     extra = _get_family_extra_kwargs(spec)
-    _run_adapter(spec, scratch_dir, job_type=job_type, **extra)
+    return _run_adapter(spec, scratch_dir, job_type=job_type, **extra)
 
 
-def _run_adapter(spec: TaskSpec, scratch_dir: str, job_type: str, **extra_kwargs) -> None:
+def _run_adapter(spec: TaskSpec, scratch_dir: str, job_type: str, **extra_kwargs) -> dict | None:
     """
     Reconstruct ARC objects and run the adapter incore with the given job_type.
 
@@ -391,6 +443,10 @@ def _run_adapter(spec: TaskSpec, scratch_dir: str, job_type: str, **extra_kwargs
         job_type: The adapter-facing job type (e.g. 'sp', 'freq', 'irc').
         **extra_kwargs: Additional keyword arguments passed to job_factory
                         (e.g. ``irc_direction`` for IRC jobs).
+
+    Returns:
+        dict | None: The options the job wrote into its input deck, keyed by species label
+                     (``job.input_options``), or ``None`` when the job recorded none.
     """
     species_list = None
     reactions_list = None
@@ -436,6 +492,8 @@ def _run_adapter(spec: TaskSpec, scratch_dir: str, job_type: str, **extra_kwargs
     if output_file and not os.path.isfile(output_file):
         raise RuntimeError(f'{spec.engine} produced no output file at {output_file}. '
                            f'The engine may not be installed or configured on this node.')
+    input_options = getattr(job, 'input_options', None)
+    return dict(input_options) if isinstance(input_options, dict) else None
 
 
 # ---------------------------------------------------------------------------

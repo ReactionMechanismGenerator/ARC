@@ -147,6 +147,7 @@ class Species(BaseModel):
     adjlist: str | None = None
     adaptive_lot_n_heavy: StrictInt | None = None
     arkane_file: str | None = None
+    arkane_rotor_modes: list[str] | None = None
     bdes: list | None = None
     bond_corrections: dict | None = None
     charge: StrictInt | None = None
@@ -157,7 +158,12 @@ class Species(BaseModel):
     chosen_ts_method: str | None = None
     compute_thermo: Flag | None = None
     conf_is_isomorphic: Flag | None = None
+    conformer_arc_releases: list | None = None
     conformer_energies: list | None = None
+    conformer_energy_sources: list | None = None
+    conformer_input_options: list | None = None
+    conformer_levels: list | None = None
+    conformer_logs: list | None = None
     conformers: list | None = None
     conformers_before_opt: list | None = None
     consider_all_diastereomers: Flag = True
@@ -165,6 +171,9 @@ class Species(BaseModel):
     derived_stability_verdict: dict | None = None
     directed_rotors: dict | None = None
     e0: Number | None = None
+    e0_aec_yml_sha256: str | None = None
+    e0_atom_corrections_applied: Flag | None = None
+    e0_bond_corrections_applied: Flag | None = None
     e0_only: Flag = False
     e_elect: Number | None = None
     extensions: dict[str, dict] | None = None
@@ -178,6 +187,7 @@ class Species(BaseModel):
     index: StrictInt | None = None
     initial_xyz: dict | str | None = None
     irc_label: str | None = None
+    irc_participant_mapping: dict | None = None
     is_ts: Flag = False
     keep_mol: Flag = False
     long_thermo_description: str | None = None
@@ -187,6 +197,7 @@ class Species(BaseModel):
     multi_species: str | None = None
     multiplicity: Annotated[int, Field(ge=1, strict=True)] | None = None
     neg_freqs_trshed: list | None = None
+    nmd_record: dict | None = None
     number_of_radicals: Annotated[int, Field(ge=0, strict=True)] | None = None
     number_of_rotors: StrictInt | None = None
     opt_level: str | None = None
@@ -196,6 +207,7 @@ class Species(BaseModel):
     project_directory: str | None = None
     radius: Number | None = None
     recent_md_conformer: dict | str | None = None
+    rotor_search_ran: Flag = False
     rotors_dict: dict | None = None
     run_time: Number | None = None
     rxn_index: StrictInt | None = None
@@ -204,12 +216,16 @@ class Species(BaseModel):
     scf_references: dict | None = None
     skipped_methods: dict[str, str] | None = None
     smiles: str | None = None
+    sp_level: str | None = None
     stability_analysis_ran: Flag = False
     stability_pending_opt_job: str | None = None
     stability_reoptimized: Flag = False
     successful_methods: list | None = None
     t1: Number | None = None
     thermo_at_own_level: Flag = False
+    ts_adapter_failures: list[dict[str, str]] | None = None
+    ts_atom_map: dict | None = None
+    ts_atom_map_unavailable_reason: str | None = None
     ts_checks: dict | None = None
     ts_conf_spawned: Flag | None = None
     ts_guesses: list | None = None
@@ -316,6 +332,8 @@ class Reaction(BaseModel):
     """
     label: str = ''
     atom_map: list | None = None
+    atom_map_method: str | None = None
+    atom_map_source: str | None = None
     charge: StrictInt | None = None
     done_opt_r_n_p: Flag | None = None
     extensions: dict[str, dict] | None = None
@@ -368,12 +386,14 @@ class ARCInput(BaseModel):
     project: str
     adaptive_levels: list | dict | None = None
     allow_nonisomorphic_2d: Flag = False
+    allow_not_verified_in_libraries: Flag = False
     arc_version: str | None = None
     arkane_level_of_theory: str | dict | None = None
     bac_type: BACTypeEnum | None = 'p'
     bath_gas: str | None = None
     calc_freq_factor: Flag = True
     compare_to_rmg: Flag = True
+    completed_job_records: list[dict] | None = None
     composite_method: str | dict | None = None
     compute_rates: Flag = True
     compute_thermo: Flag = True

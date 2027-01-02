@@ -29,7 +29,7 @@ class TestExternalAdapterSettingsExposed(unittest.TestCase):
     def test_default_ts_adapters_list(self):
         """The default ``ts_adapters`` list is pinned."""
         self.assertEqual(settings_mod.ts_adapters, ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb',
-                                                    'kinbot', 'goflow'])
+                                                    'kinbot', 'goflow', 'qst2', 'crest'])
 
     def test_ts_adapters_include_goflow_but_not_rits_by_default(self):
         """GoFlow is in the default ``ts_adapters``; RitS is opt-in."""

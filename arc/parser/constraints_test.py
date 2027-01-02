@@ -342,6 +342,45 @@ class TestOrcaConstraints(unittest.TestCase):
             _constraint('cartesian', [4], index_base=0),
         ])
 
+    def test_constraints_echoed_in_a_log(self):
+        path = self._deck(
+            "                                       INPUT FILE\n"
+            "NAME = input.in\n"
+            "|  1> !Opt\n"
+            "|  2> * xyz 0 2\n"
+            "|  3> O       0.11321300   -2.10741300   -0.09880700\n"
+            "| 27> %geom\n"
+            "| 28> Constraints\n"
+            "| 29> { B 0 1 C }\n"
+            "| 30> { B 3 1 C }\n"
+            "| 31> end\n"
+            "| 32> Scan\n"
+            "| 33> D 1 3 4 5 = -62.4, 297.6, 46\n"
+            "| 34> end\n"
+            "| 35> end\n"
+            "| 36>                          ****END OF INPUT****\n"
+            "Constraints used in this step:\n"
+            "  B 2 4 1.1\n"
+            "end\n"
+        )
+        self.assertEqual(parse_orca_constraints(path), [
+            _constraint('distance', [0, 1], index_base=0),
+            _constraint('distance', [3, 1], index_base=0),
+        ])
+
+    def test_comments_are_ignored(self):
+        path = self._deck(
+            "# Constraints are not used here\n"
+            "* xyz 0 1\n"
+            "C 0 0 0\n"
+            "*\n"
+            "%geom Constraints  # hold the bond until the end\n"
+            "  { B 0 1 C }  # { B 2 3 C }\n"
+            "end\n"
+            "end\n"
+        )
+        self.assertEqual(parse_orca_constraints(path), [_constraint('distance', [0, 1], index_base=0)])
+
     def test_no_constraints_block(self):
         path = self._deck("! B3LYP def2-SVP Opt\n* xyz 0 1\n")
         self.assertEqual(parse_orca_constraints(path), [])

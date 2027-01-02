@@ -12,8 +12,6 @@ import shutil
 import tempfile
 import unittest
 import unittest.mock
-from unittest import mock
-from unittest.mock import patch
 
 import numpy as np
 
@@ -56,16 +54,18 @@ from arc.species.species import (REACTIVE_RING_INVALIDATION_REASON,
                                  colliding_atoms,
                                  cyclic_index_i_minus_1,
                                  cyclic_index_i_plus_1,
+                                 cyclic_prominence,
                                  determine_rotor_symmetry,
                                  determine_rotor_type,
                                  dict_repr_is_authoritative,
                                  lift_legacy_extension_keys,
+                                 has_equivalent_xh3_top,
                                  process_run_time,
                                  rmg_mol_from_dict_repr,
                                  rmg_mol_to_dict_repr,
                                  split_mol,
                                  )
-from arc.species.vectors import set_vector_length
+from arc.species.vectors import calculate_distance, set_vector_length, unit_vector
 
 
 T3_EXTENSION = {'key': 12, 'qm_label': 's12_CH3', 'rmg_label': {0: '[CH3](15)'}, 'thermo_method': 'GAV',
@@ -412,6 +412,17 @@ class TestARCSpecies(unittest.TestCase):
         xyz = n3.get_xyz(return_format='str')
         self.assertIsInstance(xyz, str)
         self.assertEqual(xyz, xyz_to_str(expected_xyz))
+
+    def test_set_dihedral_linear_segment(self):
+        """Test that set_dihedral() no-ops (returns None) without a WARNING when the torsion spans a linear segment."""
+        # Methylketene (CC=C=O) has a collinear C=C=O cumulene segment, so the torsion [0, 1, 2, 3]
+        # contains a linear segment (the [1, 2, 3] triplet is ~180 degrees).
+        spc = ARCSpecies(label='methylketene', smiles='CC=C=O')
+        xyz = spc.get_xyz()
+        with self.assertNoLogs(logger='arc', level='WARNING'):
+            result = spc.set_dihedral(scan=[0, 1, 2, 3], index=0, deg_abs=90.0,
+                                      count=False, chk_rotor_list=False, xyz=xyz)
+        self.assertIsNone(result)
 
     def test_conformers(self):
         """Test conformer generation"""
@@ -999,6 +1010,27 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc_no_structure.most_stable_conformer, spc_no_structure.cheap_conformer = None, None
         self.assertIsNone(spc_no_structure.is_diatomic())
 
+    def test_has_single_electron(self):
+        """Test that has_single_electron follows the electron count, so the net charge is accounted for."""
+        h_atom = ARCSpecies(label='H', smiles='[H]', compute_thermo=False)
+        h2_cation = ARCSpecies(label='H2_cation', xyz='H 0.0 0.0 0.0\nH 0.0 0.0 1.06', charge=1, multiplicity=2,
+                               compute_thermo=False)
+        he_cation = ARCSpecies(label='He_cation', xyz='He 0.0 0.0 0.0', charge=1, multiplicity=2,
+                               compute_thermo=False)
+        h_anion = ARCSpecies(label='H_anion', xyz='H 0.0 0.0 0.0', charge=-1, multiplicity=1, compute_thermo=False)
+        h2 = ARCSpecies(label='H2', smiles='[H][H]', compute_thermo=False)
+        o_atom = ARCSpecies(label='O', smiles='[O]', compute_thermo=False)
+        for spc in (h_atom, h2_cation, he_cation):
+            self.assertTrue(spc.has_single_electron(), spc.label)
+        for spc in (h_anion, h2, o_atom):
+            self.assertFalse(spc.has_single_electron(), spc.label)
+        no_structure = ARCSpecies(label='no_structure', smiles='C', compute_thermo=False)
+        no_structure.mol, no_structure.mol_list = None, None
+        no_structure.conformers = list()
+        no_structure.final_xyz, no_structure.initial_xyz = None, None
+        no_structure.most_stable_conformer, no_structure.cheap_conformer = None, None
+        self.assertFalse(no_structure.has_single_electron())
+
     def test_check_multiplicity_parity_neutral(self):
         """Test that an impossible electron-count/multiplicity parity of a neutral species raises SpeciesError."""
         spc_even = ARCSpecies(label='ethylene', smiles='C=C', multiplicity=1, compute_thermo=False)
@@ -1129,6 +1161,77 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         self.assertIsNone(spc.get_number_of_electrons())
         self.assertIsNone(spc.cheap_conformer)
         self.assertEqual(spc.conformers, list())
+
+    def test_the_nmd_record_survives_a_restart_and_is_reset_with_the_ts_checks(self):
+        """Test that a TS's nmd_record is saved, restored, absent from an old dict, and cleared on a TS switch."""
+        ts = ARCSpecies(label='TS0', is_ts=True, smiles='[H]')
+        self.assertEqual(ts.nmd_record, dict())
+        self.assertNotIn('nmd_record', ts.as_dict())
+        ts.ts_checks['NMD'] = True
+        record = {'mode_index': 1, 'n_modes': 12, 'freq_log_path': '/runs/TS0/freq_a1/output.out', 'forced': True}
+        ts.nmd_record = dict(record)
+        ts_dict = ts.as_dict()
+        self.assertEqual(ts_dict['nmd_record'], record)
+        self.assertEqual(ARCSpecies(species_dict=ts_dict).nmd_record, record)
+        ts_dict['nmd_record'] = None
+        self.assertEqual(ARCSpecies(species_dict=ts_dict).nmd_record, dict())
+        del ts_dict['nmd_record']
+        self.assertEqual(ARCSpecies(species_dict=ts_dict).nmd_record, dict())
+        ts.populate_ts_checks()
+        self.assertEqual(ts.nmd_record, dict())
+
+    def test_the_irc_participant_mapping_survives_a_restart_and_is_reset_with_the_ts_checks(self):
+        """Test that a TS's irc_participant_mapping is saved, restored, absent from an old dict, and cleared."""
+        ts = ARCSpecies(label='TS0', is_ts=True, smiles='[H]')
+        mapping = {'reactants': {'endpoint': 1, 'endpoint_label': 'IRC_TS0_1',
+                                 'participants': [{'label': 'H', 'position': 1, 'occurrence': 1,
+                                                   'atom_indices': [0]}]},
+                   'products': {'endpoint': 2, 'endpoint_label': 'IRC_TS0_2',
+                                'participants': [{'label': 'H', 'position': 1, 'occurrence': 1,
+                                                  'atom_indices': [0]}]}}
+        self.assertIsNone(ts.irc_participant_mapping)
+        self.assertNotIn('irc_participant_mapping', ts.as_dict())
+        ts.ts_checks['IRC'] = True
+        ts.irc_participant_mapping = mapping
+        ts_dict = ts.as_dict()
+        self.assertEqual(ts_dict['irc_participant_mapping'], mapping)
+        self.assertEqual(ARCSpecies(species_dict=ts_dict).irc_participant_mapping, mapping)
+        ts_dict['irc_participant_mapping'] = 'garbage'
+        self.assertIsNone(ARCSpecies(species_dict=ts_dict).irc_participant_mapping)
+        del ts_dict['irc_participant_mapping']
+        self.assertIsNone(ARCSpecies(species_dict=ts_dict).irc_participant_mapping)
+        ts.populate_ts_checks()
+        self.assertIsNone(ts.irc_participant_mapping)
+
+    def test_the_ts_atom_map_and_its_reason_survive_a_restart_and_are_reset_with_the_ts_checks(self):
+        """Test that a TS's ts_atom_map and ts_atom_map_unavailable_reason are saved, restored, absent from an old
+        dict, ignored when malformed, and cleared."""
+        ts = ARCSpecies(label='TS0', is_ts=True, smiles='[H]')
+        ts_atom_map = {'ts_label': 'TS0', 'reactants': [1, 0], 'products': [1, 0],
+                       'method': 'irc_endpoint_cgr_isomorphism', 'ts_atom_order_follows_reactants': False}
+        self.assertIsNone(ts.ts_atom_map)
+        self.assertIsNone(ts.ts_atom_map_unavailable_reason)
+        self.assertNotIn('ts_atom_map', ts.as_dict())
+        self.assertNotIn('ts_atom_map_unavailable_reason', ts.as_dict())
+        ts.ts_checks['IRC'] = True
+        ts.ts_atom_map = ts_atom_map
+        ts_dict = ts.as_dict()
+        self.assertEqual(ts_dict['ts_atom_map'], ts_atom_map)
+        self.assertEqual(ARCSpecies(species_dict=ts_dict).ts_atom_map, ts_atom_map)
+        ts_dict['ts_atom_map'] = 'garbage'
+        self.assertIsNone(ARCSpecies(species_dict=ts_dict).ts_atom_map)
+        del ts_dict['ts_atom_map']
+        self.assertIsNone(ARCSpecies(species_dict=ts_dict).ts_atom_map)
+        ts.ts_atom_map, ts.ts_atom_map_unavailable_reason = None, 'irc_start_geometry_differs'
+        ts_dict = ts.as_dict()
+        self.assertEqual(ts_dict['ts_atom_map_unavailable_reason'], 'irc_start_geometry_differs')
+        self.assertEqual(ARCSpecies(species_dict=ts_dict).ts_atom_map_unavailable_reason, 'irc_start_geometry_differs')
+        ts_dict['ts_atom_map_unavailable_reason'] = 7
+        self.assertIsNone(ARCSpecies(species_dict=ts_dict).ts_atom_map_unavailable_reason)
+        ts.ts_atom_map, ts.ts_atom_map_unavailable_reason = ts_atom_map, 'no_atom_map'
+        ts.populate_ts_checks()
+        self.assertIsNone(ts.ts_atom_map)
+        self.assertIsNone(ts.ts_atom_map_unavailable_reason)
 
     def test_get_cheap_conformer_from_mol_list_only(self):
         """Test that a polyatomic species holding only a ``mol_list`` still gets a cheap conformer.
@@ -1297,6 +1400,30 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict = ts.as_dict()
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
+
+    def test_restoring_a_ts_keeps_its_irc_and_nmd_records(self):
+        """Test that restoring a TS whose verdicts are all None keeps its IRC and NMD records, while a reset clears them"""
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.spc2.get_xyz(), multiplicity=2)
+        nmd_record = {'mode_index': 0, 'forced': False}
+        irc_participant_mapping = {'reactants': {'endpoint_label': 'IRC_TS0_1', 'participants': list()},
+                                   'products': {'endpoint_label': 'IRC_TS0_2', 'participants': list()},
+                                   'sides_distinguishable': True, 'atom_order_matches_ts': True}
+        ts_atom_map = {'ts_label': 'TS0', 'reactants': [0, 1], 'products': [1, 0]}
+        ts.nmd_record = nmd_record
+        ts.irc_participant_mapping = irc_participant_mapping
+        ts.ts_atom_map = ts_atom_map
+        ts.ts_atom_map_unavailable_reason = 'irc_not_passed'
+        restored = ARCSpecies(species_dict=ts.as_dict())
+        self.assertTrue(all(value is None for key, value in restored.ts_checks.items() if key != 'warnings'))
+        self.assertEqual(restored.nmd_record, nmd_record)
+        self.assertEqual(restored.irc_participant_mapping, irc_participant_mapping)
+        self.assertEqual(restored.ts_atom_map, ts_atom_map)
+        self.assertEqual(restored.ts_atom_map_unavailable_reason, 'irc_not_passed')
+        restored.populate_ts_checks()
+        self.assertEqual(restored.nmd_record, dict())
+        self.assertIsNone(restored.irc_participant_mapping)
+        self.assertIsNone(restored.ts_atom_map)
+        self.assertIsNone(restored.ts_atom_map_unavailable_reason)
 
     def test_deduced_state_of_a_ts(self):
         """Test which of the charge and multiplicity of a TS are recorded as not stated by the user"""
@@ -1961,6 +2088,21 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(species_dict=species_dict)
         self.assertTrue(spc.is_ts)
 
+    def test_from_dict_reconciles_spin_ambiguous_multiplicity(self):
+        """from_dict() must reconcile a SMILES-perceived mol to the declared multiplicity, so a
+        singlet carbene [CH2] (multiplicity 1) becomes u0 p1 rather than the perceived triplet u2.
+        Without this, graph-based logic (RMG family determination) sees a triplet and fails to
+        classify the reaction (see BENCHMARK_ERRORS.md reaction_01)."""
+        singlet = ARCSpecies(species_dict={'label': 'R2', 'smiles': '[CH2]', 'multiplicity': 1})
+        self.assertEqual(singlet.multiplicity, 1)
+        self.assertEqual(singlet.mol.multiplicity, 1)
+        self.assertIn('C u0 p1', singlet.mol.to_adjacency_list())
+        # The triplet carbene and ordinary spin-ambiguous species must be untouched.
+        triplet = ARCSpecies(species_dict={'label': 'T', 'smiles': '[CH2]', 'multiplicity': 3})
+        self.assertEqual(triplet.mol.multiplicity, 3)
+        o2 = ARCSpecies(species_dict={'label': 'O2', 'smiles': '[O][O]', 'multiplicity': 3})
+        self.assertEqual(o2.mol.multiplicity, 3)
+
     def test_from_dict_gives_the_structure_of_the_stated_multiplicity(self):
         """Test that a species read from a dictionary has the structure that the same keywords give"""
         singlet_adjlist = '1 C u0 p1 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}'
@@ -2299,6 +2441,233 @@ H      -1.67091600   -1.35164600   -0.93286400"""
                                                       energies=shallow, log=False)
         self.assertEqual(symmetry, 2)
         self.assertAlmostEqual(max_e, 1.2)
+
+    def test_rotor_symmetry_ignores_ripples(self):
+        """Test that ripples of a relaxed scan far smaller than its barriers do not count as peaks.
+
+        The methyl rotor of i-C3H7 (UMA-S 1.2, 8 degree relaxed scan): three barriers of 2.34-2.36 kJ/mol, but the
+        radical center flips its pyramidalization near the bottom of a well, leaving a ripple of about 0.01 kJ/mol
+        there. Counted as a peak, the ripple (at about 0.02 kJ/mol) and the real barriers failed the first criterion
+        together, and the rotor got a symmetry number of 1.
+        """
+        energies = [0.0, 0.0091, 0.0254, 0.2148, 0.5867, 1.0864, 1.622, 2.0822, 2.3443, 2.3071, 1.9866, 1.4955,
+                    0.9394, 0.4531, 0.127, 0.0024, 0.0126, 0.0199, 0.2117, 0.6037, 1.1275, 1.6747, 2.1268, 2.3571,
+                    2.2821, 1.9367, 1.4453, 0.9044, 0.4427, 0.1324, 0.0048, 0.0154, 0.0086, 0.1605, 0.5215, 1.0384,
+                    1.6028, 2.0876, 2.3499, 2.2906, 1.937, 1.42, 0.8538, 0.3799, 0.0884, 0.0]
+        symmetry, max_e, num_wells = determine_rotor_symmetry(label='iC3H7', pivots=[1, 2], energies=energies,
+                                                              return_num_wells=True, log=False)
+        self.assertEqual(symmetry, 3)
+        self.assertAlmostEqual(max_e, 2.3571)
+        self.assertEqual(num_wells, 3)
+
+        asymmetric = list(energies)
+        asymmetric[23] += 0.5
+        symmetry, _, _ = determine_rotor_symmetry(label='iC3H7', pivots=[1, 2], energies=asymmetric, log=False)
+        self.assertEqual(symmetry, 1)
+
+    def test_rotor_symmetry_flat_wells(self):
+        """Test that equivalent flat wells count as equivalent although adjacent scan points differ by very little.
+
+        The CH2 rotor of n-C3H7 (ORCA, 8 degree relaxed scan) has two equivalent wells 180 degrees apart, which the scan
+        gives at 0.00 and 0.14 kJ/mol, while the largest step from either of them to an adjacent point is 0.08 kJ/mol.
+        """
+        energies = [0.0, 0.06, 0.13, 0.06, 0.2, 0.45, 0.7, 1.1, 1.4, 1.66, 1.79, 1.78, 1.81, 1.77, 1.79, 1.77,
+                    1.7, 1.37, 0.9, 0.51, 0.25, 0.15, 0.14, 0.21, 0.22, 0.2, 0.16, 0.19, 0.31, 0.6, 0.92, 1.42,
+                    1.74, 1.74, 1.74, 1.77, 1.8, 1.77, 1.72, 1.61, 1.34, 0.97, 0.71, 0.37, 0.16, 0.08]
+        symmetry, max_e, num_wells = determine_rotor_symmetry(label='nC3H7', pivots=[1, 2], energies=energies,
+                                                              return_num_wells=True, log=False)
+        self.assertEqual(symmetry, 2)
+        self.assertAlmostEqual(max_e, 1.81)
+        self.assertEqual(num_wells, 2)
+
+        raised = [e + 0.3 if 18 <= i <= 30 else e for i, e in enumerate(energies)]
+        symmetry, _, num_wells = determine_rotor_symmetry(label='nC3H7', pivots=[1, 2], energies=raised,
+                                                          return_num_wells=True, log=False)
+        self.assertEqual(symmetry, 1)
+        self.assertEqual(num_wells, 2)
+
+    def test_rotor_symmetry_min_resolution(self):
+        """Test the smallest difference between wells, and between peaks, that makes a rotor asymmetric.
+
+        Twofold potentials on a 2 degree grid, where the steps next to the wells and peaks are negligible.
+        """
+        angles = np.radians(np.arange(0, 361, 2))
+        for barrier, difference, expected_symmetry in [(3.0, 0.15, 2),
+                                                       (3.0, 0.3, 1),
+                                                       (12.0, 0.15, 2),
+                                                       (12.0, 0.3, 1),
+                                                       (1.0, 0.05, 2),
+                                                       (1.0, 0.15, 1)]:
+            twofold = barrier / 2 * (1 - np.cos(2 * angles))
+            different_wells = twofold + difference * (1 - np.cos(angles)) / 2
+            different_peaks = twofold + difference * (1 + np.sin(angles)) / 2
+            for name, energies in [('wells', different_wells), ('peaks', different_peaks)]:
+                with self.subTest(differ=name, barrier=barrier, difference=difference):
+                    symmetry, _, num_wells = determine_rotor_symmetry(label='label', pivots=[1, 2],
+                                                                      energies=energies - min(energies),
+                                                                      return_num_wells=True, log=False)
+                    self.assertEqual(symmetry, expected_symmetry)
+                    self.assertEqual(num_wells, 2)
+
+    def test_rotor_symmetry_xh3_top(self):
+        """Test that a rotating XH3 group with equivalent hydrogen atoms gets a symmetry number that is a multiple of 3.
+
+        The scan is of the CH3 rotor of the OH + C3H8 H abstraction TS, where the OH group moved to another conformer
+        during the first 120 degrees and did not return, so the wells and the peaks differ.
+        """
+        energies = [0.0, 0.49, 1.88, 4.0, 6.53, 9.1, 11.24, 12.55, 12.74, 11.78, 9.85, 7.32, 4.74, 2.6, 1.26, 0.89,
+                    1.57, 3.19, 5.52, 8.2, 10.78, 12.79, 13.84, 13.72, 12.45, 9.91, 7.38, 4.79, 2.64, 1.27, 0.89, 1.56,
+                    3.17, 5.49, 8.16, 10.73, 12.75, 13.83, 13.73, 12.48, 10.33, 7.32, 4.73, 2.58, 1.23, 0.9]
+        ts_xyz = """O      -2.13113400   -0.46851000   -0.19707100
+H      -1.09401300    0.44702500   -0.01068300
+H      -2.05472800   -0.92212100    0.65428900
+C      -0.14350900    1.08731700    0.27760400
+C       1.07352900    0.45340800   -0.35433800
+C       1.33486500   -0.96036500    0.14734800
+H      -0.37843900    2.08120600   -0.10312100
+H      -0.10852300    1.09761200    1.36819100
+H       1.94341400    1.08605800   -0.14436500
+H       0.95569400    0.44476300   -1.44043200
+H       0.49177500   -1.61130000   -0.09236800
+H       1.47534200   -0.97181400    1.23113200
+H       2.22924200   -1.38551700   -0.30976000"""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, xyz=ts_xyz)
+        ts.final_xyz = str_to_xyz(ts_xyz)
+        ts.mol_from_xyz(xyz=ts.final_xyz)
+        for species, pivots, expected_symmetry in [(None, [5, 6], 1),
+                                                   (ts, [5, 6], 3),
+                                                   (ts, [6, 5], 3),
+                                                   (ts, [4, 5], 1)]:
+            with self.subTest(species=species, pivots=pivots):
+                symmetry, max_e, num_wells = determine_rotor_symmetry(label='TS0', pivots=pivots, energies=energies,
+                                                                      return_num_wells=True, log=False, species=species)
+                self.assertEqual(symmetry, expected_symmetry)
+                self.assertAlmostEqual(max_e, 13.84)
+                self.assertEqual(num_wells, 3)
+
+        with self.assertLogs('arc', level='WARNING') as logs:
+            determine_rotor_symmetry(label='TS0', pivots=[5, 6], energies=energies, species=ts)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('TS TS0 in pivots [5, 6]', logs.output[0])
+        self.assertIn('The scan alone gives 1.', logs.output[0])
+
+        angles = np.radians(np.arange(0, 361, 5))
+        ethane, ethanol = ARCSpecies(label='C2H6', smiles='CC'), ARCSpecies(label='ethanol', smiles='CCO')
+        toluene = ARCSpecies(label='toluene', smiles='Cc1ccccc1')
+        pivots = next(rotor['pivots'] for rotor in find_internal_rotors(toluene.mol))
+        for species, pivots, fold, expected_symmetry in [(ethane, [1, 2], 3, 3),
+                                                         (ethane, [1, 2], 9, 3),
+                                                         (ethanol, [1, 2], 2, 3),
+                                                         (toluene, pivots, 6, 6),
+                                                         (toluene, pivots, 12, 12)]:
+            with self.subTest(species=species.label, fold=fold):
+                energies = 5 * (1 - np.cos(fold * angles))
+                self.assertEqual(determine_rotor_symmetry(label=species.label, pivots=pivots, log=False,
+                                                          energies=energies)[0], fold)
+                self.assertEqual(determine_rotor_symmetry(label=species.label, pivots=pivots, log=False,
+                                                          energies=energies, species=species)[0], expected_symmetry)
+
+        uneven = [0.0, 5.0, 5.0, 0.0, 6.0, 0.0, 4.0]
+        self.assertEqual(determine_rotor_symmetry(label='C2H6', pivots=[1, 2], energies=uneven, log=False)[0], 2)
+        with self.assertLogs('arc', level='INFO') as logs:
+            self.assertEqual(determine_rotor_symmetry(label='C2H6', pivots=[1, 2], energies=uneven,
+                                                      species=ethane)[0], 3)
+        self.assertIn('INFO:arc:Using a symmetry number of 3 for the rotor of species C2H6 in pivots [1, 2], based on '
+                      'the three equivalent hydrogen atoms of its XH3 group. The scan alone gives 2.', logs.output)
+
+    def test_has_equivalent_xh3_top(self):
+        """Test identifying an XH3 group with three equivalent hydrogen atoms at either end of a rotor."""
+        for smiles, expected in [('CC', True), ('CO', True), ('C[NH3+]', True), ('FCCF', False), ('FCO', False),
+                                 ('C[CH2]', True), ('[CH2]CO', False)]:
+            species = ARCSpecies(label='spc', smiles=smiles, charge=1 if '+' in smiles else 0)
+            pivots = [1, 2]
+            with self.subTest(smiles=smiles):
+                self.assertEqual(has_equivalent_xh3_top(species=species, pivots=pivots), expected)
+                self.assertEqual(has_equivalent_xh3_top(species=species, pivots=pivots[::-1]), expected)
+
+        ethanol = ARCSpecies(label='ethanol', smiles='CCO')
+        self.assertTrue(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+        self.assertTrue(has_equivalent_xh3_top(species=ethanol, pivots=list(np.array([1, 2]))))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[2, 3]))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 3]))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[[1, 2], [2, 3]]))
+        xyz = ethanol.get_xyz()
+        h_index = next(i for i, atom in enumerate(ethanol.mol.atoms)
+                       if atom.is_hydrogen() and ethanol.mol.atoms[0] in atom.edges)
+        ethanol.final_xyz = dict(xyz, isotopes=tuple(2 if i == h_index else isotope
+                                                     for i, isotope in enumerate(xyz['isotopes'])))
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+        incomplete_xyzs = [{key: value for key, value in xyz.items() if key != 'isotopes'},
+                           {**xyz, 'isotopes': None},
+                           {**xyz, 'coords': xyz['coords'][:-1]},
+                           {**xyz, 'coords': tuple(coord[:2] for coord in xyz['coords'])}]
+        for is_ts in [False, True]:
+            ethanol.is_ts = is_ts
+            ethanol.final_xyz = xyz
+            self.assertTrue(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+            for incomplete_xyz in incomplete_xyzs:
+                ethanol.final_xyz = incomplete_xyz
+                with self.subTest(is_ts=is_ts, xyz=incomplete_xyz):
+                    self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+        ethanol.final_xyz, ethanol.mol = xyz, None
+        self.assertFalse(has_equivalent_xh3_top(species=ethanol, pivots=[1, 2]))
+
+    def test_has_equivalent_xh3_top_in_a_ts(self):
+        """Test that an XH3 group of a TS is not considered to be equivalent if one of its hydrogen atoms is reacting.
+
+        The 2D graph is that of the reactants, in which the reacting hydrogen atom is an ordinary methyl hydrogen.
+        An attacking atom is placed on the extension of a C-H bond of fluoroethane, which is stretched or not.
+        """
+        fluoroethane = ARCSpecies(label='C2H5F', smiles='CCF')
+        xyz = fluoroethane.get_xyz()
+        coords = np.array(xyz['coords'])
+        h_index = next(i for i, atom in enumerate(fluoroethane.mol.atoms)
+                       if atom.is_hydrogen() and fluoroethane.mol.atoms[0] in atom.edges)
+        direction = np.array(unit_vector(coords[h_index] - coords[0]))
+        adjlist = f'multiplicity 2\n{fluoroethane.mol.to_adjacency_list().strip()}\n9 X u1 p3 c0\n'
+        for symbol, distance, c_h_stretch, expected in [('F', 1.80, 0.010, False),
+                                                        ('F', 1.90, 0.015, False),
+                                                        ('F', 1.79, 0.029, False),
+                                                        ('F', 2.18, 0.0, False),
+                                                        ('F', 2.28, 0.0, True),
+                                                        ('Cl', 1.45, 0.3, False),
+                                                        ('Cl', 2.25, 0.025, False),
+                                                        ('Cl', 2.63, 0.0, False),
+                                                        ('Cl', 2.73, 0.0, True),
+                                                        ('Cl', 4.0, 0.015, True),
+                                                        ('Cl', 4.0, 0.025, False)]:
+            with self.subTest(symbol=symbol, distance=distance, c_h_stretch=c_h_stretch):
+                new_coords = coords.copy()
+                new_coords[h_index] += c_h_stretch * direction
+                attacker = new_coords[h_index] + distance * direction
+                ts = ARCSpecies(label='TS', is_ts=True, multiplicity=2)
+                ts.mol = Molecule().from_adjacency_list(adjlist.replace('X', symbol))
+                self.assertFalse(has_equivalent_xh3_top(species=ts, pivots=[1, 2]))
+                ts.final_xyz = xyz_from_data(coords=np.vstack([new_coords, attacker]),
+                                             symbols=xyz['symbols'] + (symbol,))
+                self.assertEqual(has_equivalent_xh3_top(species=ts, pivots=[1, 2]), expected)
+
+        axis = np.array(unit_vector(coords[1] - coords[0]))
+        perpendicular = np.array(unit_vector(direction - np.dot(direction, axis) * axis))
+        c_h_length = calculate_distance(coords=xyz, atoms=[0, h_index])
+        fluoroethane.is_ts = True
+        for h_c_c_angle, expected in [(90, False), (103, True)]:
+            with self.subTest(h_c_c_angle=h_c_c_angle):
+                angle = np.radians(h_c_c_angle)
+                new_coords = coords.copy()
+                new_coords[h_index] = coords[0] + c_h_length * (np.cos(angle) * axis + np.sin(angle) * perpendicular)
+                fluoroethane.final_xyz = xyz_from_data(coords=new_coords, symbols=xyz['symbols'])
+                self.assertEqual(has_equivalent_xh3_top(species=fluoroethane, pivots=[1, 2]), expected)
+
+    def test_cyclic_prominence(self):
+        """Test the topographic prominence of the local maxima of a cyclic sequence."""
+        values = [0.0, 5.0, 1.0, 1.2, 1.0, 10.0, 2.0, 4.0]
+        self.assertAlmostEqual(cyclic_prominence(values, 5), 10.0)
+        self.assertAlmostEqual(cyclic_prominence(values, 1), 4.0)
+        self.assertAlmostEqual(cyclic_prominence(values, 3), 0.2)
+        self.assertAlmostEqual(cyclic_prominence(values, 7), 2.0)
+        self.assertAlmostEqual(cyclic_prominence([-v for v in values], 0), 10.0)
+        self.assertAlmostEqual(cyclic_prominence([1.0, 3.0, 1.0, 3.0], 1), 2.0)
 
     def test_cyclic_index_i_minus_1(self):
         """Test that the cyclic predecessor is correct at the start of a scan.
@@ -2767,6 +3136,143 @@ H       1.32129900    0.71837500    0.38017700
         for atom in spc_5.mol.atoms:
             radical_count += atom.radical_electrons
         self.assertEqual(radical_count, 2)
+
+    @staticmethod
+    def _symbols_of(spc):
+        """Element symbols of a species' mol, in atom order."""
+        return tuple(atom.element.symbol for atom in spc.mol.atoms)
+
+    def test_xyz_that_contradicts_the_smiles_is_rejected(self):
+        """Test that an xyz with different connectivity than the given SMILES raises, with and without keep_mol."""
+        dme_xyz = ARCSpecies(label='dme', smiles='COC').get_xyz()
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='etoh', smiles='CCO', xyz=dme_xyz)
+        for keep_mol in (False, True):
+            spc = ARCSpecies(label='etoh', smiles='CCO', keep_mol=keep_mol)
+            with self.assertRaises(SpeciesError):
+                spc.mol_from_xyz(xyz=dme_xyz)
+            self.assertEqual(spc.mol.to_smiles(), 'CCO')
+
+    def test_xyz_that_contradicts_a_charged_or_triplet_graph_is_rejected(self):
+        """Test that the nonisomorphic-2D tolerance for charged and triplet species does not cover connectivity."""
+        dme_xyz = ARCSpecies(label='dme', smiles='COC').get_xyz()
+        h_index = dme_xyz['symbols'].index('H')
+        keep = [i for i in range(len(dme_xyz['symbols'])) if i != h_index]
+        methoxymethanide_xyz = {key: tuple(dme_xyz[key][i] for i in keep) for key in ('symbols', 'isotopes', 'coords')}
+        cyclopropane_xyz = ARCSpecies(label='cyclopropane', smiles='C1CC1').get_xyz()
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='ethoxide', smiles='CC[O-]', charge=-1, xyz=methoxymethanide_xyz)
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='propanediyl', smiles='[CH2]C[CH2]', multiplicity=3, xyz=cyclopropane_xyz)
+        for keep_mol in (False, True):
+            ethoxide = ARCSpecies(label='ethoxide', smiles='CC[O-]', charge=-1, keep_mol=keep_mol)
+            with self.assertRaises(SpeciesError):
+                ethoxide.mol_from_xyz(xyz=methoxymethanide_xyz)
+            propanediyl = ARCSpecies(label='propanediyl', smiles='[CH2]C[CH2]', multiplicity=3, keep_mol=keep_mol)
+            with self.assertRaises(SpeciesError):
+                propanediyl.mol_from_xyz(xyz=cyclopropane_xyz)
+
+    def test_xyz_that_matches_the_smiles_is_accepted_in_xyz_order(self):
+        """Test that a matching xyz is accepted and the mol atom order follows the xyz, with and without keep_mol."""
+        etoh_xyz = ARCSpecies(label='etoh_ref', smiles='CCO').get_xyz()
+        reordered_xyz = ARCSpecies(label='oet', smiles='OCC').get_xyz()
+        for xyz in (etoh_xyz, reordered_xyz):
+            spc = ARCSpecies(label='etoh', smiles='CCO', xyz=xyz)
+            self.assertEqual(spc.mol.to_smiles(), 'CCO')
+            self.assertEqual(self._symbols_of(spc), tuple(xyz['symbols']))
+            self.assertTrue(are_coords_compliant_with_graph(xyz, spc.mol))
+            spc = ARCSpecies(label='etoh', smiles='CCO', keep_mol=True)
+            spc.mol_from_xyz(xyz=xyz)
+            self.assertEqual(spc.mol.to_smiles(), 'CCO')
+            self.assertEqual(self._symbols_of(spc), tuple(xyz['symbols']))
+            self.assertTrue(are_coords_compliant_with_graph(xyz, spc.mol))
+
+    def test_keep_mol_reorders_the_given_mol_to_the_xyz_order(self):
+        """Test that keep_mol keeps the user's graph but reorders its atoms to follow a differently ordered xyz."""
+        reordered_xyz = ARCSpecies(label='oet', smiles='OCC').get_xyz()
+        mol = Molecule(smiles='CCO')
+        self.assertNotEqual(tuple(atom.element.symbol for atom in mol.atoms), tuple(reordered_xyz['symbols']))
+        spc = ARCSpecies(label='etoh', mol=mol, keep_mol=True)
+        spc.mol_from_xyz(xyz=reordered_xyz)
+        self.assertEqual(self._symbols_of(spc), tuple(reordered_xyz['symbols']))
+        self.assertTrue(are_coords_compliant_with_graph(reordered_xyz, spc.mol))
+        self.assertEqual(spc.mol.to_smiles(), 'CCO')
+
+    def test_xyz_with_other_bond_orders_but_same_connectivity_is_accepted(self):
+        """Test that charge placement and bond order differences do not reject an xyz with matching connectivity."""
+        nitro_xyz = ARCSpecies(label='nitromethane', smiles='C[N+](=O)[O-]').get_xyz()
+        zwitterion_xyz = ARCSpecies(label='glycine_zwitterion', smiles='[NH3+]CC([O-])=O').get_xyz()
+        for label, smiles, xyz in (('nitro', 'C[N+](=O)[O-]', nitro_xyz), ('gly', '[NH3+]CC([O-])=O', zwitterion_xyz)):
+            spc = ARCSpecies(label=label, smiles=smiles, xyz=xyz)
+            self.assertEqual(self._symbols_of(spc), tuple(xyz['symbols']))
+            self.assertTrue(are_coords_compliant_with_graph(xyz, spc.mol))
+            kept = ARCSpecies(label=label, smiles=smiles, keep_mol=True)
+            kept.mol_from_xyz(xyz=xyz)
+            self.assertEqual(self._symbols_of(kept), tuple(xyz['symbols']))
+            self.assertTrue(are_coords_compliant_with_graph(xyz, kept.mol))
+
+    def test_xyz_with_other_bond_orders_is_accepted_for_a_ylide(self):
+        """Test that a ylide graph is accepted against the xyz of its ylene form, which has other bond orders."""
+        ylene_xyz = ARCSpecies(label='ylene', smiles='CP(C)(C)=C').get_xyz()
+        spc = ARCSpecies(label='ylide', smiles='[CH2-][P+](C)(C)C', xyz=ylene_xyz)
+        self.assertEqual(self._symbols_of(spc), tuple(ylene_xyz['symbols']))
+        self.assertTrue(are_coords_compliant_with_graph(ylene_xyz, spc.mol))
+        kept = ARCSpecies(label='ylide', smiles='[CH2-][P+](C)(C)C', keep_mol=True)
+        kept.mol_from_xyz(xyz=ylene_xyz)
+        self.assertEqual(self._symbols_of(kept), tuple(ylene_xyz['symbols']))
+        self.assertTrue(are_coords_compliant_with_graph(ylene_xyz, kept.mol))
+
+    def test_van_der_waals_complex_with_declared_fragments_is_accepted(self):
+        """Test that bonds the perception adds between declared fragments do not reject a correct complex."""
+        water_dimer_xyz = {'symbols': ('O', 'H', 'H', 'O', 'H', 'H'),
+                           'isotopes': (16, 1, 1, 16, 1, 1),
+                           'coords': ((-1.4639, 0.0, 0.1146), (-1.8109, 0.7640, -0.3668), (-0.4949, 0.0, 0.0731),
+                                      (1.4296, 0.0, -0.1074), (1.7937, -0.7590, 0.3720), (1.7937, 0.7590, 0.3720))}
+        spc = ARCSpecies(label='water_dimer', smiles='O.O', xyz=water_dimer_xyz, fragments=[[0, 1, 2], [3, 4, 5]])
+        self.assertEqual(self._symbols_of(spc), tuple(water_dimer_xyz['symbols']))
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='water_dimer', smiles='OO', xyz=water_dimer_xyz, fragments=[[0, 1, 2], [3, 4, 5]])
+
+    def test_species_state_with_a_drifted_xyz_survives_serialization_and_copy(self):
+        """Test that ARC's own saved state keeps its graph when its xyz has other connectivity."""
+        dme_xyz = ARCSpecies(label='dme', smiles='COC').get_xyz()
+        spc = ARCSpecies(label='etoh', smiles='CCO')
+        spc.final_xyz = dme_xyz
+        species_dict = spc.as_dict()
+        self.assertIn('mol', species_dict)
+        loaded = ARCSpecies(species_dict=species_dict)
+        copied = spc.copy()
+        for other in (loaded, copied):
+            self.assertEqual(other.mol.to_smiles(), 'CCO')
+            self.assertEqual(self._symbols_of(other), self._symbols_of(spc))
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='etoh', smiles='CCO', xyz=dme_xyz)
+
+    def test_cyclic_scissors_fragment_copy_keeps_its_graph(self):
+        """Test that copying a cyclic BDE scissors fragment, whose xyz is the parent ring, keeps its graph."""
+        ring = ARCSpecies(label='cyclohexane', smiles='C1CCCCC1')
+        ring.final_xyz = ring.get_xyz()
+        ring.bdes = [(1, 2)]
+        fragments = ring.scissors(skip_conformers=True)
+        cyclic = [fragment for fragment in fragments if fragment.label.endswith('_cyclic')]
+        self.assertEqual(len(cyclic), 1)
+        cyclic[0].initial_xyz = ring.final_xyz
+        smiles = cyclic[0].mol.to_smiles()
+        copied = cyclic[0].copy()
+        self.assertEqual(copied.mol.to_smiles(), smiles)
+
+    def test_triplet_xyz_that_matches_the_smiles_is_accepted(self):
+        """Test that triplet and radical species with a matching xyz are still accepted."""
+        o2_xyz = {'symbols': ('O', 'O'), 'isotopes': (16, 16), 'coords': ((0.0, 0.0, 0.6029), (0.0, 0.0, -0.6029))}
+        ethyl_xyz = ARCSpecies(label='ethyl_ref', smiles='[CH2]C').get_xyz()
+        o2 = ARCSpecies(label='O2', smiles='[O][O]', multiplicity=3, xyz=o2_xyz)
+        self.assertEqual(o2.mol.multiplicity, 3)
+        ethyl = ARCSpecies(label='ethyl', smiles='[CH2]C', xyz=ethyl_xyz)
+        self.assertEqual(self._symbols_of(ethyl), tuple(ethyl_xyz['symbols']))
+        for label, smiles, multiplicity, xyz in (('O2', '[O][O]', 3, o2_xyz), ('ethyl', '[CH2]C', 2, ethyl_xyz)):
+            kept = ARCSpecies(label=label, smiles=smiles, multiplicity=multiplicity, keep_mol=True)
+            kept.mol_from_xyz(xyz=xyz)
+            self.assertEqual(self._symbols_of(kept), tuple(xyz['symbols']))
 
     def test_ts_mol_from_xyz_skips_isomorphism_enforcement(self):
         """Test that a TS accepts the perceived xyz-derived molecule even if a stored 2D graph disagrees."""
@@ -3351,6 +3857,18 @@ H       1.11582953    0.94384729   -0.10134685"""
         ts_doublet.determine_multiplicity_from_xyz()
         self.assertEqual(ts_doublet.multiplicity, 2)
 
+    def test_process_completed_tsg_queue_jobs_attributes_method(self):
+        """A queue TS-guess job that emits a .log must attribute its guess to the adapter that ran it
+        (e.g. 'qst2'), not a hard-coded 'orca_neb' — several queue adapters (orca_neb, qst2) emit a
+        .log, so the method label must be passed through, not assumed."""
+        ts = ARCSpecies(label='TS0', is_ts=True)
+        log = os.path.join(ARC_TESTING_PATH, 'freq', 'TS_CH4_OH.log')
+        ts.process_completed_tsg_queue_jobs(path=log, method='qst2')
+        self.assertTrue(any(tsg.method == 'qst2' for tsg in ts.ts_guesses))
+        self.assertFalse(any(tsg.method == 'orca_neb' for tsg in ts.ts_guesses))
+        self.assertEqual([tsg.success for tsg in ts.ts_guesses], [True])
+        self.assertIsNotNone(ts.ts_guesses[0].opt_xyz or ts.ts_guesses[0].initial_xyz)
+
     def test_cluster_tsgs(self):
         """Test the cluster_tsgs() method."""
         xyz_1 = """N       0.9177905887     0.5194617797     0.0000000000
@@ -3436,6 +3954,176 @@ H       1.11582953    0.94384729   -0.10134685"""
         spc_3.cluster_tsgs()
         self.assertEqual(len(spc_3.ts_guesses), 6)
 
+    def test_cluster_tsgs_preserves_path_search_source_log(self):
+        """A geometry-only guess (GCN) that wins dedup must retain a merged
+        path-search source's log path in ``method_source_paths`` so
+        path-search provenance survives clustering (benchmark reaction_06).
+        Selection is unchanged: the winner is still GCN."""
+        xyz_a = """N       0.9177905887     0.5194617797     0.0000000000
+                   H       1.8140204898     1.0381941417     0.0000000000
+                   H      -0.4763167868     0.7509348722     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000000
+                   N      -1.4430010939     0.0274543367     0.0000000000
+                   H      -0.6371484821    -0.7497769134     0.0000000000
+                   H      -2.0093636431     0.0331190314    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""
+        xyz_b = """N       0.9177905899     0.5194617794     0.0000000010
+                   H       1.8140204898     1.0381941417     0.0000000055
+                   H      -0.4763167868     0.7509348792     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000010
+                   N      -1.4430010939     0.0274543357     0.0000000055
+                   H      -0.6371484821    -0.7497769124     0.0000000020
+                   H      -2.0093636433     0.0331190312    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""  # ~equal to xyz_a
+        gsm_log = '/tmp/arc_test/TS0/xtb_gsm/stringfile.xyz0000'
+        # Use the exact string the xtb_gsm adapter sets (method='xTB-GSM').
+        gsm_guess = TSGuess(index=1, method='xTB-GSM', success=True, xyz=xyz_b)
+        # Production shape: the xtb_gsm/orca_neb/qst2 adapters assign log_path
+        # *after* construction, so method_source_paths is empty until cluster_tsgs
+        # seeds it from the live attributes.
+        gsm_guess.log_path = gsm_log
+        self.assertEqual(gsm_guess.method_source_paths, {})
+        spc = ARCSpecies(label='TS_ms', is_ts=True)
+        spc.ts_guesses = [TSGuess(index=0, method='GCN', success=True, xyz=xyz_a),
+                          gsm_guess]
+        for tsg in spc.ts_guesses:
+            tsg.execution_time = '00:00:02'
+        spc.cluster_tsgs()
+        self.assertEqual(len(spc.ts_guesses), 1)
+        winner = spc.ts_guesses[0]
+        self.assertEqual(winner.method, 'gcn')  # selection unchanged
+        self.assertIn('xtb-gsm', winner.method_sources)
+        self.assertEqual(winner.method_source_paths.get('xtb-gsm'), gsm_log)
+        # Round-trips through as_dict/from_dict (restart persistence).
+        restored = TSGuess(ts_dict=winner.as_dict())
+        self.assertEqual(restored.method_source_paths.get('xtb-gsm'), gsm_log)
+
+    def test_cluster_tsgs_representative_is_order_independent(self):
+        """The surviving representative of a cluster must be its lowest-index member, regardless of
+        the order in which the guesses were appended. Queue TS-search jobs (orca_neb / qst2 / GCN)
+        complete in whatever order PBS returns them, and the survivor's geometry is what gets
+        DFT-optimized, so a first-seen rule made the optimized geometry queue-order dependent."""
+        xyz_a = """N       0.9177905887     0.5194617797     0.0000000000
+                   H       1.8140204898     1.0381941417     0.0000000000
+                   H      -0.4763167868     0.7509348722     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000000
+                   N      -1.4430010939     0.0274543367     0.0000000000
+                   H      -0.6371484821    -0.7497769134     0.0000000000
+                   H      -2.0093636431     0.0331190314    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""
+        xyz_b = """N       0.9177905899     0.5194617794     0.0000000010
+                   H       1.8140204898     1.0381941417     0.0000000055
+                   H      -0.4763167868     0.7509348792     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000010
+                   N      -1.4430010939     0.0274543357     0.0000000055
+                   H      -0.6371484821    -0.7497769124     0.0000000020
+                   H      -2.0093636433     0.0331190312    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""  # Near-duplicate of xyz_a.
+        xyz_c = """N       9.9177905887     0.5194617797     0.0000000000
+                   H       1.8140204898     1.0381941417     0.0000000000
+                   H      -0.4763167868     0.7509348722     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000000
+                   N      -1.4430010939     0.0274543367     0.0000000000
+                   H      -0.6371484821    -0.7497769134     0.0000000000
+                   H      -2.0093636431     0.0331190314    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""  # Distinct from xyz_a / xyz_b.
+
+        def make_guesses():
+            """The same four guesses (same indices, same geometries) on every call."""
+            return {0: TSGuess(index=0, method='gcn', success=True, xyz=xyz_a),
+                    1: TSGuess(index=1, method='kinbot', success=True, xyz=xyz_b),
+                    2: TSGuess(index=2, method='autotst', success=True, xyz=xyz_b),
+                    3: TSGuess(index=3, method='heuristics', success=True, xyz=xyz_c),
+                    }
+
+        results = list()
+        for arrival_order in ([0, 1, 2, 3], [2, 1, 3, 0], [3, 2, 1, 0], [1, 3, 0, 2]):
+            guesses = make_guesses()
+            spc = ARCSpecies(label='TS_order', is_ts=True)
+            spc.ts_guesses = [guesses[index] for index in arrival_order]
+            for tsg in spc.ts_guesses:
+                tsg.execution_time = '00:00:01'
+            spc.cluster_tsgs()
+            results.append(([tsg.index for tsg in spc.ts_guesses],
+                            [tsg.method for tsg in spc.ts_guesses],
+                            [sorted(tsg.cluster) for tsg in spc.ts_guesses],
+                            ))
+        # Two clusters: {0, 1, 2} represented by index 0, and {3} represented by index 3.
+        self.assertEqual(results[0], ([0, 3], ['gcn', 'heuristics'], [[0, 1, 2], [3]]))
+        # Every arrival order gives the identical outcome.
+        for result in results[1:]:
+            self.assertEqual(result, results[0])
+
+    def test_cluster_tsgs_logs_absorbed_duplicates(self):
+        """The clustering log message must name which guesses were absorbed into which survivor."""
+        xyz_a = """N       0.9177905887     0.5194617797     0.0000000000
+                   H       1.8140204898     1.0381941417     0.0000000000
+                   H      -0.4763167868     0.7509348722     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000000
+                   N      -1.4430010939     0.0274543367     0.0000000000
+                   H      -0.6371484821    -0.7497769134     0.0000000000
+                   H      -2.0093636431     0.0331190314    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""
+        xyz_b = """N       0.9177905899     0.5194617794     0.0000000010
+                   H       1.8140204898     1.0381941417     0.0000000055
+                   H      -0.4763167868     0.7509348792     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000010
+                   N      -1.4430010939     0.0274543357     0.0000000055
+                   H      -0.6371484821    -0.7497769124     0.0000000020
+                   H      -2.0093636433     0.0331190312    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""  # Near-duplicate of xyz_a.
+        spc = ARCSpecies(label='TS_log', is_ts=True)
+        spc.ts_guesses = [TSGuess(index=2, method='autotst', success=True, xyz=xyz_b),
+                          TSGuess(index=0, method='gcn', success=True, xyz=xyz_a),
+                          TSGuess(index=1, method='kinbot', success=True, xyz=xyz_b),
+                          ]
+        for tsg in spc.ts_guesses:
+            tsg.execution_time = '00:00:01'
+        with self.assertLogs('arc', level='INFO') as captured:
+            spc.cluster_tsgs()
+        message = '\n'.join(captured.output)
+        self.assertIn('Clustered 3 TS guesses for TS_log into 1 unique conformers', message)
+        self.assertIn('absorbed duplicates: 1, 2 into 0', message)
+        self.assertEqual(spc.ts_guesses[0].index, 0)
+        self.assertEqual(spc.ts_guesses[0].cluster, [0, 1, 2])
+
+    def test_cluster_tsgs_accumulates_absorbed_indices_over_passes(self):
+        """cluster_tsgs() runs once per arriving queue TS-guess job, so a survivor's absorbed
+        indices must accumulate rather than reset on every pass."""
+        xyz_a = """N       0.9177905887     0.5194617797     0.0000000000
+                   H       1.8140204898     1.0381941417     0.0000000000
+                   H      -0.4763167868     0.7509348722     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000000
+                   N      -1.4430010939     0.0274543367     0.0000000000
+                   H      -0.6371484821    -0.7497769134     0.0000000000
+                   H      -2.0093636431     0.0331190314    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""
+        xyz_b = """N       0.9177905899     0.5194617794     0.0000000010
+                   H       1.8140204898     1.0381941417     0.0000000055
+                   H      -0.4763167868     0.7509348792     0.0000000000
+                   N       0.9992350860    -0.7048575683     0.0000000010
+                   N      -1.4430010939     0.0274543357     0.0000000055
+                   H      -0.6371484821    -0.7497769124     0.0000000020
+                   H      -2.0093636433     0.0331190312    -0.8327683174
+                   H      -2.0093636431     0.0331190314     0.8327683174"""  # Near-duplicate of xyz_a.
+        spc = ARCSpecies(label='TS_passes', is_ts=True)
+        spc.ts_guesses = [TSGuess(index=0, method='gcn', success=True, xyz=xyz_a),
+                          TSGuess(index=1, method='kinbot', success=True, xyz=xyz_b),
+                          ]
+        for tsg in spc.ts_guesses:
+            tsg.execution_time = '00:00:01'
+        spc.cluster_tsgs()
+        self.assertEqual([tsg.index for tsg in spc.ts_guesses], [0])
+        self.assertEqual(spc.ts_guesses[0].cluster, [0, 1])
+        # A later queue job reports back, and clustering runs again.
+        late = TSGuess(index=spc.next_ts_guess_index(), method='orca_neb', success=True, xyz=xyz_b)
+        late.execution_time = '00:00:01'
+        self.assertEqual(late.index, 2)
+        spc.ts_guesses.append(late)
+        spc.cluster_tsgs()
+        self.assertEqual([tsg.index for tsg in spc.ts_guesses], [0])
+        self.assertEqual(spc.ts_guesses[0].cluster, [0, 1, 2])
+
     def test_cluster_tsgs_with_coordinate_less_guesses(self):
         """Clustering must tolerate coordinate-less TS guesses (e.g. failed kinbot/queue guesses
         whose job produced no parseable geometry). Reaction_08 benchmark crash: two such guesses
@@ -3488,6 +4176,10 @@ H       1.11582953    0.94384729   -0.10134685"""
         # No coordinate-less guess was added as a successful clusterable guess.
         self.assertTrue(all(tsg.get_xyz() is not None or not tsg.success for tsg in spc.ts_guesses))
         self.assertFalse(any(tsg.success and tsg.get_xyz() is None for tsg in spc.ts_guesses))
+        orca_neb_guesses = [tsg for tsg in spc.ts_guesses if tsg.method == 'orca_neb']
+        self.assertEqual(len(orca_neb_guesses), 1)
+        self.assertIs(orca_neb_guesses[0].success, False)
+        self.assertIsNone(orca_neb_guesses[0].get_xyz())
 
     def test_process_completed_tsg_queue_jobs_killed_orca_neb(self):
         """Pre-NEB kills fail; post-NEB kills retain a usable guess and the interruption cause."""
@@ -3833,6 +4525,33 @@ H       1.11582953    0.94384729   -0.10134685"""
         mol = Molecule().from_adjacency_list(adj_list)
         self.assertTrue(are_coords_compliant_with_graph(xyz=xyz_non_split, mol=mol))
         self.assertFalse(are_coords_compliant_with_graph(xyz=xyz_split, mol=mol))
+
+    def test_original_label_survives_a_round_trip_through_as_dict(self):
+        """Test that a restored, already sanitized label does not erase the original label"""
+        spc = ARCSpecies(label='rxn_30_CC(C)C=O', smiles='CC(C)C=O')
+        self.assertEqual(spc.label, 'rxn_30_CC[C]C=O')
+        self.assertEqual(spc.original_label, 'rxn_30_CC(C)C=O')
+        species_dict = spc.as_dict()
+        self.assertEqual(species_dict['label'], 'rxn_30_CC[C]C=O')
+        self.assertEqual(species_dict['original_label'], 'rxn_30_CC(C)C=O')
+        restored = ARCSpecies(species_dict=species_dict)
+        self.assertEqual(restored.label, 'rxn_30_CC[C]C=O')
+        self.assertEqual(restored.original_label, 'rxn_30_CC(C)C=O')
+        again = ARCSpecies(species_dict=restored.as_dict())
+        self.assertEqual(again.original_label, 'rxn_30_CC(C)C=O')
+
+    def test_original_label_of_a_clean_label_stays_none(self):
+        """Test that a species whose label needs no sanitizing has no original label, also after a restart"""
+        spc = ARCSpecies(label='isobutanal', smiles='CC(C)C=O')
+        self.assertIsNone(spc.original_label)
+        self.assertNotIn('original_label', spc.as_dict())
+        self.assertIsNone(ARCSpecies(species_dict=spc.as_dict()).original_label)
+
+    def test_a_label_that_needs_sanitizing_in_a_restart_dict_sets_the_original_label(self):
+        """Test that a dict holding an unsanitized label and no original label records the label it was given"""
+        restored = ARCSpecies(species_dict={'label': 'C#N', 'smiles': 'C#N'})
+        self.assertEqual(restored.label, 'CtN')
+        self.assertEqual(restored.original_label, 'C#N')
 
     def test_check_label(self):
         """Test the species check_label() method"""
@@ -4272,6 +4991,22 @@ H      -1.47626400   -0.10694600   -1.88883800"""
                          }
         self.assertEqual(representation, expected_repr)
 
+
+    def test_mol_from_xyz_failed_perception_is_a_warning(self):
+        """Test that a failed 2D graph perception is reported as a recoverable warning, not as an error."""
+        spc = ARCSpecies(label='IRC_TS0_1', smiles='CO')
+        xyz = spc.get_xyz()
+        spc.mol = None
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz', return_value=None):
+            with self.assertLogs('arc', level='WARNING') as cm:
+                spc.mol_from_xyz(xyz=xyz, get_cheap=False)
+        self.assertTrue(all(record.levelname == 'WARNING' for record in cm.records))
+        message = '\n'.join(cm.output)
+        self.assertIn('IRC_TS0_1', message)
+        self.assertIn('Could not perceive a 2D graph', message)
+        self.assertIn('may still succeed', message)
+        self.assertIsNone(spc.mol)
+
     @classmethod
     def tearDownClass(cls):
         """
@@ -4471,6 +5206,333 @@ H      -1.47626400   -0.10694600   -1.88883800"""
             with self.assertRaises(InputError):
                 lift_legacy_extension_keys({'label': 'H', 'qm_label': 'a', 'extensions': bad})
 
+
+class TestRotorSearch(unittest.TestCase):
+    """Test the rotor search of a species' 2D graph and the bonds that are multiple in its resonance structures."""
+
+    def test_search_rotors_finds_the_rotors_determine_rotors_records(self):
+        """search_rotors() returns what determine_rotors() records, and records nothing itself"""
+        for label, smiles in (('ethanol', 'CCO'), ('allyl', '[CH2]C=C'), ('pentenyl', '[CH2]C=CCC'),
+                              ('N2H3', '[NH]N'), ('water', 'O')):
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                rotors = spc.search_rotors()
+                self.assertEqual(spc.rotors_dict, dict())
+                self.assertEqual(spc.number_of_rotors, 0)
+                spc.determine_rotors()
+                self.assertEqual(list(spc.rotors_dict.values()), rotors)
+                self.assertEqual(spc.number_of_rotors, len(rotors))
+
+    def test_search_rotors_searches_every_localized_structure(self):
+        """Pent-2-enyl: the rotor about the bond that is double in its first structure is found in its second"""
+        spc = ARCSpecies(label='pentenyl', smiles='[CH2]C=CCC')
+        self.assertEqual(len(spc.mol_list), 2)
+        self.assertEqual([rotor['pivots'] for rotor in spc.search_rotors()], [[1, 2], [3, 4], [4, 5], [2, 3]])
+
+    def test_search_rotors_without_a_graph(self):
+        """No 2D graph, nothing to search"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.mol, spc.mol_list = None, None
+        self.assertIsNone(spc.search_rotors())
+
+    def test_a_species_marked_to_skip_rotor_scans_keeps_its_mark_and_its_graph_is_searched(self):
+        """determine_rotors() leaves a None rotors_dict alone; search_rotors() still searches the graph"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.rotors_dict = None
+        spc.determine_rotors()
+        self.assertIsNone(spc.rotors_dict)
+        self.assertEqual(len(spc.search_rotors()), 2)
+
+    def test_resonance_multiple_bonds(self):
+        """The bonds whose order exceeds 1 in some resonance structure, isomorphic structures included"""
+        expected = {'ethane': ('CC', set()),
+                    'butadiene': ('C=CC=C', {(1, 2), (3, 4)}),
+                    'allyl': ('[CH2]C=C', {(1, 2), (2, 3)}),
+                    'vinoxy': ('[CH2]C=O', {(1, 2), (2, 3)}),
+                    'methyl': ('[CH3]', set())}
+        for label, (smiles, bonds) in expected.items():
+            with self.subTest(label=label):
+                self.assertEqual(ARCSpecies(label=label, smiles=smiles).get_resonance_multiple_bonds(), bonds)
+
+    def test_resonance_multiple_bonds_of_benzyl_include_its_exocyclic_bond(self):
+        """Benzyl's ring-CH2 bond is double in the structures with the radical on the ring"""
+        spc = ARCSpecies(label='benzyl', smiles='[CH2]c1ccccc1')
+        self.assertIn((1, 2), spc.get_resonance_multiple_bonds())
+
+    def test_resonance_multiple_bonds_are_unknown_without_resonance_structures(self):
+        """A TS and a species without a graph"""
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=ARCSpecies(label='x', smiles='C=C').get_xyz())
+        self.assertIsNotNone(ts.mol)
+        self.assertIsNone(ts.get_resonance_multiple_bonds())
+        no_graph = ARCSpecies(label='ethanol', smiles='CCO')
+        no_graph.mol = None
+        self.assertIsNone(no_graph.get_resonance_multiple_bonds())
+
+    def test_resonance_multiple_bonds_of_an_ion_are_unknown(self):
+        """Ions have no answer; a zwitterion, with a zero net charge, has one"""
+        for label, smiles in (('allyl_cation', '[CH2+]C=C'), ('benzyl_anion', '[CH2-]c1ccccc1'),
+                              ('acetaldehyde_enolate', '[CH2-]C=O')):
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                self.assertNotEqual(spc.charge, 0)
+                self.assertIsNone(spc.get_resonance_multiple_bonds())
+        glycine = ARCSpecies(label='glycine_zwitterion', smiles='[NH3+]CC(=O)[O-]')
+        self.assertEqual(glycine.charge, 0)
+        self.assertEqual(glycine.get_resonance_multiple_bonds(), {(3, 4), (3, 5)})
+
+    def test_has_net_charge(self):
+        """By the charge, or by the graph"""
+        for label, smiles, charged in (('hydroxide', '[OH-]', True), ('ammonium', '[NH4+]', True),
+                                       ('glycine_zwitterion', '[NH3+]CC(=O)[O-]', False), ('water', 'O', False)):
+            with self.subTest(label=label):
+                self.assertIs(ARCSpecies(label=label, smiles=smiles).has_net_charge(), charged)
+        water = ARCSpecies(label='water', smiles='O')
+        water.charge = -1
+        self.assertIs(water.has_net_charge(), True)
+        no_graph = ARCSpecies(label='water', smiles='O')
+        no_graph.mol = None
+        self.assertIs(no_graph.has_net_charge(), False)
+
+    def test_resonance_multiple_bonds_of_an_ion_whose_charge_was_given_are_unknown(self):
+        """A charge given for a neutral graph"""
+        spc = ARCSpecies(label='butadiene', smiles='C=CC=C')
+        spc.charge = 1
+        self.assertIsNone(spc.get_resonance_multiple_bonds())
+
+    def test_resonance_multiple_bonds_are_unknown_when_generation_fails(self):
+        """No resonance structures, no answer"""
+        spc = ARCSpecies(label='butadiene', smiles='C=CC=C')
+        with unittest.mock.patch('arc.species.species.generate_resonance_structures_safely', return_value=None):
+            self.assertIsNone(spc.get_resonance_multiple_bonds())
+
+    def test_determine_rotors_records_these_rotors(self):
+        """The pivots, top and scan of the rotors determine_rotors() records, in order"""
+        expected = {
+            'ethane': ('CC', dict(), [([1, 2], [1, 3, 4, 5], [3, 1, 2, 6])]),
+            'pentenyl': ('[CH2]C=CCC', dict(), [([1, 2], [1, 6, 7], [6, 1, 2, 3]),
+                                                ([3, 4], [3, 9, 2, 8, 1, 6, 7], [2, 3, 4, 5]),
+                                                ([4, 5], [5, 12, 13, 14], [3, 4, 5, 12]),
+                                                ([2, 3], [2, 8, 1, 6, 7], [1, 2, 3, 4])]),
+            'ethanol_brute_force': ('CCO', {'directed_rotors': {'brute_force_sp': [['all']]}},
+                                    [([[1, 2], [2, 3]], [[1, 4, 5, 6], [3, 9]], [[4, 1, 2, 3], [1, 2, 3, 9]])]),
+        }
+        for label, (smiles, kwargs, rotors) in expected.items():
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles, **kwargs)
+                spc.determine_rotors()
+                self.assertEqual([(rotor['pivots'], rotor['top'], rotor['scan']) for rotor in spc.rotors_dict.values()],
+                                 rotors)
+
+
+class TestConformerProvenance(unittest.TestCase):
+    """Test the per-conformer level and energy-source records that stay in lockstep with ``conformers``."""
+
+    def test_force_field_conformers_are_recorded_as_never_optimized_force_field_energies(self):
+        """Test that generate_conformers() records null levels and the kcal/mol force-field kind"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=3)
+        self.assertGreater(len(spc.conformers), 1)
+        self.assertEqual(spc.conformer_levels, [None] * len(spc.conformers))
+        self.assertEqual(spc.conformer_energy_sources,
+                         [{'kind': 'force_field_kcal_mol', 'level': None, 'force_field': 'MMFF94s (rdkit)'}]
+                         * len(spc.conformers))
+
+    def test_a_force_field_energy_in_an_unknown_unit_is_named_without_a_kind(self):
+        """Test that an energy that is not known to be kcal/mol records the force field but no kind"""
+        confs = [{'xyz': ARCSpecies(label='ethanol', smiles='CCO').get_xyz(), 'FF energy': 1.0,
+                  'force_field': 'UFF (openbabel)', 'force_field_unit': 'kJ/mol'}]
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        with unittest.mock.patch('arc.species.species.conformers.generate_conformers', return_value=confs):
+            spc.generate_conformers(n_confs=1)
+        self.assertEqual(spc.conformer_energy_sources, [{'kind': None, 'level': None,
+                                                         'force_field': 'UFF (openbabel)'}])
+
+    def test_placeholder_conformer_energies_have_no_recorded_source(self):
+        """Test that the cheat sheet, monoatomic and diatomic conformers, whose 0 is no force-field energy, have none"""
+        for label, smiles in (('H2', '[H][H]'), ('CH2', '[CH2]'), ('C2H3', '[CH]=C'), ('H', '[H]'), ('OH', '[OH]')):
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                spc.generate_conformers(n_confs=1)
+                self.assertEqual(len(spc.conformers), 1)
+                self.assertEqual(spc.conformer_energy_sources, [None])
+
+    def test_conformers_added_after_others_keep_the_lists_in_lockstep(self):
+        """Test that a second generation appends records for the appended conformers only"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=2)
+        spc.record_conformer_geometry_level(0, Level(method='b3lyp', basis='6-31g'))
+        n_before = len(spc.conformers)
+        spc.generate_conformers(n_confs=2)
+        self.assertEqual(len(spc.conformer_levels), len(spc.conformers))
+        self.assertEqual(len(spc.conformer_energy_sources), len(spc.conformers))
+        self.assertEqual(spc.conformer_levels[0]['method'], 'b3lyp')
+        self.assertGreater(len(spc.conformers), n_before)
+        self.assertTrue(all(level is None for level in spc.conformer_levels[n_before:]))
+
+    def test_user_supplied_conformers_have_no_recorded_provenance(self):
+        """Test that xyz given by the user carry null levels and energies of unknown origin"""
+        xyz = ARCSpecies(label='ethanol', smiles='CCO').get_xyz()
+        spc = ARCSpecies(label='ethanol', smiles='CCO', xyz=[xyz, xyz])
+        self.assertEqual(len(spc.conformers), 2)
+        self.assertEqual(spc.conformer_levels, [None, None])
+        self.assertEqual(spc.conformer_energy_sources, [None, None])
+
+    def test_recording_is_ignored_for_an_index_without_a_conformer(self):
+        """Test that an out of range index changes nothing and does not raise"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=2)
+        levels, sources = list(spc.conformer_levels), list(spc.conformer_energy_sources)
+        spc.record_conformer_geometry_level(len(spc.conformers), Level(method='b3lyp', basis='6-31g'))
+        spc.record_conformer_energy_source(len(spc.conformers), 'electronic_kj_mol')
+        self.assertEqual(spc.conformer_levels, levels)
+        self.assertEqual(spc.conformer_energy_sources, sources)
+
+    def test_sync_fits_the_lists_to_the_conformers(self):
+        """Test that sync_conformer_provenance() pads short lists with None and drops surplus entries"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        xyz = spc.get_xyz()
+        spc.conformers = [xyz, xyz, xyz]
+        spc.conformer_levels = [{'method': 'b3lyp'}]
+        spc.conformer_energy_sources = [None] * 5
+        spc.sync_conformer_provenance()
+        self.assertEqual(spc.conformer_levels, [{'method': 'b3lyp'}, None, None])
+        self.assertEqual(spc.conformer_energy_sources, [None, None, None])
+
+    def test_as_dict_round_trips_the_records_and_an_old_dict_loads_as_nulls(self):
+        """Test the restart round trip, and that a dict without the new keys gets null lists of the right length"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=2)
+        spc.record_conformer_geometry_level(1, Level(method='b3lyp', basis='6-31g'))
+        spc.record_conformer_energy_source(1, 'electronic_kj_mol', Level(method='b3lyp', basis='6-31g'))
+        restored = ARCSpecies(species_dict=spc.as_dict())
+        self.assertEqual(restored.conformer_levels, spc.conformer_levels)
+        self.assertEqual(restored.conformer_energy_sources, spc.conformer_energy_sources)
+        old = spc.as_dict()
+        del old['conformer_levels']
+        del old['conformer_energy_sources']
+        self.assertEqual(ARCSpecies(species_dict=old).conformer_levels, [None] * len(spc.conformers))
+
+    def test_the_conformer_log_is_recorded_with_the_level_and_stays_in_lockstep(self):
+        """Test that a log is recorded beside the level, padded for old restarts, and dropped by a reset"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=3)
+        self.assertEqual(spc.conformer_logs, [None] * len(spc.conformers))
+        spc.record_conformer_geometry_level(1, Level(method='b3lyp', basis='6-31g'),
+                                            log_path='/runs/conf_opt_1/output.out')
+        self.assertEqual(spc.conformer_logs[1], '/runs/conf_opt_1/output.out')
+        self.assertIsNone(spc.conformer_logs[0])
+        spc.record_conformer_geometry_level(0, None)
+        self.assertIsNone(spc.conformer_logs[0])
+        restored = ARCSpecies(species_dict=spc.as_dict())
+        self.assertEqual(restored.conformer_logs, spc.conformer_logs)
+        old = spc.as_dict()
+        del old['conformer_logs']
+        self.assertEqual(ARCSpecies(species_dict=old).conformer_logs, [None] * len(spc.conformers))
+        n_before = len(spc.conformers)
+        spc.generate_conformers(n_confs=2)
+        self.assertEqual(len(spc.conformer_logs), len(spc.conformers))
+        self.assertGreater(len(spc.conformers), n_before)
+        self.assertEqual(spc.conformer_logs[1], '/runs/conf_opt_1/output.out')
+        spc.reset_conformer_provenance()
+        self.assertEqual(spc.conformer_logs, [None] * len(spc.conformers))
+
+    def test_the_conformer_input_options_are_recorded_and_stay_in_lockstep(self):
+        """Test that each conformer's geometry and energy options are recorded, survive a restart and keep lockstep"""
+        opt = '#P opt=(calcfc) wb97xd/def2svp IOp(2/9=2000)'
+        sp = '!uKS wb97x-d3 def2-tzvp tightscf\n!sp\n%scf\nMaxIter 999\nend'
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=3)
+        self.assertEqual(spc.conformer_input_options, [None] * len(spc.conformers))
+        level = Level(method='wb97xd', basis='def2svp')
+        spc.record_conformer_geometry_level(1, level, log_path='/runs/conf_opt_1/output.out', input_options=opt)
+        spc.record_conformer_energy_source(1, 'electronic_kj_mol', Level(method='wb97x-d3', basis='def2-tzvp'),
+                                           input_options=sp)
+        self.assertEqual(spc.conformer_input_options[1], opt)
+        self.assertEqual(spc.conformer_energy_sources[1]['input_options'], sp)
+        spc.record_conformer_geometry_level(2, level, input_options='')
+        spc.record_conformer_energy_source(2, 'electronic_kj_mol', level)
+        self.assertIsNone(spc.conformer_input_options[2])
+        self.assertNotIn('input_options', spc.conformer_energy_sources[2])
+        spc.record_conformer_geometry_level(len(spc.conformers), level, input_options=opt)
+        self.assertEqual(len(spc.conformer_input_options), len(spc.conformers))
+        restored = ARCSpecies(species_dict=spc.as_dict())
+        self.assertEqual(restored.conformer_input_options, spc.conformer_input_options)
+        self.assertEqual(restored.conformer_energy_sources[1]['input_options'], sp)
+        old = spc.as_dict()
+        del old['conformer_input_options']
+        self.assertEqual(ARCSpecies(species_dict=old).conformer_input_options, [None] * len(spc.conformers))
+        n_before = len(spc.conformers)
+        spc.generate_conformers(n_confs=2)
+        self.assertGreater(len(spc.conformers), n_before)
+        self.assertEqual(len(spc.conformer_input_options), len(spc.conformers))
+        self.assertEqual(spc.conformer_input_options[1], opt)
+        spc.conformers = spc.conformers[:2]
+        spc.sync_conformer_provenance()
+        self.assertEqual(spc.conformer_input_options, [None, opt])
+        spc.reset_conformer_provenance()
+        self.assertEqual(spc.conformer_input_options, [None] * len(spc.conformers))
+
+    def test_the_conformer_arc_releases_are_recorded_and_stay_in_lockstep(self):
+        """Test that the ARC that ran each conformer's optimization survives a restart, and an old dict has none"""
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'a' * 40}
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=3)
+        n_confs = len(spc.conformers)
+        spc.record_conformer_geometry_level(1, Level(method='wb97xd', basis='def2svp'), arc_release=release)
+        self.assertEqual(spc.conformer_arc_releases, [None, release] + [None] * (n_confs - 2))
+        restart = spc.as_dict()
+        self.assertEqual(ARCSpecies(species_dict=restart).conformer_arc_releases, spc.conformer_arc_releases)
+        del restart['conformer_arc_releases']
+        self.assertEqual(ARCSpecies(species_dict=restart).conformer_arc_releases, [None] * n_confs)
+        spc.generate_conformers(n_confs=2)
+        self.assertEqual(len(spc.conformer_arc_releases), len(spc.conformers))
+        spc.record_conformer_geometry_level(1, Level(method='wb97xd', basis='def2svp'))
+        self.assertIsNone(spc.conformer_arc_releases[1])
+        spc.record_conformer_geometry_level(1, Level(method='wb97xd', basis='def2svp'), arc_release=release)
+        spc.reset_conformer_provenance()
+        self.assertEqual(spc.conformer_arc_releases, [None] * len(spc.conformers))
+
+    def test_the_e0_switches_and_arkane_rotor_modes_round_trip_and_default_to_null(self):
+        """Test that the record of the Arkane run that wrote e0 survives a restart, and an old dict has none"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        self.assertIsNone(spc.e0_atom_corrections_applied)
+        self.assertIsNone(spc.e0_bond_corrections_applied)
+        self.assertIsNone(spc.arkane_rotor_modes)
+        self.assertNotIn('arkane_rotor_modes', spc.as_dict())
+        self.assertIsNone(spc.e0_aec_yml_sha256)
+        self.assertNotIn('e0_aec_yml_sha256', spc.as_dict())
+        spc.e0, spc.e0_atom_corrections_applied, spc.e0_bond_corrections_applied = -100.0, True, False
+        spc.e0_aec_yml_sha256 = 'a' * 64
+        spc.arkane_rotor_modes = ['HinderedRotor', 'FreeRotor']
+        restored = ARCSpecies(species_dict=spc.as_dict())
+        self.assertEqual(restored.e0_aec_yml_sha256, 'a' * 64)
+        self.assertIs(restored.e0_atom_corrections_applied, True)
+        self.assertIs(restored.e0_bond_corrections_applied, False)
+        self.assertEqual(restored.arkane_rotor_modes, ['HinderedRotor', 'FreeRotor'])
+        spc.arkane_rotor_modes = []
+        self.assertEqual(ARCSpecies(species_dict=spc.as_dict()).arkane_rotor_modes, [])
+
+    def test_copy_e0_from_takes_the_switches_with_the_value_and_only_when_there_is_none(self):
+        """Test that copy_e0_from() brings the switches of the run along and never replaces an existing e0"""
+        source = ARCSpecies(label='a', smiles='CCO')
+        source.e0, source.e0_atom_corrections_applied, source.e0_bond_corrections_applied = -50.0, True, False
+        source.e0_aec_yml_sha256 = 'a' * 64
+        target = ARCSpecies(label='a', smiles='CCO')
+        target.copy_e0_from(source)
+        self.assertEqual((target.e0, target.e0_atom_corrections_applied, target.e0_bond_corrections_applied,
+                          target.e0_aec_yml_sha256), (-50.0, True, False, 'a' * 64))
+        other = ARCSpecies(label='a', smiles='CCO')
+        other.e0, other.e0_atom_corrections_applied, other.e0_bond_corrections_applied = -70.0, False, False
+        other.e0_aec_yml_sha256 = 'b' * 64
+        target.copy_e0_from(other)
+        self.assertEqual((target.e0, target.e0_atom_corrections_applied, target.e0_bond_corrections_applied,
+                          target.e0_aec_yml_sha256), (-50.0, True, False, 'a' * 64))
+        zero = ARCSpecies(label='a', smiles='CCO')
+        zero.e0 = 0.0
+        zero.copy_e0_from(source)
+        self.assertEqual((zero.e0, zero.e0_atom_corrections_applied, zero.e0_aec_yml_sha256), (0.0, None, None))
+
+
 class TestTSGuess(unittest.TestCase):
     """
     Contains unit tests for the TSGuess class
@@ -4538,6 +5600,54 @@ class TestTSGuess(unittest.TestCase):
         ts_dict_for_report = self.tsg1.as_dict(for_report=True)
         self.assertEqual(list(ts_dict_for_report.keys()), ['method', 'method_sources', 'method_index', 'success', 'index',
                                                            'conformer_index', 'initial_xyz', 'opt_xyz'])
+
+    def test_level_round_trip(self):
+        """Test that the TSGuess.level attribute survives an as_dict()/from_dict() round trip"""
+        level = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'orca'}
+        tsg = TSGuess(method='orca_neb', success=True, level=level)
+        tsg_dict = tsg.as_dict()
+        self.assertEqual(tsg_dict['level'], level)
+        tsg_restored = TSGuess(ts_dict=tsg_dict)
+        self.assertEqual(tsg_restored.level, level)
+        # A guess without a level round-trips to None and omits the key.
+        tsg_no_level = TSGuess(method='gcn', success=True)
+        self.assertIsNone(tsg_no_level.level)
+        tsg_no_level_dict = tsg_no_level.as_dict()
+        self.assertNotIn('level', tsg_no_level_dict)
+        self.assertIsNone(TSGuess(ts_dict=tsg_no_level_dict).level)
+
+    def test_execution_time_survives_the_dict_round_trip(self):
+        """Test that a non-zero execution time is not zeroed by an as_dict()/from_dict() restart round trip"""
+        for execution_time in [datetime.timedelta(seconds=3, microseconds=420000),
+                               datetime.timedelta(days=2, hours=3),
+                               datetime.timedelta(0),
+                               ]:
+            tsg = TSGuess(method='KinBot', family='H_Abstraction', xyz=self.xyz_3, success=True)
+            tsg.execution_time = execution_time
+            tsg_dict = tsg.as_dict()
+            self.assertEqual(tsg_dict['execution_time'], str(execution_time))
+            restored = TSGuess(ts_dict=tsg_dict)
+            self.assertEqual(restored.execution_time, execution_time,
+                             msg=f'execution time {str(execution_time)!r} was not preserved by the round trip')
+
+    def test_a_user_guess_execution_time_is_overwritten_without_being_parsed(self):
+        """Test that restoring a user guess does not warn about an execution time it then discards"""
+        restart_path = os.path.join(ARC_PATH, 'arc', 'testing', 'restart', '2_restart_rate', 'restart.yml')
+        ts_dicts = [ts_dict for spc_dict in read_yaml_file(restart_path)['species']
+                    for ts_dict in spc_dict.get('ts_guesses') or list()]
+        self.assertTrue(any(ts_dict.get('execution_time') == '0' for ts_dict in ts_dicts),
+                        msg='the fixture no longer holds an unparseable execution time, so this test is vacuous')
+        with self.assertNoLogs('arc', level='WARNING'):
+            restored = [TSGuess(ts_dict=ts_dict) for ts_dict in ts_dicts]
+        for tsg in restored:
+            self.assertIn('user guess', tsg.method)
+            self.assertEqual(tsg.execution_time, datetime.timedelta(0))
+
+    def test_an_unparseable_execution_time_still_warns_when_it_is_kept(self):
+        """Test that an unparseable execution time of a guess that keeps it is still reported"""
+        with self.assertLogs('arc', level='WARNING'):
+            tsg = TSGuess(ts_dict={'method': 'kinbot', 'execution_time': '0', 'initial_xyz': self.xyz_3})
+        self.assertIsNone(tsg.execution_time)
 
     def test_process_xyz(self):
         """Test the process_xyz() method"""

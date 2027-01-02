@@ -8,6 +8,7 @@ VERSION is the full ARC version, using `semantic versioning <https://semver.org/
 
 import ast
 import datetime
+import functools
 import logging
 import math
 import os
@@ -22,8 +23,9 @@ import uuid
 import warnings
 import yaml
 from collections import Counter, deque
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
@@ -35,6 +37,7 @@ from arc.settings import external_paths
 
 if TYPE_CHECKING:
     from arc.molecule.molecule import Atom, Molecule
+    from arc.species.species import ARCSpecies
 
 logger = logging.getLogger('arc')
 logging.getLogger('matplotlib.font_manager').disabled = True
@@ -48,6 +51,7 @@ except ImportError:
 # Absolute path to the ARC folder.
 ARC_PATH = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 ARC_TESTING_PATH = os.path.join(ARC_PATH, 'arc', 'testing')
+ARC_RELEASE_FILENAME = 'arc_release.yml'
 
 VERSION = '1.1.0'
 
@@ -57,6 +61,9 @@ ARC_INPUT_SCHEMA_VERSION = 1
 
 R = 8.31446261815324  # J/(mol*K)
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
+MEMORY_GB_TO_MIB = 1024
+DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
+CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 FULL_CIRCLE = 360.0
 HALF_CIRCLE = 180.0
 
@@ -162,7 +169,7 @@ def check_ess_settings(ess_settings: dict | None = None,
                                 f'strings. Got: {server_list} which is a {type(server_list)}')
     # run checks:
     for ess, server_list in settings_dict.items():
-        if ess.lower() not in supported_ess + ['gcn', 'goflow', 'heuristics', 'autotst', 'kinbot', 'rits', 'xtb_gsm', 'orca_neb']:
+        if ess.lower() not in supported_ess + ['gcn', 'goflow', 'heuristics', 'autotst', 'kinbot', 'rits', 'xtb_gsm', 'orca_neb', 'qst2']:
             raise SettingsError(f'Recognized ESS software are {supported_ess}. Got: {ess}')
         for server in server_list:
             if not isinstance(server, bool) and server.lower() not in [s.lower() for s in servers.keys()]:
@@ -289,6 +296,44 @@ def get_logger():
     return logger
 
 
+@contextmanager
+def route_logger_to_arc_log(name: str,
+                            level: int = logging.INFO,
+                            ) -> Iterator[None]:
+    """
+    Write another package's log records through ARC's handlers while the block runs.
+
+    Inside the block, records at ``level`` and above from the logger called ``name``, and from its
+    child loggers, are handled by the handlers attached to ARC's logger (the console and ``arc.log``
+    once ``initialize_log`` has run), in ARC's format. Each handler's own level still applies. The
+    named logger does not propagate for the duration, so its records are not also handled by the root
+    logger's handlers or by Python's last-resort stderr handler. On exit, including when the block
+    raises, the named logger's handlers, level and propagation are restored. When ARC's logger holds no
+    handler that the named logger lacks, the named logger is left untouched.
+
+    Args:
+        name (str): The name of the logger whose records are routed.
+        level (int, optional): The lowest level routed.
+    """
+    target = logging.getLogger(name)
+    added = [handler for handler in logger.handlers if handler not in target.handlers]
+    if not added:
+        yield
+        return
+    saved_level, saved_propagate = target.level, target.propagate
+    for handler in added:
+        target.addHandler(handler)
+    target.setLevel(level)
+    target.propagate = False
+    try:
+        yield
+    finally:
+        for handler in added:
+            target.removeHandler(handler)
+        target.setLevel(saved_level)
+        target.propagate = saved_propagate
+
+
 def get_memory_headroom_fraction(ess_trsh_methods: list[str] | None) -> float:
     """
     Determine the Gaussian %mem headroom fraction to use from accumulated ess_trsh_methods markers.
@@ -308,6 +353,24 @@ def get_memory_headroom_fraction(ess_trsh_methods: list[str] | None) -> float:
             except ValueError:
                 continue
     return min(fractions) if fractions else settings['gaussian_memory_headroom_fractions'][0]
+
+
+def submit_script_memory_mib(job_memory_gb: float, capped: bool = False) -> int:
+    """
+    Compute the total memory requested in a job submit script, in MiB.
+
+    The job memory is converted from GB to MiB and multiplied by an overhead factor, which is smaller when the job
+    memory was capped at the server's node memory.
+
+    Args:
+        job_memory_gb (float): The job memory in GB.
+        capped (bool, optional): Whether the job memory was capped at the server's node memory allocation.
+
+    Returns:
+        int: The submit-script memory in MiB, rounded up.
+    """
+    overhead = CAPPED_JOB_MEMORY_OVERHEAD if capped else DEFAULT_JOB_MEMORY_OVERHEAD
+    return math.ceil(job_memory_gb * MEMORY_GB_TO_MIB * overhead)
 
 
 def log_header(project: str,
@@ -335,7 +398,7 @@ def log_header(project: str,
     paths_dict = {'ARC': ARC_PATH}
     for repo, path in paths_dict.items():
         # Extract HEAD git commit.
-        head, date = get_git_commit(path)
+        head, date = get_arc_git_head()
         branch_name = get_git_branch(path)
         if head != '' and date != '':
             logger.log(level, f'The current git HEAD for {repo} is:')
@@ -363,6 +426,66 @@ def log_footer(execution_time: str,
     logger.log(level, f'ARC execution terminated on {time.asctime()}')
 
 
+def format_table(headers: Sequence[str | Sequence[str]],
+                 rows: Sequence[Sequence[str]],
+                 alignments: str | None = None,
+                 separator: str = '  ',
+                 rule_char: str = '-',
+                 ) -> list[str]:
+    """
+    Format a table as a list of lines with aligned columns.
+
+    Each column is exactly as wide as its widest entry, considering both its header and its cells.
+    Widths are counted in characters, so the columns line up for single-width text.
+    A header may be given as a sequence of strings to render it on several lines, e.g., a title
+    line and a units line; shorter headers are padded with blank lines at the bottom, placing every
+    header's first string on the first line. Trailing whitespace is stripped from every line.
+
+    Args:
+        headers (Sequence[str | Sequence[str]]): The column headers, each a string,
+                                                 or a sequence of strings for a multi-line header.
+        rows (Sequence[Sequence[str]]): The table rows, each a sequence of one cell string per column.
+        alignments (str, optional): One alignment character ('<', '>' or '^') per column.
+                                    Columns are left-aligned if not given.
+        separator (str, optional): The string separating two adjacent columns.
+        rule_char (str, optional): The character to draw the rule under the header with,
+                                   an empty string to omit the rule.
+
+    Returns: list[str]
+        The rendered lines: the header line(s), a rule, and one line per row.
+
+    Raises:
+        InputError: If a row, or the alignments, does not have exactly one entry per column,
+                    if an alignment character is not one of '<', '>' and '^',
+                    or if a cell is not a string.
+    """
+    headers = [(header,) if isinstance(header, str) else tuple(header) for header in headers]
+    alignments = alignments if alignments is not None else '<' * len(headers)
+    if len(alignments) != len(headers):
+        raise InputError(f'Expected {len(headers)} alignment characters, got {len(alignments)}: {alignments}')
+    if any(alignment not in '<>^' for alignment in alignments):
+        raise InputError(f'Alignment characters must each be one of "<", ">" and "^", got {alignments}')
+    for row in rows:
+        if len(row) != len(headers):
+            raise InputError(f'Expected {len(headers)} cells per row, got {len(row)}: {row}')
+        if any(not isinstance(cell, str) for cell in row):
+            raise InputError(f'Table cells must be strings, got {row}')
+    header_height = max((len(header) for header in headers), default=0)
+    headers = [header + ('',) * (header_height - len(header)) for header in headers]
+    widths = [max([len(line) for line in header] + [len(row[i]) for row in rows] + [0])
+              for i, header in enumerate(headers)]
+
+    def render(cells: Sequence[str]) -> str:
+        """Render one line of cells, padded to the column widths and stripped of trailing space."""
+        return separator.join(f'{cell:{alignment}{width}}'
+                              for cell, alignment, width in zip(cells, alignments, widths)).rstrip()
+
+    lines = [render([header[i] for header in headers]) for i in range(header_height)]
+    if rule_char:
+        lines.append(render([rule_char * width for width in widths]))
+    return lines + [render(row) for row in rows]
+
+
 def get_git_commit(path: str | None = None) -> tuple[str, str]:
     """
     Get the recent git commit to be logged.
@@ -385,6 +508,58 @@ def get_git_commit(path: str | None = None) -> tuple[str, str]:
         except (subprocess.CalledProcessError, OSError):
             return head, date
     return head, date
+
+
+@functools.lru_cache(maxsize=1)
+def get_arc_git_head() -> tuple[str, str]:
+    """
+    Get the git HEAD of the ARC checkout as it was when this process first asked for it.
+
+    The ARC log header asks for it at start-up, so a checkout that is updated while ARC runs does not change it.
+
+    Returns: tuple
+        The git HEAD commit hash and the git HEAD commit date, each as a string, empty if they cannot be determined.
+    """
+    return get_git_commit(ARC_PATH)
+
+
+def get_arc_release() -> dict[str, str | None]:
+    """
+    Get the version and the git commit of the ARC that is running, see :func:`get_arc_git_head`.
+
+    Returns: dict
+        ``{'arc_version': <version>, 'arc_git_commit': <commit hash, or None if it cannot be determined>}``.
+    """
+    return {'arc_version': VERSION, 'arc_git_commit': get_arc_git_head()[0] or None}
+
+
+def read_arc_release(log_path: str | None) -> dict[str, str | None] | None:
+    """
+    Read which ARC ran the job that wrote a log, as recorded in the job's folder (``ARC_RELEASE_FILENAME``).
+
+    Args:
+        log_path (str, optional): The path of a log in the job's folder.
+
+    Returns: dict | None
+        The ``arc_version`` and ``arc_git_commit`` of that ARC, or ``None`` if the folder holds no readable record,
+        e.g., because an ARC that did not write one ran the job, if there is no log, or if the log is older than the
+        record: it is then the log of an earlier job in the same folder.
+    """
+    path = os.path.join(os.path.dirname(log_path), ARC_RELEASE_FILENAME) if log_path else None
+    if path is None or not os.path.isfile(path) or not os.path.isfile(log_path):
+        return None
+    try:
+        if os.path.getmtime(log_path) < os.path.getmtime(path):
+            return None
+        content = read_yaml_file(path)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+        logger.warning(f'Could not read the ARC release recorded in {path}: {type(e).__name__}: {e}')
+        return None
+    if not isinstance(content, dict):
+        return None
+    release = {key: content.get(key) if isinstance(content.get(key), str) and content[key] else None
+               for key in ('arc_version', 'arc_git_commit')}
+    return release if any(release.values()) else None
 
 
 def get_git_branch(path: str | None = None) -> str:
@@ -638,8 +813,10 @@ def map_saved_species_paths(species: Any, function: Callable[[str], str]) -> Any
         return {key: map_strings(val, function) if key in fields else val for key, val in entry.items()} \
             if isinstance(entry, dict) else entry
 
-    species = apply(species, 'checkfile')
+    species = apply(species, 'checkfile', 'conformer_logs')
     if isinstance(species, dict):
+        if 'nmd_record' in species:
+            species['nmd_record'] = apply(species['nmd_record'], 'freq_log_path')
         if 'derived_stability_verdict' in species:
             species['derived_stability_verdict'] = apply(species['derived_stability_verdict'], 'log')
         if isinstance(guesses := species.get('ts_guesses'), list):
@@ -730,6 +907,35 @@ def count_species_directories(species: list[dict] | None, project_directory: str
     if missing and not counts:
         logger.warning(f'Could not find the files of the old project in {missing}. Leaving their paths as they are.')
     return counts
+
+
+def get_test_project_name(base_name: str) -> str:
+    """
+    Get a project name for a unit test that is unique per pytest-xdist worker.
+
+    Args:
+        base_name (str): The base project name.
+
+    Returns:
+        str: ``base_name`` suffixed by the pytest-xdist worker ID when running under pytest-xdist,
+             otherwise ``base_name`` unchanged.
+    """
+    worker_id = os.environ.get('PYTEST_XDIST_WORKER')
+    return f'{base_name}_{worker_id}' if worker_id else base_name
+
+
+def get_test_project_directory(base_name: str) -> str:
+    """
+    Get a path to a project directory for a unit test that is unique per pytest-xdist worker.
+
+    Args:
+        base_name (str): The base project name.
+
+    Returns:
+        str: The path under ARC's ``Projects`` folder to a directory named ``base_name`` suffixed by the
+             pytest-xdist worker ID when running under pytest-xdist, and named ``base_name`` otherwise.
+    """
+    return os.path.join(ARC_PATH, 'Projects', get_test_project_name(base_name))
 
 
 def delete_check_files(project_directory: str):
@@ -1542,6 +1748,23 @@ def is_str_float(value: str | None) -> bool:
         return False
 
 
+def get_finite_float(value: str | None) -> float | None:
+    """
+    Convert a string to a finite floating number.
+
+    Args:
+        value (str): The string to convert.
+
+    Returns: float | None
+        The number, or ``None`` if the string cannot be converted to a floating number or the number
+        is NaN or infinite.
+    """
+    if not is_str_float(value):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 def is_str_int(value: str | None) -> bool:
     """
     Check whether a string can be converted to an integer.
@@ -1577,6 +1800,43 @@ def clean_text(text: str) -> str:
     return text
 
 
+def join_stream_lines(stream: list | tuple | str | bytes | None) -> str:
+    """
+    Join the content of a standard output or standard error stream into a single line of text.
+    Each line is stripped of surrounding whitespace before being joined by a single space,
+    and the result is stripped as well. Bytes are decoded as UTF-8, undecodable characters
+    are replaced.
+
+    Args:
+        stream (list | tuple | str | bytes | None): The stream content, either as a sequence of lines
+                                                    or as a single string.
+
+    Returns:
+        str: The joined stream content, an empty string if the stream is empty or ``None``.
+    """
+    if stream is None:
+        return ''
+    if isinstance(stream, (list, tuple)):
+        return ' '.join(_decode_stream_line(line) for line in stream).strip()
+    return _decode_stream_line(stream)
+
+
+def _decode_stream_line(line) -> str:
+    """
+    Render a single line of a standard output or standard error stream as stripped text.
+    Bytes are decoded as UTF-8, undecodable characters are replaced.
+
+    Args:
+        line: The line to render.
+
+    Returns:
+        str: The stripped text of the line.
+    """
+    if isinstance(line, (bytes, bytearray)):
+        return line.decode('utf-8', errors='replace').strip()
+    return str(line).strip()
+
+
 def time_lapse(t0) -> str:
     """
     A helper function returning the elapsed time since t0.
@@ -1592,15 +1852,48 @@ def time_lapse(t0) -> str:
     h, m = divmod(m, 60)
     d, h = divmod(h, 24)
     if d > 0:
-        d = str(d) + ' days, '
+        d = f'{d:.0f} days, '
     else:
         d = ''
     return f'{d}{h:02.0f}:{m:02.0f}:{s:02.0f}'
 
 
+def format_duration(duration: 'datetime.timedelta | str | None') -> str:
+    """
+    Format a duration briefly, in the largest unit it fills, e.g. '3.4 s', '47.2 m', '13.1 h', '2.1 d'.
+
+    Seconds ('s') are used below a minute, minutes ('m') below an hour, hours ('h') below a day,
+    and days ('d') beyond that. The value is given to one decimal place and is followed by a space
+    and the symbol of its unit. A duration of exactly zero is reported as '0.0 s'. A negative
+    duration, and a value that cannot be read as a duration, are reported as an empty string.
+
+    A string duration is read by :func:`timedelta_from_str`, so both accept the same grammars.
+    An empty or blank string is treated as an absent duration and is not reported as unreadable.
+
+    Args:
+        duration (datetime.timedelta, str, optional): The duration, either a timedelta object
+                                                      or its ``str()`` representation,
+                                                      e.g. '2 days, 3:04:05.678'.
+
+    Returns: str
+        The brief representation of the duration.
+    """
+    if isinstance(duration, str):
+        duration = timedelta_from_str(duration) if duration.strip() else None
+    if not isinstance(duration, datetime.timedelta) or duration.total_seconds() < 0:
+        return ''
+    seconds = duration.total_seconds()
+    for limit, divisor, unit in ((60, 1, 's'), (60, 60, 'm'), (24, 3600, 'h')):
+        value = seconds / divisor
+        if round(value, 1) < limit:
+            return f'{value:.1f} {unit}'
+    return f'{seconds / 86400:.1f} d'
+
+
 def estimate_orca_mem_cpu_requirement(num_heavy_atoms: int,
                                       server: str = '',
                                       consider_server_limits: bool = False,
+                                      node_memory_gb: float | None = None,
                                       ) -> tuple[int, float]:
     """
     Estimates memory and cpu requirements for an Orca job.
@@ -1609,6 +1902,10 @@ def estimate_orca_mem_cpu_requirement(num_heavy_atoms: int,
         num_heavy_atoms (int): The number of heavy atoms in the species.
         server (str): The name of the server where Orca runs.
         consider_server_limits (bool):  Try to give realistic estimations.
+        node_memory_gb (float, optional): The memory of the node of the server in GB, which replaces the ``memory`` of
+                                          the server in the ``servers`` dictionary when the server limits are
+                                          considered, e.g., the memory that troubleshooting assumes for a server that
+                                          does not define it.
 
     Returns: tuple[int, float]:
         - The amount of total memory (MB)
@@ -1627,6 +1924,8 @@ def estimate_orca_mem_cpu_requirement(num_heavy_atoms: int,
 
         max_server_mem_gb = max_server_mem_gb if is_str_int(max_server_mem_gb) else None
         max_server_cpus = max_server_cpus if is_str_int(max_server_cpus) else None
+        if node_memory_gb is not None:
+            max_server_mem_gb = node_memory_gb
 
     est_cpu = 2 + num_heavy_atoms * 4
     if consider_server_limits and max_server_cpus and est_cpu > max_server_cpus:
@@ -1939,26 +2238,41 @@ def get_close_tuple(key_1: tuple[float | str, ...],
     raise ValueError(f'Could not locate a key close to {key_1} within the tolerance {tolerance} in the given keys list.')
 
 
-def timedelta_from_str(time_str: str):
+TIMEDELTA_STR_REGEX = re.compile(r'^(?:(?P<days>[-+]?\d+)\s+days?,\s*)?'
+                                 r'(?P<hours>\d{1,2}):(?P<minutes>\d{2}):(?P<seconds>\d{2})'
+                                 r'(?:\.(?P<microseconds>\d{1,6}))?$')
+TIMEDELTA_COMPACT_REGEX = re.compile(r'^(?:(?P<hours>\d+)hr)?(?:(?P<minutes>\d+)m)?(?:(?P<seconds>\d+)s)?$')
+
+
+def timedelta_from_str(time_str: str) -> datetime.timedelta | None:
     """
-    Get a datetime.timedelta object from its str() representation
+    Get a datetime.timedelta object from its string representation.
+
+    Two grammars are accepted. The primary one is the ``str(datetime.timedelta)`` representation,
+    e.g., '0:00:03.420000', '2 days, 3:00:00', or '-1 day, 23:59:59', which is the form ARC persists
+    in restart.yml and output.yml. The secondary one is a compact 'hr'/'m'/'s' form, e.g., '1hr2m3s'
+    or '45s', in which at least one of the three components must be present.
 
     Args:
         time_str (str): The string representation of a datetime.timedelta object.
 
     Returns:
-        datetime.timedelta: The corresponding timedelta object.
+        datetime.timedelta | None: The corresponding timedelta object,
+                                   or ``None`` if ``time_str`` does not represent a duration.
     """
-    regex = re.compile(r'((?P<hours>\d+?)hr)?((?P<minutes>\d+?)m)?((?P<seconds>\d+?)s)?')
-
-    parts = regex.match(time_str)
-    if not parts:
-        return
-    parts = parts.groupdict()
+    if not isinstance(time_str, str) or not time_str.strip():
+        logger.warning(f'Could not interpret {time_str!r} as a time delta, returning None.')
+        return None
+    match = TIMEDELTA_STR_REGEX.match(time_str.strip())
+    if match is None:
+        match = TIMEDELTA_COMPACT_REGEX.match(time_str.strip())
+        if match is None or not any(match.groupdict().values()):
+            logger.warning(f'Could not interpret {time_str!r} as a time delta, returning None.')
+            return None
     time_params = {}
-    for (name, param) in parts.items():
-        if param:
-            time_params[name] = int(param)
+    for name, param in match.groupdict().items():
+        if param is not None:
+            time_params[name] = int(param.ljust(6, '0')) if name == 'microseconds' else int(param)
     return datetime.timedelta(**time_params)
 
 

@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import paramiko
 
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_RELEASE_FILENAME, ARC_TESTING_PATH, read_yaml_file
 from arc.exceptions import QueueQueryError, ServerError
 from arc.imports import settings
 from arc.job.adapter import JobAdapter, JobEnum, JobTypeEnum, JobExecutionTypeEnum
@@ -31,7 +31,8 @@ from arc.job.ssh_pool import (
 from arc.level import Level
 from arc.species import ARCSpecies
 
-servers, submit_filenames = settings['servers'], settings['submit_filenames']
+default_job_settings, servers, submit_filenames = \
+    settings['default_job_settings'], settings['servers'], settings['submit_filenames']
 
 
 class TestEnumerationClasses(unittest.TestCase):
@@ -191,6 +192,12 @@ class TestJobAdapter(unittest.TestCase):
                                     server='server3',
                                     testing=True,
                                     )
+        os.makedirs(cls.job_5.local_path, exist_ok=True)
+        fixture_path = os.path.join(ARC_TESTING_PATH, 'trsh', 'wall_exceeded.txt')
+        with open(fixture_path, 'r') as f:
+            log_content = f.read()
+        with open(os.path.join(cls.job_5.local_path, 'out.txt'), 'w') as f:
+            f.write(log_content)
         cls.job_6 = GaussianAdapter(execution_type='queue',
                                     job_name='opt_101',
                                     job_type='opt',
@@ -257,6 +264,23 @@ class TestJobAdapter(unittest.TestCase):
         self.job_4.set_cpu_and_mem()
         expected_memory = math.ceil(14 * 1024 * 1.1)
         self.assertEqual(self.job_4.submit_script_memory, expected_memory)
+        self.job_4.server = 'local'
+
+        capped_memory_gb = servers['server2']['memory'] \
+            * default_job_settings['job_max_server_node_memory_allocation']
+        original_job_memory_gb = self.job_4.job_memory_gb
+        self.addCleanup(setattr, self.job_4, 'job_memory_gb', original_job_memory_gb)
+        self.addCleanup(setattr, self.job_4, 'server', 'local')
+        self.job_4.server = 'server2'
+        self.job_4.cpu_cores = None
+        self.job_4.job_memory_gb = capped_memory_gb
+        self.job_4.set_cpu_and_mem()
+        self.assertEqual(self.job_4.job_memory_gb, capped_memory_gb)
+        self.assertEqual(self.job_4.submit_script_memory_mib, math.ceil(capped_memory_gb * 1024 * 1.05))
+        self.assertLess(self.job_4.submit_script_memory_mib, servers['server2']['memory'] * 1024)
+        self.assertIn('max_total_job_memory', self.job_4.job_status[1]['keywords'])
+        self.job_4.job_status[1]['keywords'].remove('max_total_job_memory')
+        self.job_4.job_memory_gb = original_job_memory_gb
         self.job_4.server = 'local'
 
     def test_set_file_paths(self):
@@ -337,7 +361,7 @@ class TestJobAdapter(unittest.TestCase):
         self.assertEqual(self.job_5.job_status[1]['keywords'], ['ServerTimeLimit'])
 
     @patch(
-        "arc.job.trsh.servers",
+        "arc.job.trsh.server.servers",
         {
             "local": {
                 "cluster_soft": "PBS",
@@ -354,6 +378,129 @@ class TestJobAdapter(unittest.TestCase):
         # We do not do assert equal because a user may have different queues from the settings.py originally during cls
         self.assertIn('short_queue', self.job_6.attempted_queues)
         self.assertIn('middle_queue', self.job_6.attempted_queues)
+
+    def test_check_job_ess_status_without_output_uses_job_log_memory_error(self):
+        """Test detecting server-reported memory errors even when the output file is absent."""
+        if os.path.isfile(self.job_4.local_path_to_output_file):
+            os.remove(self.job_4.local_path_to_output_file)
+        self.job_4.initial_time = datetime.datetime.now() - datetime.timedelta(minutes=2)
+        self.job_4.final_time = datetime.datetime.now() - datetime.timedelta(minutes=1)
+        self.job_4.additional_job_info = '\tMEMORY EXCEEDED\n'
+
+        with patch.object(self.job_4, '_get_additional_job_info'):
+            self.job_4._check_job_ess_status()
+
+        self.assertEqual(self.job_4.job_status[1]['status'], 'errored')
+        self.assertEqual(self.job_4.job_status[1]['keywords'], ['Memory'])
+        self.assertEqual(self.job_4.job_status[1]['error'], 'Insufficient job memory.')
+
+    @patch('arc.job.adapter.determine_ess_status')
+    def test_preserve_max_total_job_memory_keyword(self, mock_determine_ess_status):
+        """Test preserving the max_total_job_memory marker across ESS status parsing."""
+        self.job_4.job_status[1]['keywords'] = ['max_total_job_memory']
+        self.job_4.initial_time = datetime.datetime.now() - datetime.timedelta(minutes=2)
+        self.job_4.final_time = datetime.datetime.now() - datetime.timedelta(minutes=1)
+        os.makedirs(self.job_4.local_path, exist_ok=True)
+        with open(self.job_4.local_path_to_output_file, 'w') as f:
+            f.write('dummy output')
+        mock_determine_ess_status.return_value = (
+            'errored',
+            ['MDCI', 'Memory'],
+            'Insufficient job memory.',
+            'Please increase MaxCore',
+        )
+
+        self.job_4._check_job_ess_status()
+
+        self.assertEqual(self.job_4.job_status[1]['status'], 'errored')
+        self.assertEqual(self.job_4.job_status[1]['keywords'], ['MDCI', 'Memory', 'max_total_job_memory'])
+
+    def test_repr(self):
+        """Test the string representation of a job"""
+        for job in [self.job_1, self.job_2, self.job_5]:
+            representation = repr(job)
+            self.assertNotIn(' object at 0x', representation)
+            self.assertEqual(len(representation.splitlines()), 1)
+            self.assertIn('GaussianAdapter(', representation)
+            self.assertIn('adapter=gaussian', representation)
+            self.assertIn(f'name={job.job_name}', representation)
+            self.assertIn(f'type={job.job_type}', representation)
+            self.assertIn(f'label={job.species_label}', representation)
+        self.assertIn('execution=incore', repr(self.job_2))
+        self.assertIn('id=123456', repr(self.job_5))
+        self.assertIn('server=server3', repr(self.job_5))
+        self.assertNotIn('=None', repr(self.job_2))
+
+    def test_repr_of_a_minimally_populated_adapter(self):
+        """Test that the string representation does not raise when attributes were not set"""
+        job = GaussianAdapter.__new__(GaussianAdapter)
+        representation = repr(job)
+        self.assertEqual(representation, 'GaussianAdapter()')
+        self.assertNotIn(' object at 0x', representation)
+        job.job_name = 'opt_a1234'
+        job.job_status = ['running', {'status': 'running'}]
+        self.assertEqual(repr(job), 'GaussianAdapter(name=opt_a1234, status=running)')
+
+    def test_set_cpu_and_mem_capping_warning(self):
+        """Test that the memory capping warning is well-phrased when no server is defined"""
+        job = GaussianAdapter(execution_type='incore',
+                              job_type='opt',
+                              job_memory_gb=42,
+                              level=Level(method='cbs-qb3'),
+                              project='test',
+                              project_directory=os.path.join(self.scratch_dir, 'test_JobAdapter'),
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
+                              testing=True,
+                              )
+        self.assertIsNone(job.server)
+        job.job_memory_gb = 42
+        with self.assertLogs('arc', level='WARNING') as cm:
+            job.set_cpu_and_mem()
+        message = '\n'.join(cm.output)
+        self.assertIn('exceeds', message)
+        self.assertIn('Setting it to 30.40 GB.', message)
+        self.assertNotIn('the the', message)
+        self.assertNotIn('on None', message)
+        self.assertAlmostEqual(job.job_memory_gb, 30.4)
+
+    def test_set_cpu_and_mem_marks_max_total_job_memory(self):
+        """Test tagging jobs whose requested memory is clipped to the node cap."""
+        job = GaussianAdapter(execution_type='queue',
+                              job_type='opt',
+                              level=Level(method='cbs-qb3'),
+                              project='test',
+                              project_directory=os.path.join(self.scratch_dir, 'test_JobAdapter'),
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
+                              server='server2',
+                              job_memory_gb=300,
+                              testing=True,
+                              )
+
+        job.set_cpu_and_mem()
+
+        self.assertAlmostEqual(job.job_memory_gb, 256 * 0.95)
+        self.assertIn('max_total_job_memory', job.job_status[1]['keywords'])
+
+    def test_set_cpu_and_mem_on_a_server_without_node_memory(self):
+        """Test that only a job troubleshooted for memory, other than an Orca job, is capped as for a 64 GB node."""
+        job = GaussianAdapter(execution_type='queue',
+                              job_type='opt',
+                              level=Level(method='cbs-qb3'),
+                              project='test',
+                              project_directory=os.path.join(self.scratch_dir, 'test_JobAdapter'),
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
+                              server='server2',
+                              testing=True,
+                              )
+        no_memory = {key: value for key, value in servers['server2'].items() if key != 'memory'}
+        for adapter, methods, expected_memory in [('gaussian', ['trsh_attempt', 'memory'], 64 * 0.95),
+                                                  ('gaussian', ['trsh_attempt'], 100),
+                                                  ('gaussian', None, 100),
+                                                  ('orca', ['trsh_attempt', 'memory'], 100)]:
+            with self.subTest(adapter=adapter, methods=methods), patch.dict(servers, {'server2': no_memory}):
+                job.job_adapter, job.ess_trsh_methods, job.job_memory_gb = adapter, methods, 100
+                job.set_cpu_and_mem()
+                self.assertAlmostEqual(job.job_memory_gb, expected_memory)
 
 
 class TestDirectedScanSurvivesTheRestartFile(unittest.TestCase):
@@ -610,6 +757,74 @@ class _MinimalAdapter(JobAdapter):
     def set_input_file_memory(self): pass
     def upload_during_execution(self): pass
     def _log_job_execution(self): pass
+
+
+class TestWriteArcReleaseFile(unittest.TestCase):
+    """Contains unit tests for JobAdapter.write_arc_release_file()."""
+
+    def setUp(self):
+        self.adapter = _MinimalAdapter(server='local')
+        self.adapter.local_path = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.adapter.local_path, ignore_errors=True)
+        self.path = os.path.join(self.adapter.local_path, ARC_RELEASE_FILENAME)
+
+    def write(self, commit):
+        """Record an ARC release with the given commit."""
+        with patch('arc.job.adapter.get_arc_release', return_value={'arc_version': '1.1.0', 'arc_git_commit': commit}):
+            JobAdapter.write_arc_release_file(self.adapter)
+
+    def test_a_later_job_replaces_the_record(self):
+        """Test that the record names the ARC of the last job executed in the folder"""
+        self.write('a' * 40)
+        self.write('b' * 40)
+        self.assertEqual(read_yaml_file(self.path), {'arc_version': '1.1.0', 'arc_git_commit': 'b' * 40})
+
+    def test_a_failed_write_is_a_warning_and_leaves_no_earlier_record(self):
+        """Test that a full disk neither raises nor leaves the record of an earlier job in the folder"""
+        self.write('a' * 40)
+        with patch('arc.job.adapter.save_yaml_file', side_effect=OSError(122, 'Disk quota exceeded')):
+            with self.assertLogs('arc', level='WARNING') as logs:
+                self.write('b' * 40)
+        self.assertIn('Disk quota exceeded', logs.output[0])
+        self.assertFalse(os.path.exists(self.path))
+
+    def make_job(self, execution_type):
+        """A Gaussian sp of the local server, with the record of an earlier job in its folder."""
+        job = GaussianAdapter(execution_type=execution_type, job_type='sp', level=Level(repr='hf/sto-3g'),
+                              project='test', project_directory=self.adapter.local_path, server='local',
+                              species=[ARCSpecies(label='H2O', smiles='O')], testing=True)
+        job.restarted = True
+        self.adapter.local_path = job.local_path
+        self.path = os.path.join(job.local_path, ARC_RELEASE_FILENAME)
+        self.write('a' * 40)
+        os.utime(self.path, (1000, 1000))
+        return job
+
+    def test_a_refused_job_keeps_the_record_of_the_earlier_job(self):
+        """Test that a job whose program is missing leaves the earlier record, and its file time, as they were"""
+        job = self.make_job('incore')
+        with patch('arc.job.adapters.gaussian.which', side_effect=ModuleNotFoundError('no Gaussian')):
+            with self.assertRaises(ModuleNotFoundError):
+                job.execute()
+        self.assertEqual(read_yaml_file(self.path)['arc_git_commit'], 'a' * 40)
+        self.assertEqual(os.path.getmtime(self.path), 1000)
+
+    def test_the_record_exists_before_the_job_can_run(self):
+        """Test that the record is that of the running ARC when a job is submitted and when an incore job starts"""
+        for execution_type, runner in [('queue', 'arc.job.adapter.submit_job'),
+                                       ('incore', 'arc.job.adapters.gaussian.execute_command')]:
+            with self.subTest(execution_type=execution_type):
+                job, seen = self.make_job(execution_type), list()
+
+                def run(*args, **kwargs):
+                    seen.append(read_yaml_file(self.path)['arc_git_commit'])
+                    return 'running', 1
+
+                with patch('arc.job.adapters.gaussian.which', return_value='/opt/g16'), patch(runner, side_effect=run), \
+                        patch('arc.job.adapter.get_arc_release',
+                              return_value={'arc_version': '1.1.0', 'arc_git_commit': 'b' * 40}):
+                    job.execute()
+                self.assertEqual(seen, ['b' * 40])
 
 
 class TestJobStatusWhenTheQueueCannotBeRead(unittest.TestCase):

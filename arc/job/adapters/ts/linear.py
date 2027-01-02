@@ -43,7 +43,8 @@ Pipeline (per reaction path / ``product_dict``)
 
 3. **Strategy pipeline** (:func:`_strategy_bespoke_family`,
     :func:`_strategy_ring_scission`, :func:`_strategy_direct_contraction`,
-    :func:`_strategy_ring_closure`, :func:`_strategy_zmat_interpolation`,
+    :func:`_strategy_ring_closure`, :func:`_strategy_4center_interchange`,
+    :func:`_strategy_zmat_interpolation`,
     :func:`_strategy_3center_shift`): attempted in order; a strategy that
     returns ``halt=True`` preempts the rest. The dominant strategy,
     :func:`_strategy_zmat_interpolation`, builds **two Z-matrix chimeras** per
@@ -899,7 +900,7 @@ class LinearAdapter(JobAdapter):
             # (e.g., a heavy-backbone atom map or a wider-family-set product_dicts)
             # for intra-call communication between strategies; these must not
             # survive this job (the scheduler persists the reaction right after).
-            atom_map_snapshot = rxn._atom_map
+            atom_map_snapshot = rxn._get_atom_map_state()
             family_snapshot = rxn._family
             family_own_reverse_snapshot = rxn._family_own_reverse
             product_dicts_snapshot = rxn._product_dicts
@@ -967,7 +968,7 @@ class LinearAdapter(JobAdapter):
             finally:
                 # Restore only after the whole weights loop, so intra-job caching
                 # (e.g., the wider-family-set product_dicts) persists across weights.
-                rxn._atom_map = atom_map_snapshot
+                rxn._restore_atom_map_state(atom_map_snapshot)
                 rxn._family = family_snapshot
                 rxn._family_own_reverse = family_own_reverse_snapshot
                 rxn._product_dicts = product_dicts_snapshot
@@ -3125,6 +3126,27 @@ def _strategy_ring_closure(ctx: _PathContext) -> _StrategyResult:
     return _StrategyResult(guesses=guesses, halt=used)
 
 
+def _strategy_4center_interchange(ctx: _PathContext) -> _StrategyResult:
+    """
+    Build the TS of a ``1,2_XY_interchange`` path from its 4-center topology.
+
+    Dominant for this family: halts the pipeline on success. Returns an empty
+    result for other families, or if no valid 4-center geometry can be built.
+    """
+    if ctx.family != '1,2_XY_interchange':
+        return _StrategyResult()
+    ts = build_4center_interchange_ts(r_xyz=ctx.r_xyz, r_mol=ctx.r_mol, bb=list(ctx.bb), fb=list(ctx.fb),
+                                      weight=ctx.weight, label=ctx.label)
+    if ts is None:
+        return _StrategyResult()
+    logger.debug(f'Linear ({ctx.label}): used 4-center interchange builder.')
+    return _StrategyResult(guesses=[GuessRecord(xyz=ts, bb=list(ctx.bb), fb=list(ctx.fb),
+                                                family=ctx.family, strategy='4center',
+                                                anchor_xyz=ctx.r_xyz, reactive_indices=ctx.reactive_xyz_indices,
+                                                path_spec=ctx.path_spec)],
+                           halt=True)
+
+
 def _strategy_zmat_interpolation(ctx: _PathContext) -> _StrategyResult:
     """
     Build TS by Z-matrix chimera interpolation (Type R and Type P).
@@ -3717,6 +3739,7 @@ def interpolate_isomerization(rxn: ARCReaction,
                          _strategy_ring_scission,
                          _strategy_direct_contraction,
                          _strategy_ring_closure,
+                         _strategy_4center_interchange,
                          _strategy_zmat_interpolation,
                          _strategy_3center_shift]:
             result = strategy(ctx)
@@ -3792,7 +3815,7 @@ def interpolate_isomerization(rxn: ARCReaction,
                                  exc_info=True)
                     p_mol_frame_ok = False
                 if rxn.atom_map is None:
-                    rxn.atom_map = bb_map_from_reorder
+                    rxn._set_atom_map(bb_map_from_reorder, None)
                 logger.debug(f'Linear (rxn={rxn.label}): trivial-map fallback — '
                              f'reordered P atoms via backbone atom map.')
             else:
@@ -3803,12 +3826,12 @@ def interpolate_isomerization(rxn: ARCReaction,
             # failures like singlet biradicals by matching heavy-atom
             # connectivity ignoring bond orders). Fall back to identity
             # only when backbone matching fails.
-            original_atom_map = rxn.atom_map
+            original_atom_map_state = (rxn.atom_map, rxn._atom_map_source, rxn._atom_map_method)
             bb_map = bb_map_from_reorder or (backbone_atom_map(r_mol, p_mol) if rxn.atom_map is None else None)
             fb, bb, changed = [], [], []
             try:
                 if bb_map is not None and bb_map_from_reorder is None:
-                    rxn.atom_map = bb_map
+                    rxn._set_atom_map(bb_map, None)
                     p_xyz = order_xyz_by_atom_map(xyz=p_xyz, atom_map=bb_map)
                     try:
                         p_mol = order_mol_by_atom_map(p_mol, bb_map)
@@ -3819,7 +3842,7 @@ def interpolate_isomerization(rxn: ARCReaction,
                     logger.debug(f'Linear (rxn={rxn.label}): trivial-map fallback — '
                                  f'using backbone atom map.')
                 elif rxn.atom_map is None:
-                    rxn.atom_map = list(range(n_atoms))
+                    rxn._set_atom_map(list(range(n_atoms)), None)
                 elif bb_map_from_reorder is None:
                     # rxn.atom_map exists but the product was never reordered
                     # into the reactant frame; reorder so downstream geometry
@@ -3850,7 +3873,7 @@ def interpolate_isomerization(rxn: ARCReaction,
                     changed = []
             finally:
                 # Restore original atom_map to avoid cross-reaction side effects.
-                rxn.atom_map = original_atom_map
+                rxn._restore_atom_map_state(original_atom_map_state)
             _fallback_fb = list(fb)
             _fallback_bb = list(bb)
             _fallback_changed = list(changed)

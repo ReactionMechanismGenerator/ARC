@@ -238,8 +238,6 @@ class TorchANIAdapter(JobAdapter):
         """
         Execute a job incore.
         """
-        self._log_job_execution()
-
         if self.level is not None and self.level.args is not None and any(key in self.level.args for key in ["model", "device", "fmax", "engine", "steps"]):
                     for key in self.level.args:  
                         tani_default_options_dict.update({key : self.level.args[key]})
@@ -254,6 +252,7 @@ class TorchANIAdapter(JobAdapter):
                          f'Fix input file or settings and try again.')
             return
 
+        self._log_job_execution()
         self.write_input_file(tani_default_options_dict)
         # Routed via run_in_conda_env so arc_env's activation vars don't
         # leak into the child (see arc/job/env_run.py).

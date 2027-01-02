@@ -148,6 +148,14 @@ class TestTSAdapterAvailability(unittest.TestCase):
         reason = ts_adapter_unavailable_reason('orca_neb', ess_settings={'orca': ['no_such', 'local']})
         self.assertIn("'no_such'", reason)
 
+    @patch('arc.job.adapters.ts.availability.servers', {'server1': {'cluster_soft': 'Slurm'}})
+    def test_qst2(self):
+        """Test that QST2 needs a configured Gaussian server in the ESS settings, which is where its job runs."""
+        self.assertIsNone(ts_adapter_unavailable_reason('qst2', ess_settings={'gaussian': ['server1']}))
+        for ess_settings in [{'orca': ['server1']}, {'gaussian': ['no_such']}]:
+            with self.subTest(ess_settings=ess_settings):
+                self.assertIn("'gaussian'", ts_adapter_unavailable_reason('qst2', ess_settings=ess_settings))
+
     def test_unregistered_adapter(self):
         """Test that an adapter with no registered module is unavailable, and named."""
         reason = ts_adapter_unavailable_reason('no_such_ts_adapter_xyz', ess_settings=None)

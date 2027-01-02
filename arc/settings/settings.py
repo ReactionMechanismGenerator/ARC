@@ -8,7 +8,6 @@ Any definitions made to the local file will take precedence over this file.
 every adapter registered in ``ts_adapters_by_rmg_family`` (arc/job/adapters/common.py) except ``opt_in_ts_adapters``.
 A listed adapter runs only if it is registered for the RMG family of the reaction. For a unimolecular reaction
 without a registered family, the ones in ``ts_adapters_for_unknown_unimolecular`` run.
-The seed builder of the XY_Addition_MultipleBond family runs only if 'crest' is listed.
 """
 
 import glob
@@ -114,6 +113,7 @@ global_ess_settings = {
     'torchani': 'local',
     'openbabel': 'local',
     'orca_neb': 'local',
+    'qst2': 'local',
     'ase': 'local',
     'pyscf': 'local',
 }
@@ -121,7 +121,7 @@ global_ess_settings = {
 # Electronic structure software ARC may access (use lowercase):
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
-ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow']
+ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow', 'qst2', 'crest']
 
 # List here job types to execute by default
 default_job_types = {'conf_opt': True,        # defaults to True if not specified
@@ -211,6 +211,7 @@ input_filenames = {'ase': 'input.yml',
                    'onedmin': 'input.in',
                    'orca': 'input.in',
                    'orca_neb': 'input.in',
+                   'qst2': 'input.gjf',
                    'qchem': 'input.in',
                    'terachem': 'input.in',
                    'xtb': 'input.sh',
@@ -228,6 +229,7 @@ output_filenames = {'ase': 'output.yml',
                     'onedmin': 'output.out',
                     'orca': 'input.log',
                     'orca_neb': 'input.log',
+                    'qst2': 'input.log',
                     'qchem': 'output.out',
                     'rits': 'output.yml',
                     'terachem': 'output.out',
@@ -318,8 +320,12 @@ orca_neb_settings = {'keyword': {
                         'nnodes': 15,
                         'preopt': 'true',
                     },
-                    'level': 'wb97xd/def2tzvp',
+                    'level': 'wb97x-d3/def2tzvp',  # ORCA spelling; it does not accept Gaussian's 'wb97xd'
                     }
+
+qst2_settings = {'maxcycle': 150,
+                 'level': 'wb97xd/def2svp',  # match the TS-guess opt level; the guess is refined later
+                 }
 
 ase_default_options_dict = {'optimizer': 'BFGS',
                             'fmax': 0.001,
@@ -339,6 +345,17 @@ ASE_CALCULATORS_ENV = {'torchani': 'TANI_PYTHON',
 UMA_LATEST_MODEL = 'uma-s-1p2'
 
 valid_chars = "-_[]=.,%s%s" % (string.ascii_letters, string.digits)
+
+# The base random seed for the stochastic TS-search guess generators, so that a run with
+# identical inputs reproduces the same set of TS guesses. ARC derives a per-repetition seed
+# from it (base seed + repetition index), so repetitions still explore different starting
+# points while the overall set stays reproducible. This matches the RDKit ``randomSeed=1``
+# convention already used in arc/species/conformers.py and arc/molecule/draw.py, and can be
+# overridden in ~/.arc/settings.py to sample a different (but equally reproducible) set.
+# Currently honored by GCN (passed into the ts_gcn subprocess, which seeds python-random,
+# NumPy and PyTorch). CREST 2.12 exposes no seed flag of any kind, so its GFN2-xTB
+# metadynamics cannot be seeded from ARC and remains non-reproducible.
+TS_SEARCH_RANDOM_SEED = 1
 
 # A scan with better resolution (lower number here) takes more time to compute,
 # but the automatically-derived rotor symmetry number is more likely to be correct.

@@ -40,7 +40,9 @@ import logging
 import sys
 import time
 import weakref
-from itertools import product
+from contextvars import ContextVar
+from itertools import chain, product
+from typing import TYPE_CHECKING
 
 from openbabel import openbabel as ob
 from openbabel import pybel as pyb
@@ -62,6 +64,9 @@ from arc.molecule.resonance import generate_resonance_structures_safely
 import arc.plotter
 from arc.species import converter, vectors
 from arc.species.perceive import perceive_molecule_from_xyz
+
+if TYPE_CHECKING:
+    from arc.reaction import ARCReaction
 
 
 logger = get_logger()
@@ -118,6 +123,44 @@ COMBINATION_THRESHOLD = 1000
 
 # Consolidation tolerances for Z matrices
 CONSOLIDATION_TOLS = {'R': 1e-2, 'A': 1e-2, 'D': 1e-2}
+
+_FORCE_FIELD_USAGE = ContextVar('arc_conformers_force_field_usage', default=None)
+
+
+def record_force_field_usage(backend: str, force_field: str, unit: str | None):
+    """
+    Record that force field energies were produced by a backend, if a conformer generation is collecting them.
+
+    Args:
+        backend (str): 'rdkit' or 'openbabel'.
+        force_field (str): The force field the energies were computed with.
+        unit (str, optional): The energy unit the backend reports, ``'kcal/mol'`` or ``'kJ/mol'``;
+                              any other value is recorded as an unknown unit.
+    """
+    usage = _FORCE_FIELD_USAGE.get()
+    if usage is not None:
+        normalized_unit = {'kcal/mol': 'kcal/mol', 'kj/mol': 'kJ/mol'}.get(str(unit).strip().lower())
+        usage.add((backend, force_field, normalized_unit))
+
+
+def describe_force_field_usage(usage: set) -> tuple[str | None, str | None]:
+    """
+    Name the force field and the energy unit of a conformer generation.
+
+    Args:
+        usage (set): ``(backend, force_field, unit)`` triples that produced energies during the generation.
+
+    Returns:
+        tuple[str | None, str | None]: The force field and backend, e.g. ``'MMFF94s (rdkit)'``, and the energy unit
+                                       (``'kcal/mol'`` or ``'kJ/mol'``). The name is ``None`` unless exactly one
+                                       force field, backend and unit produced the energies, and the unit is
+                                       ``None`` unless the backend reported a known one.
+    """
+    if len(usage) != 1:
+        return None, None
+    backend, force_field, unit = next(iter(usage))
+    return f'{force_field} ({backend})', unit
+
 
 CHEAT_SHEET = {'[H][H]': {'xyz': converter.str_to_xyz("""H  0.0  0.0  0.3715170
                                                          H  0.0  0.0 -0.3715170"""),
@@ -287,37 +330,46 @@ def generate_conformers(mol_list: list[Molecule] | Molecule,
 
     if torsions is None or tops is None:
         torsions, tops = determine_rotors(mol_list)
-    conformers = generate_force_field_conformers(
-        mol_list=mol_list, label=label, xyzs=xyzs, torsion_num=len(torsions), charge=charge, multiplicity=multiplicity,
-        num_confs=num_confs_to_generate, force_field=force_field, economic_generation=economic_generation)
+    usage = set()
+    token = _FORCE_FIELD_USAGE.set(usage)
+    try:
+        conformers = generate_force_field_conformers(
+            mol_list=mol_list, label=label, xyzs=xyzs, torsion_num=len(torsions), charge=charge, multiplicity=multiplicity,
+            num_confs=num_confs_to_generate, force_field=force_field, economic_generation=economic_generation)
 
-    lowest_confs = list()
-    if len(conformers):
-        conformers = determine_dihedrals(conformers, torsions)
+        lowest_confs = list()
+        if len(conformers):
+            conformers = determine_dihedrals(conformers, torsions)
 
-        new_conformers, symmetries = deduce_new_conformers(
-            label, conformers, torsions, tops, mol_list, smeared_scan_res, plot_path=plot_path,
-            combination_threshold=combination_threshold, force_field=force_field,
-            max_combination_iterations=max_combination_iterations, diastereomers=diastereomers,
-            de_threshold=de_threshold)
+            new_conformers, symmetries = deduce_new_conformers(
+                label, conformers, torsions, tops, mol_list, smeared_scan_res, plot_path=plot_path,
+                combination_threshold=combination_threshold, force_field=force_field,
+                max_combination_iterations=max_combination_iterations, diastereomers=diastereomers,
+                de_threshold=de_threshold)
 
-        new_conformers = determine_chirality(conformers=new_conformers, label=label, mol=mol_list[0])
+            new_conformers = determine_chirality(conformers=new_conformers, label=label, mol=mol_list[0])
 
-        if len(new_conformers):
-            lowest_confs = get_lowest_confs(label, new_conformers, n=n_confs, e=e_confs)
-            lowest_confs.sort(key=lambda x: x['FF energy'], reverse=False)  # Sort by output confs, lowest to highest energy.
+            if len(new_conformers):
+                lowest_confs = get_lowest_confs(label, new_conformers, n=n_confs, e=e_confs)
+                lowest_confs.sort(key=lambda x: x['FF energy'], reverse=False)
 
-        execution_time = time.time() - t0
-        t, s = divmod(execution_time, 60)
-        t, m = divmod(t, 60)
-        d, h = divmod(t, 24)
-        days = f'{int(d)} days and ' if d else ''
-        if execution_time > 10:
-            logger.info(f'Conformer execution time using {force_field}: {days}{int(h):02d}:{int(m):02d}:{int(s):02d}')
+            execution_time = time.time() - t0
+            t, s = divmod(execution_time, 60)
+            t, m = divmod(t, 60)
+            d, h = divmod(t, 24)
+            days = f'{int(d)} days and ' if d else ''
+            if execution_time > 10:
+                logger.info(f'Conformer execution time using {force_field}: {days}{int(h):02d}:{int(m):02d}:{int(s):02d}')
 
-    else:
-        logger.error(f'Could not generate conformers for {label}: {mol_list[0].copy(deep=True).to_smiles()}')
-        lowest_confs, new_conformers = list(), list()
+        else:
+            logger.error(f'Could not generate conformers for {label}: {mol_list[0].copy(deep=True).to_smiles()}')
+            lowest_confs, new_conformers = list(), list()
+    finally:
+        _FORCE_FIELD_USAGE.reset(token)
+    force_field_name, force_field_unit = describe_force_field_usage(usage)
+    for conf in chain(lowest_confs, new_conformers):
+        conf['force_field'] = force_field_name
+        conf['force_field_unit'] = force_field_unit
 
     if not return_all_conformers:
         return lowest_confs
@@ -973,6 +1025,15 @@ def determine_torsion_symmetry(label, top1, mol_list, torsion_scan):
     We don't care about the actual rotor symmetry number here, since we plan to just use the first well
     (they're all the same).
 
+    A torsion sampled at a single angle gives one zero-width well, and a scan whose every well
+    consists of exactly repeated angles -- two conformers landing on the same dihedral, which is
+    common -- gives all-zero widths as well. Widths are absolute values, so a zero mean means every
+    width is identically zero: uniform by definition rather than by tolerance. The uniformity test
+    is therefore satisfied without dividing by the mean, and the structural group comparison below
+    decides the symmetry. That choice is observable, not inert -- for a degenerate multi-well scan
+    it can yield a symmetry the early-return alternative would not -- and is preferred because the
+    group comparison is structural evidence that does not depend on the scan.
+
     Args:
         label (str): The species' label.
         top1 (list): A list of atom indices on one side of the torsion, including the pivotal atom.
@@ -1012,11 +1073,13 @@ def determine_torsion_symmetry(label, top1, mol_list, torsion_scan):
         well_widths.append(abs(wells[i]['end_angle'] - wells[i]['start_angle']))
         if i > 0:
             distances.append(int(round(abs(wells[i]['start_angle'] - wells[i - 1]['end_angle'])) / 10) * 10)
-    mean_well_width = sum(well_widths) / len(well_widths)
+    mean_well_width = sum(well_widths) / len(well_widths) if well_widths else 0.0
+    widths_are_uniform = not mean_well_width or all(
+        [abs(width - mean_well_width) / mean_well_width < determine_well_width_tolerance(mean_well_width)
+         for width in well_widths])
 
     if len(wells) in [1, 2, 3, 4, 6, 9] and all([distance == distances[0] for distance in distances]) \
-            and all([abs(width - mean_well_width) / mean_well_width < determine_well_width_tolerance(mean_well_width)
-                     for width in well_widths]):
+            and widths_are_uniform:
         # All well distances and widths are equal. The torsion scan might be symmetric, check the groups
         for j, top in enumerate([top1, top2]):
             if check_tops[j]:
@@ -1315,6 +1378,8 @@ def openbabel_force_field_on_rdkit_conformers(label, rd_mol, force_field='MMFF94
         energies.append(ff.Energy())
         xyz_str = '\n'.join(obconversion.WriteString(ob_mol).splitlines()[2:])
         xyzs.append(converter.str_to_xyz(xyz_str))
+    if energies:
+        record_force_field_usage('openbabel', force_field, ff.GetUnit())
     return xyzs, energies
 
 
@@ -1464,6 +1529,8 @@ def openbabel_force_field(label, mol, num_confs=None, xyz=None, force_field='GAF
                                    for j in range(len(xyz_dict['coords'])))
         xyzs.append(xyz_dict)
         energies.append(ff.Energy())
+    if energies:
+        record_force_field_usage('openbabel', force_field, ff.GetUnit())
     return xyzs, energies
 
 
@@ -1478,7 +1545,8 @@ def embed_rdkit(label, mol, num_confs=None, xyz=None):
         xyz (dict, optional): The 3D coordinates.
 
     Returns:
-        RDMol | None: An RDKIt molecule with embedded conformers.
+        RDMol | None: An RDKIt molecule with embedded conformers,
+                      or ``None`` if no conformers could be embedded.
     """
     if num_confs is None and xyz is None:
         raise ConformerError(f'Either num_confs or xyz must be set when calling embed_rdkit() for {label}')
@@ -1494,6 +1562,10 @@ def embed_rdkit(label, mol, num_confs=None, xyz=None):
             AllChem.EmbedMultipleConfs(rd_mol, numConfs=num_confs, randomSeed=1, enforceChirality=True)
         except Exception as e:
             logger.warning(f'Could not embed conformers using RDKit for {label}, failed with: {e}')
+            return None
+        if not rd_mol.GetNumConformers():
+            logger.warning(f'Could not embed conformers using RDKit for {label}, '
+                           f'RDKit returned no conformers without raising an error.')
             return None
     elif xyz is not None:
         rd_conf = Chem.Conformer(rd_mol.GetNumAtoms())
@@ -1588,8 +1660,9 @@ def rdkit_force_field(label: str,
     xyzs, energies = list(), list()
     if rd_mol is None:
         return xyzs, energies
-    mol_properties = AllChem.MMFFGetMoleculeProperties(rd_mol, mmffVariant=force_field)
-    for i in range(rd_mol.GetNumConformers()):
+    is_uff = force_field.lower() == 'uff'
+    mol_properties = None if is_uff else AllChem.MMFFGetMoleculeProperties(rd_mol, mmffVariant=force_field)
+    for i in range(0 if is_uff else rd_mol.GetNumConformers()):
         optimization_failed = False
         if optimize:
             v, j = 1, 0
@@ -1617,7 +1690,9 @@ def rdkit_force_field(label: str,
                 if optimize:
                     energies.append(ff.CalcEnergy())
                 xyzs.append(read_rdkit_embedded_conformer_i(rd_mol, i))
-    if not len(xyzs) and 'MMFF' in force_field and try_uff:
+    if energies:
+        record_force_field_usage('rdkit', 'MMFF94s' if force_field == 'MMFF94s' else 'MMFF94', 'kcal/mol')
+    if not len(xyzs) and (is_uff or ('MMFF' in force_field and try_uff)):
         output = None
         if optimize:
             try:
@@ -1647,12 +1722,19 @@ def rdkit_force_field(label: str,
             elif output[i][0] == 0:  # The optimization converged.
                 energies.append(output[i][1])
                 xyzs.append(read_rdkit_embedded_conformer_i(rd_mol, i))
+        if energies:
+            record_force_field_usage('rdkit', 'UFF', 'kcal/mol')
     return xyzs, energies
 
 
 def get_wells(label, angles, blank=WELL_GAP):
     """
     Determine the distinct wells from a list of angles.
+
+    Wells are delimited by comparing consecutive angles, so a single angle has no consecutive pair
+    and is reported as one zero-width well rather than as no wells at all. Returning an empty list
+    for it would be read by callers as "this torsion has no wells", and both of them divide by a
+    quantity derived from the well count.
 
     Args:
         label (str): The species' label.
@@ -1675,6 +1757,9 @@ def get_wells(label, angles, blank=WELL_GAP):
                 new_angles = angles[i:] + part2
                 break
     wells = list()
+    if len(new_angles) == 1:
+        return [{'start_idx': 0, 'end_idx': 0, 'start_angle': new_angles[0], 'end_angle': new_angles[0],
+                 'angles': [new_angles[0]]}]
     new_well = True
     for i in range(len(new_angles) - 1):
         if new_well:
@@ -1776,6 +1861,73 @@ def find_internal_rotors(mol):
     return rotors
 
 
+def get_distance_ratio(xyz: dict,
+                       i: int,
+                       j: int,
+                       ) -> float:
+    """
+    Get the distance between two atoms relative to their single bond length.
+
+    Args:
+        xyz (dict): The coordinates.
+        i (int): The 0-indexed first atom.
+        j (int): The 0-indexed second atom.
+
+    Returns:
+        float: The distance divided by the single bond length of the two elements.
+    """
+    return vectors.calculate_distance(xyz['coords'], [i, j]) \
+        / get_single_bond_length(xyz['symbols'][i], xyz['symbols'][j])
+
+
+def get_reactant_order_mismatch(reaction: 'ARCReaction',
+                                symbols: list[str],
+                                ) -> str:
+    """
+    Get the reason why a TS cannot be in the atom order of the reactants, judged by its element sequence.
+
+    Args:
+        reaction (ARCReaction): The reaction of the TS.
+        symbols (list[str]): The element symbols of the TS atoms.
+
+    Returns:
+        str: The reason, an empty string if the element sequences are the same.
+    """
+    reactants = reaction.get_reactants_and_products(return_copies=False)[0]
+    if any(spc.mol is None for spc in reactants):
+        return 'a reactant has no 2D graph'
+    if [atom.element.symbol for spc in reactants for atom in spc.mol.atoms] != symbols:
+        return 'the TS is not in the atom order of the reactants'
+    return ''
+
+
+def get_reaction_bonds(reaction: 'ARCReaction',
+                       ) -> tuple[list[tuple[int, int]] | None, list[tuple[int, int]] | None, str]:
+    """
+    Get the bonds that a reaction forms and breaks. A reaction whose bonds could not be determined
+    is not tried again until a reactant or product geometry changes.
+
+    Args:
+        reaction (ARCReaction): The reaction.
+
+    Returns:
+        tuple[list[tuple[int, int]] | None, list[tuple[int, int]] | None, str]:
+            The formed bonds and the broken bonds, ``None`` if they could not be determined;
+            and the reason why they could not be determined, an empty string if they were.
+    """
+    geometries = tuple(str(spc.get_xyz(generate=False)) for spc in reaction.r_species + reaction.p_species)
+    failure = REACTION_BOND_FAILURES.get(reaction)
+    if failure is not None and failure[0] == geometries:
+        return None, None, failure[1]
+    try:
+        formed_bonds, broken_bonds = reaction.get_formed_and_broken_bonds()
+    except (ReactionError, AttributeError, IndexError, KeyError, TypeError, ValueError) as e:
+        reason = f'the reaction bonds could not be determined ({type(e).__name__}: {e})'
+        REACTION_BOND_FAILURES[reaction] = (geometries, reason)
+        return None, None, reason
+    return formed_bonds, broken_bonds, ''
+
+
 def get_ts_bonds(mol: Molecule | None,
                  xyz: dict | None = None,
                  reaction: 'ARCReaction | None' = None,
@@ -1819,46 +1971,23 @@ def get_ts_bonds(mol: Molecule | None,
     graph_bonds, named_bonds = set(bonds), set()
     symbols = list(xyz['symbols']) if xyz is not None else [atom.element.symbol for atom in mol.atoms]
 
-    def distance_ratio(i: int, j: int) -> float:
-        """
-        Get the distance between two TS atoms relative to their single bond length.
-
-        Args:
-            i (int): The 0-indexed first atom.
-            j (int): The 0-indexed second atom.
-
-        Returns:
-            float: The distance divided by the single bond length of the two elements.
-        """
-        return vectors.calculate_distance(xyz['coords'], [i, j]) / get_single_bond_length(symbols[i], symbols[j])
-
     sources = list()
     if reaction is None:
         reasons.append('no reaction')
     else:
-        reactants = reaction.get_reactants_and_products(return_copies=False)[0]
-        if any(spc.mol is None for spc in reactants):
-            reasons.append('a reactant has no 2D graph')
-        elif [atom.element.symbol for spc in reactants for atom in spc.mol.atoms] != symbols:
-            reasons.append('the TS is not in the atom order of the reactants')
+        mismatch = get_reactant_order_mismatch(reaction=reaction, symbols=symbols)
+        if mismatch:
+            reasons.append(mismatch)
         else:
-            geometries = tuple(str(spc.get_xyz(generate=False)) for spc in reaction.r_species + reaction.p_species)
-            failure = REACTION_BOND_FAILURES.get(reaction)
-            formed_bonds, broken_bonds = None, None
-            if failure is not None and failure[0] == geometries:
-                reasons.append(failure[1])
+            formed_bonds, broken_bonds, failure = get_reaction_bonds(reaction)
+            if failure:
+                reasons.append(failure)
             else:
-                try:
-                    formed_bonds, broken_bonds = reaction.get_formed_and_broken_bonds()
-                except (ReactionError, AttributeError, IndexError, KeyError, TypeError, ValueError) as e:
-                    reasons.append(f'the reaction bonds could not be determined ({type(e).__name__}: {e})')
-                    REACTION_BOND_FAILURES[reaction] = (geometries, reasons[-1])
-            if formed_bonds is not None:
                 r_bonds = {tuple(sorted(bond)) for bond in reaction.get_bonds(r_bonds_only=True)[0]}
                 broken_bonds = {tuple(sorted(bond)) for bond in broken_bonds}
                 mol_bonds = set(bonds)
                 stretched_bonds = sorted(bond for bond in r_bonds - broken_bonds
-                                         if (distance_ratio(*bond) > TS_STRETCHED_BOND_RATIO if xyz is not None
+                                         if (get_distance_ratio(xyz, *bond) > TS_STRETCHED_BOND_RATIO if xyz is not None
                                              else bond not in mol_bonds))
                 if stretched_bonds:
                     reasons.append(f'the TS is not in the atom order of the reactants (reactant bonds '
@@ -1867,18 +1996,18 @@ def get_ts_bonds(mol: Molecule | None,
                     named_bonds = {tuple(sorted(bond)) for bond in formed_bonds} | broken_bonds
                     bonds |= r_bonds - broken_bonds
                     bonds |= {tuple(sorted(bond)) for bond in set(formed_bonds) | broken_bonds
-                              if xyz is None or distance_ratio(*bond) <= TS_STRETCHED_BOND_RATIO}
+                              if xyz is None or get_distance_ratio(xyz, *bond) <= TS_STRETCHED_BOND_RATIO}
                     sources.append('reaction')
     dropped = list()
     if xyz is None:
         reasons.append('no TS geometry')
     else:
         geometry_bonds = {(i, j) for i in range(len(symbols)) for j in range(i + 1, len(symbols))
-                          if distance_ratio(i, j) <= (TS_PARTIAL_BOND_RATIO_H if 'H' in (symbols[i], symbols[j])
+                          if get_distance_ratio(xyz, i, j) <= (TS_PARTIAL_BOND_RATIO_H if 'H' in (symbols[i], symbols[j])
                                                       else TS_PARTIAL_BOND_RATIO)}
-        dropped = [(i, j, vectors.calculate_distance(xyz['coords'], [i, j]), distance_ratio(i, j))
+        dropped = [(i, j, vectors.calculate_distance(xyz['coords'], [i, j]), get_distance_ratio(xyz, i, j))
                    for i, j in sorted(graph_bonds - named_bonds)
-                   if distance_ratio(i, j) > TS_CONTRADICTED_BOND_RATIO]
+                   if get_distance_ratio(xyz, i, j) > TS_CONTRADICTED_BOND_RATIO]
         bonds -= {(i, j) for i, j, _, _ in dropped}
         bonds |= geometry_bonds
         sources.append('geometry')

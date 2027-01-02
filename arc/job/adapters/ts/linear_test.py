@@ -82,6 +82,7 @@ from arc.molecule import Molecule
 from arc.reaction import ARCReaction
 from arc.species.converter import compare_zmats, order_mol_by_atom_map, order_xyz_by_atom_map, str_to_xyz, xyz_from_data, xyz_to_str, zmat_from_xyz
 from arc.species.species import ARCSpecies, TSGuess, colliding_atoms
+from arc.species.vectors import calculate_angle, calculate_distance
 
 
 def _angle_deg(p1: np.ndarray, vertex: np.ndarray, p2: np.ndarray) -> float:
@@ -4926,19 +4927,23 @@ H       0.88979859    0.45040550   -0.69723648"""
         for i in range(len(ts_xyzs)):
             for j in range(i + 1, len(ts_xyzs)):
                 self.assertFalse(almost_equal_coords(ts_xyzs[i], ts_xyzs[j]), msg=f'Dedup failed: guesses {i} and {j} are near-identical.')
-        expected_ts = """C       0.47409326    0.59770509    1.10290571
-C       0.47409326   -0.85422084    0.58957212
-O       0.47409326   -0.85422084   -0.84042783
-O      -0.54534795   -0.14040038   -1.28042795
-H       1.38779179    1.07650792    0.81864710
-H       0.38755877    0.59894437    2.16940001
-H      -0.43960528   -1.33302357    0.87383085
-H       1.30125719   -1.38298436    1.01514096
-C      -0.80643171    1.30979943    0.62879906
-H      -0.53394636    2.36241421    0.55228849
-H      -1.42091238    0.67945072   -0.59805628
-H      -1.77954418    0.97859120    0.99136386"""
+        expected_ts = """C       0.39024435    0.57273653    1.20012678
+C       0.39024435   -0.87918937    0.68679347
+O       0.39024435   -0.87918937   -0.74320660
+O      -0.62919689   -0.16536889   -1.18320662
+H       1.30394288    1.05153930    0.91586808
+H       0.30370985    0.57397596    2.26662108
+H      -0.43532061   -1.40871410    1.11451553
+H       1.30512104   -1.35714995    0.96867010
+C      -0.43682303    1.45449013    0.24615089
+H      -0.14477234    1.12672056   -1.19862366
+H       0.15373923    2.32095074   -0.05147678
+H      -1.34203358    1.78853857    0.75320661"""
         self.assertTrue(any(almost_equal_coords(ts, str_to_xyz(expected_ts)) for ts in ts_xyzs))
+        for ts_xyz in ts_xyzs:
+            migrating_h = min((9, 10, 11), key=lambda h: calculate_distance(ts_xyz, [3, h]))
+            for h in {9, 10, 11} - {migrating_h}:
+                self.assertGreater(calculate_angle(ts_xyz, [0, 8, h]), 95.0)
 
     def test_interpolate_intra_no2_ono_conversion(self):
         """Test the interpolate_isomerization() function for intra_NO2_ONO_conversion: [O-][N+](=O)CC <=> CCON=O"""
@@ -6123,6 +6128,51 @@ H       0.97222065   -1.40727159   -1.00427440"""
         self.assertEqual((rxn._family, rxn._family_source, rxn._family_tie, rxn._family_candidates,
                           rxn._n_family_candidates), before)
         self.assertEqual(rxn._product_dicts, [])
+
+    def test_execute_incore_keeps_the_origin_of_an_inferred_atom_map(self):
+        """Test that the adapter restores an inferred atom map, with its origin, after a strategy replaced it."""
+        rxn = self._new_ccono_rxn()
+        original_map = [0, 1, 3, 2, 4, 5, 7, 6, 9, 8]
+        rxn._set_atom_map(original_map, 'inferred', 'arc.mapping.driver.map_reaction')
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        adapter = LinearAdapter(job_type='tsg',
+                                reactions=[rxn],
+                                testing=True,
+                                project='test',
+                                project_directory=project_directory,
+                                )
+        calls = []
+
+        def replace_the_map(rxn, weight, existing_xyzs, map_cache):
+            calls.append(weight)
+            rxn._set_atom_map([1, 0, 2, 3, 4, 5, 6, 7, 8, 9], None)
+            return []
+
+        with patch('arc.job.adapters.ts.linear.interpolate', side_effect=replace_the_map):
+            adapter.execute()
+        self.assertGreater(len(calls), 0)
+        self.assertEqual(rxn._get_atom_map_state(),
+                         (original_map, 'inferred', 'arc.mapping.driver.map_reaction'))
+
+    def test_trivial_map_fallback_keeps_the_origin_of_an_inferred_atom_map(self):
+        """Test that the trivial-map fallback restores an inferred atom map with its origin."""
+        rxn = self._new_ccono_rxn()
+        rxn._set_atom_map([0, 1, 3, 2, 4, 5, 7, 6, 9, 8], 'inferred', 'arc.mapping.driver.map_reaction')
+        rxn.family = None
+        rxn._product_dicts = []
+        seen = []
+        real_get_bonds = rxn.get_formed_and_broken_bonds
+
+        def spy():
+            seen.append(rxn._get_atom_map_state())
+            return real_get_bonds()
+
+        with patch.object(rxn, 'get_formed_and_broken_bonds', side_effect=spy):
+            interpolate(rxn=rxn, weight=0.5, existing_xyzs=[], map_cache={})
+        self.assertGreater(len(seen), 0)
+        self.assertEqual(rxn._get_atom_map_state(),
+                         ([0, 1, 3, 2, 4, 5, 7, 6, 9, 8], 'inferred', 'arc.mapping.driver.map_reaction'))
 
     def test_interpolate_addition_symmetric_dissociation(self):
         """Test that a symmetric dissociation (C2H6 <=> CH3 + CH3) is classified as a dissociation."""

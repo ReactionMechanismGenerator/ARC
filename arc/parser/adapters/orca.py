@@ -11,12 +11,14 @@ import os
 import pandas as pd
 import re
 
-from arc.common import NUMBER_BY_SYMBOL, SYMBOL_BY_NUMBER, get_logger, is_str_int
+from arc.common import NUMBER_BY_SYMBOL, SYMBOL_BY_NUMBER, get_logger, is_str_float, is_str_int
 from arc.constants import E_h_kJmol, bohr_to_angstrom
 from arc.species.converter import str_to_xyz, xyz_from_data
+from arc.exceptions import ConverterError, ParserError
 from arc.parser.adapter import ESSAdapter
 from arc.parser.factory import register_ess_adapter
 from arc.parser.parser import (_get_lines_from_file,
+                               parse_trajectory,
                                s_squared_expected_from_multiplicity,
                                scan_angles_to_displacement,
                                )
@@ -49,6 +51,49 @@ def _root_is_negative(eigenvalue: float) -> bool:
         bool: Whether the root is negative.
     """
     return eigenvalue < 0 or (eigenvalue == 0 and math.copysign(1.0, eigenvalue) < 0)
+
+
+def _is_irc_log(lines: list[str]) -> bool:
+    """
+    Check whether an ORCA log is of an IRC job that reached its path-following stage.
+
+    Args:
+        lines (list[str]): The log lines.
+
+    Returns:
+        bool: Whether the log holds the IRC header.
+    """
+    return any('Intrinsic Reaction Coordinate Calculation' in line for line in lines)
+
+
+def _read_irc_iterations(lines: list[str]) -> tuple[str | None, list[dict[str, str]]]:
+    """
+    Read the iteration table of an ORCA IRC log. The table holds one row per path point, without the TS.
+
+    Args:
+        lines (list[str]): The log lines.
+
+    Returns:
+        tuple[str | None, list[dict[str, str]]]:
+            - The ARC direction of the path, ``'forward'`` or ``'reverse'``, or ``None`` if the path never started.
+            - One dict per row, keyed by the column headers of the table.
+    """
+    direction, header, rows = None, None, list()
+    for line in lines:
+        tokens = line.split()
+        if direction is None:
+            if tokens[1:3] == ['FORWARD', 'IRC']:
+                direction = 'forward'
+            elif tokens[1:3] == ['BACKWARD', 'IRC']:
+                direction = 'reverse'
+        elif header is None:
+            if tokens[:1] == ['Iteration']:
+                header = ['Iteration', *line.replace('Iteration', '', 1).split()]
+        elif len(tokens) == len(header) and is_str_int(tokens[0]):
+            rows.append(dict(zip(header, tokens)))
+        elif rows:
+            break
+    return direction, rows
 
 
 class OrcaParser(ESSAdapter, ABC):
@@ -113,10 +158,30 @@ class OrcaParser(ESSAdapter, ABC):
         """
         Parse the xyz geometry from an ESS log file.
 
+        The geometry of an IRC log is the last point of its path, read from the trajectory file next to the log.
+
+        Raises:
+            ValueError: If the log is of an IRC job whose trajectory holds no usable path.
+
         Returns: dict[str, tuple] | None
             The cartesian geometry.
         """
         lines = _get_lines_from_file(self.log_file_path)
+        if _is_irc_log(lines):
+            return self._read_irc_frames(lines)[-1]
+        return self._parse_last_geometry(lines)
+
+    @staticmethod
+    def _parse_last_geometry(lines: list[str]) -> dict[str, tuple] | None:
+        """
+        Parse the last coordinate block of an ORCA log.
+
+        Args:
+            lines (list[str]): The log lines.
+
+        Returns: dict[str, tuple] | None
+            The cartesian geometry.
+        """
         coords, numbers = list(), list()
         for i in range(len(lines) - 1, -1, -1):
             if 'CARTESIAN COORDINATES (A.U.)' in lines[i] or 'CARTESIAN COORDINATES (ANGSTROEM)' in lines[i]:
@@ -854,9 +919,11 @@ class OrcaParser(ESSAdapter, ABC):
         """
         Parse the 1D torsion scan coordinates from an ESS log file.
 
-        Returns: list[dict[str, tuple]]
-            The Cartesian coordinates for each scan point.
+        Returns: list[dict[str, tuple]] | None
+            The Cartesian coordinates for each scan point, or ``None`` if the log is of an IRC job.
         """
+        if _is_irc_log(_get_lines_from_file(self.log_file_path)):
+            return None
         coords_list = []
         with open(self.log_file_path, "r") as f:
             flag_hurray, flag_coords = False, False
@@ -883,14 +950,111 @@ class OrcaParser(ESSAdapter, ABC):
                 raise ValueError("Failed to parse 1D scan coordinates from Orca log file.")
         return coords_list
 
+    def _read_irc_frames(self, lines: list[str]) -> list[dict[str, tuple]]:
+        """
+        Read the path points of an IRC job from the trajectory file the log names, next to the log.
+
+        Args:
+            lines (list[str]): The log lines.
+
+        Raises:
+            ValueError: If the log holds no path point, or the trajectory is missing, unreadable,
+                        or does not hold one complete geometry of the molecule per path point.
+
+        Returns: list[dict[str, tuple]]
+            The path points, ordered from the TS outward. The TS is not one of them.
+        """
+        rows = _read_irc_iterations(lines)[1]
+        if not rows:
+            raise ValueError(f'The IRC log {self.log_file_path} holds no path point.')
+        name = next((line.split()[-1] for line in lines if 'trajectory in' in line and 'Storing' in line), None)
+        if name is None:
+            raise ValueError(f'The IRC log {self.log_file_path} names no trajectory file.')
+        path = os.path.join(os.path.dirname(os.path.abspath(self.log_file_path)), os.path.basename(name))
+        if not os.path.isfile(path):
+            raise ValueError(f'Could not find the IRC trajectory file {path}.')
+        try:
+            frames = parse_trajectory(path)
+        except (ParserError, ConverterError) as e:
+            raise ValueError(f'Could not read the IRC trajectory file {path}: {e}') from e
+        ts_xyz = self._parse_last_geometry(lines)
+        if not frames or len(frames) != len(rows) \
+                or ts_xyz is None or any(frame['symbols'] != ts_xyz['symbols'] for frame in frames):
+            raise ValueError(f'The IRC trajectory file {path} does not hold the {len(rows)} points of the path.')
+        return frames
+
     def parse_irc_traj(self) -> list[dict[str, tuple]] | None:
         """
         Parse the IRC trajectory coordinates from an ESS log file.
 
+        Raises:
+            ValueError: If the log is of an IRC job whose trajectory holds no usable path.
+
         Returns: list[dict[str, tuple]]
-            The Cartesian coordinates for each scan point.
+            The TS geometry followed by the path points, or ``None`` if the log is not of an IRC job.
         """
-        # Not implemented for Orca.
+        lines = _get_lines_from_file(self.log_file_path)
+        if not _is_irc_log(lines):
+            return None
+        frames = self._read_irc_frames(lines)
+        return [self._parse_last_geometry(lines), *frames]
+
+    def parse_irc_start_geometry(self) -> dict[str, tuple] | None:
+        """
+        Parse the first geometry the job printed (the TS for an IRC log, the starting geometry for an optimization
+        log): the first ``CARTESIAN COORDINATES (ANGSTROEM)`` table, in the atom order of the job's input.
+
+        Returns: dict[str, tuple] | None
+            The Cartesian coordinates, or ``None`` when the log has no such table.
+        """
+        lines = _get_lines_from_file(self.log_file_path)
+        start = next((i for i, line in enumerate(lines) if 'CARTESIAN COORDINATES (ANGSTROEM)' in line), None)
+        if start is None:
+            return None
+        end = next((i for i in range(start + 2, len(lines)) if not lines[i].strip()), len(lines))
+        return self._parse_last_geometry(lines[start:end])
+
+    def parse_irc_path(self) -> list[dict] | None:
+        """
+        Parse the IRC path with per-point structured data.
+
+        Raises:
+            ValueError: If the log holds path points and the trajectory does not match them.
+
+        Returns: list[dict] | None
+            One dict per path point, ordered from the TS outward, with the keys ``point_number``
+            (1 for the first point next to the TS, one more than ORCA's iteration number),
+            ``direction`` (``'forward'`` or ``'reverse'``), ``electronic_energy_hartree``, ``max_gradient``
+            and ``rms_gradient`` (Hartree/Bohr), ``reaction_coordinate`` (always ``None``, ORCA follows a
+            path in Cartesian coordinates and prints none) and ``xyz``. ``None`` if the log holds no point.
+        """
+        lines = _get_lines_from_file(self.log_file_path)
+        direction, rows = _read_irc_iterations(lines)
+        if not rows:
+            return None
+        return [{'point_number': int(row['Iteration']) + 1,
+                 'direction': direction,
+                 'electronic_energy_hartree': float(row['E(Eh)']),
+                 'max_gradient': float(row['max(|G|)']),
+                 'rms_gradient': float(row['RMS(G)']),
+                 'reaction_coordinate': None,
+                 'xyz': xyz,
+                 } for row, xyz in zip(rows, self._read_irc_frames(lines))]
+
+    def parse_irc_ts_energy(self) -> float | None:
+        """
+        Parse the electronic energy of the TS an IRC started from, the last one reported before the path.
+
+        Returns: float | None
+            The energy in Hartree, or ``None`` if the log is not of an IRC job or reports no energy before the path.
+        """
+        energy = None
+        for line in _get_lines_from_file(self.log_file_path):
+            if 'Intrinsic Reaction Coordinate Calculation' in line:
+                return energy
+            tokens = line.split()
+            if tokens[:4] == ['FINAL', 'SINGLE', 'POINT', 'ENERGY'] and len(tokens) > 4 and is_str_float(tokens[4]):
+                energy = float(tokens[4])
         return None
 
     def parse_scan_conformers(self) -> pd.DataFrame | None:
@@ -976,7 +1140,7 @@ _ORCA_CONSTRAINT_COORDINATES: dict[str, tuple[str, int]] = {
 
 
 def parse_orca_constraints(file_path: str) -> list[dict]:
-    """Parse held-fixed constraints from an ORCA input deck (best-effort).
+    """Parse held-fixed constraints from an ORCA input deck or log (best-effort).
 
     Recognises the standard ORCA ``%geom Constraints`` block::
 
@@ -988,12 +1152,14 @@ def parse_orca_constraints(file_path: str) -> list[dict]:
         end
 
     Notes / known limitations:
+        - ORCA echoes its input in the log with a ``|  <line number>> ``
+          prefix. If a file has such lines, only they are searched.
+        - The text after a ``#`` in a line is ignored.
         - ORCA atom indices remain in their native 0-based convention; each
           record reports ``index_base: 0`` explicitly.
-        - ARC's ORCA adapter does not currently emit ``%geom Constraints``
-          blocks (only ``%geom Scan``). This parser is therefore mainly
-          defensive — it handles user-supplied decks and any future ARC
-          emission. Scan blocks are *not* parsed as constraints.
+        - ARC's ORCA adapter emits a ``Constraints`` block only in the rotor
+          scan of a TS, without target values. User-supplied decks are
+          handled too. Scan blocks are *not* parsed as constraints.
         - Variants like ``optimize { B i j C }`` (single-coordinate form)
           and ``Constraints` blocks scattered across multiple ``%geom``
           sections are recognised; everything else is ignored with a
@@ -1014,6 +1180,11 @@ def parse_orca_constraints(file_path: str) -> list[dict]:
         logger.warning("parse_orca_constraints: cannot read %s: %s",
                        file_path, exc)
         return []
+
+    echoed_input = re.findall(r'^\|[ \t]*\d+>(.*)$', text, re.MULTILINE)
+    if echoed_input:
+        text = '\n'.join(echoed_input)
+    text = re.sub(r'#.*', '', text)
 
     constraints: list[dict] = []
     # Find every Constraints block: from 'Constraints' up to the matching

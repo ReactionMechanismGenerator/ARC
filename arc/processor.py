@@ -3,6 +3,7 @@ Processor module for computing thermodynamic properties and rate coefficients us
 """
 
 import os
+import re
 import shutil
 
 import arc.plotter as plotter
@@ -12,6 +13,7 @@ from arc.imports import settings
 from arc.level import Level
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
+from arc.reaction import ARCReaction
 from arc.statmech.factory import statmech_factory
 
 
@@ -56,6 +58,111 @@ def _thermo_lib_has_isomorph(spc: 'ARCSpecies', species_list: list) -> bool:
     return False
 
 
+def not_verified_causes(label: str, output_dict: dict) -> list[str]:
+    """
+    Get the reasons a species or TS result is excluded from the RMG libraries as not verified.
+
+    Args:
+        label (str): The species or TS label.
+        output_dict (dict): The Scheduler output dictionary.
+
+    Returns:
+        list[str]: The causes, empty if nothing marks the result as not verified.
+    """
+    entry = output_dict.get(label) or dict()
+    causes = list()
+    if entry.get('conformer_verified') is False:
+        causes.append(entry.get('conformer_verified_cause')
+                      or f'{label} is not verified to be at the lowest conformer found')
+    if entry.get('conformer_change_pending'):
+        causes.append(f'{label}: conformer change not judged')
+    return causes
+
+
+def gate_not_verified_library_entries(items: list,
+                                      output_dict: dict,
+                                      allow_not_verified: bool = False,
+                                      ) -> tuple[list, dict[str, str]]:
+    """
+    Gate species or reactions before they are written to an RMG library.
+    A species is not verified if ``not_verified_causes`` returns any cause for it. A reaction is not verified if any
+    of its reactants, products, or its TS is not verified.
+
+    Args:
+        items (list): ARCSpecies or ARCReaction objects.
+        output_dict (dict): The Scheduler output dictionary.
+        allow_not_verified (bool, optional): Whether to keep not verified entries (with their causes).
+
+    Returns:
+        tuple[list, dict[str, str]]:
+            - The items to write.
+            - Keys are labels of not verified items that are written, values are the text for their library comment.
+    """
+    kept, comments = list(), dict()
+    for item in items:
+        if isinstance(item, ARCReaction):
+            labels = [item.ts_label] + [spc.label for spc in item.r_species + item.p_species]
+        else:
+            labels = [item.label]
+        causes = [cause for label in labels for cause in not_verified_causes(label, output_dict)]
+        if not causes:
+            kept.append(item)
+        elif allow_not_verified:
+            kept.append(item)
+            comments[item.label] = 'NOT VERIFIED: ' + ' '.join(causes)
+            logger.warning(f'Writing {item.label} to the RMG library although it is not verified '
+                           f'(allow_not_verified_in_libraries is True): {" ".join(causes)}')
+        else:
+            logger.warning(f'Not writing {item.label} to the RMG library, it is not verified: {" ".join(causes)} '
+                           f'Set allow_not_verified_in_libraries to True to write it with this comment.')
+    return kept, comments
+
+
+def select_thermo_lib_species(species: list,
+                              output_dict: dict,
+                              allow_not_verified: bool = False,
+                              ) -> tuple[list, dict[str, str]]:
+    """
+    Select the species to write to the RMG thermo library: species with thermo that pass the not-verified gate,
+    one per molecular identity. A verified species is preferred over an isomorphic not verified one.
+
+    Args:
+        species (list): ARCSpecies objects with computed thermo.
+        output_dict (dict): The Scheduler output dictionary.
+        allow_not_verified (bool, optional): Whether to keep not verified species (with their causes).
+
+    Returns:
+        tuple[list, dict[str, str]]:
+            - The species to write.
+            - Keys are labels of not verified species that are written, values are the text for their comment.
+    """
+    candidates, not_verified = gate_not_verified_library_entries(
+        items=[spc for spc in species
+               if spc.thermo is not None and spc.thermo.data and spc.include_in_thermo_lib],
+        output_dict=output_dict, allow_not_verified=allow_not_verified)
+    selected = list()
+    for spc in sorted(candidates, key=lambda candidate: candidate.label in not_verified):
+        if not _thermo_lib_has_isomorph(spc, selected):
+            selected.append(spc)
+    return selected, {label: text for label, text in not_verified.items()
+                      if label in [spc.label for spc in selected]}
+
+
+def remove_gated_out_library(libraries_path: str, library: str, gated_out: bool) -> None:
+    """
+    Remove a library left from an earlier run when the not-verified gate left out every entry of this run.
+    Nothing is removed if nothing was gated out.
+
+    Args:
+        libraries_path (str): The path of the RMG libraries directory.
+        library (str): The library directory name, 'thermo' or 'kinetics'.
+        gated_out (bool): Whether this run had entries to write that the gate left out.
+    """
+    lib_path = os.path.join(libraries_path, library)
+    if gated_out and os.path.isdir(lib_path):
+        shutil.rmtree(lib_path)
+
+
 def process_arc_project(thermo_adapter: str,
                         kinetics_adapter: str,
                         project: str,
@@ -76,7 +183,8 @@ def process_arc_project(thermo_adapter: str,
                         lib_long_desc: str = '',
                         compare_to_rmg: bool = True,
                         skip_nmd: bool = False,
-                        ) -> None:
+                        allow_not_verified_in_libraries: bool = False,
+                        ) -> list[str]:
     """
     Process an ARC project, generate thermo and rate coefficients using statistical mechanics (statmech).
 
@@ -104,7 +212,15 @@ def process_arc_project(thermo_adapter: str,
         compare_to_rmg (bool, optional): If ``True``, ARC's calculations will be compared against estimations
                                          from RMG's database.
         skip_nmd (bool, optional): Whether to skip the normal mode displacement check analysis. Defaults to ``False``.
+        allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions to the
+                                                          RMG libraries, with the cause in their comment.
+                                                          Defaults to ``False``.
+
+    Returns: list[str]
+        The distinct SHA-256 digests of ARC's ``data/AEC.yml`` that the statmech adapters recorded when they rendered
+        atom energies from it, sorted; empty when none did.
     """
+    aec_yml_sha256s = set()
     T_min = T_min or (300, 'K')
     T_max = T_max or (3000, 'K')
     if isinstance(T_min, (int, float)):
@@ -162,19 +278,23 @@ def process_arc_project(thermo_adapter: str,
                                                 skip_nmd=skip_nmd,
                                                 )
             statmech_adapter.compute_high_p_rate_coefficient()
+            aec_yml_sha256s.update(getattr(statmech_adapter, 'aec_yml_sha256s', None) or set())
         for reaction in converged_rxns:
             if reaction.kinetics is not None:
                 rxns_for_kinetics_lib.append(reaction)
             else:
                 unconverged_rxns.append(reaction)
                 logger.error(f'Could not compute a rate coefficient for {reaction.label}.')
-        if rxns_for_kinetics_lib:
-            plotter.save_kinetics_lib(rxn_list=rxns_for_kinetics_lib,
+        kinetics_lib_rxns, rxn_not_verified = gate_not_verified_library_entries(
+            items=rxns_for_kinetics_lib, output_dict=output_dict, allow_not_verified=allow_not_verified_in_libraries)
+        if kinetics_lib_rxns:
+            plotter.save_kinetics_lib(rxn_list=kinetics_lib_rxns,
                                       path=libraries_path,
                                       name=project,
                                       lib_long_desc=lib_long_desc,
                                       T_min=T_min[0],
                                       T_max=T_max[0],
+                                      not_verified=rxn_not_verified,
                                       )
         elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
@@ -190,6 +310,12 @@ def process_arc_project(thermo_adapter: str,
     if compute_thermo:
         for spc in species_dict.values():
             if spc.is_ts:
+                continue
+            if not (spc.compute_thermo or spc.e0_only):
+                # Thermo was never requested for this species (e.g. IRC endpoint species, which
+                # only run an opt to verify the reaction path). It is neither a converged thermo
+                # target nor an unconverged failure, so skip it rather than reporting it as
+                # "did not converge".
                 continue
             if (spc.compute_thermo or spc.e0_only) and output_dict[spc.label]['convergence']:
                 if spc.e0_only:
@@ -215,6 +341,7 @@ def process_arc_project(thermo_adapter: str,
                                             species_dict=species_dict,
                                             )
         statmech_adapter.compute_thermo()
+        aec_yml_sha256s.update(getattr(statmech_adapter, 'aec_yml_sha256s', None) or set())
     if converged_e0_only_species:
         statmech_adapter = statmech_factory(statmech_adapter_label=thermo_adapter,
                                             output_directory=output_directory,
@@ -228,15 +355,26 @@ def process_arc_project(thermo_adapter: str,
                                             species_dict=species_dict,
                                             )
         statmech_adapter.compute_thermo(e0_only=True)
+        aec_yml_sha256s.update(getattr(statmech_adapter, 'aec_yml_sha256s', None) or set())
     for spc in converged_species:
-        if spc.thermo is not None and not _thermo_lib_has_isomorph(spc, species_for_thermo_lib):
+        if spc.thermo is None or not spc.thermo.data:
+            unconverged_species.append(spc)
+            logger.error(f'Could not compute thermo for {spc.label}.')
+        elif not _thermo_lib_has_isomorph(spc, species_for_thermo_lib):
             species_for_thermo_lib.append(spc)
         plotter.augment_arkane_yml_file_with_mol_repr(spc, output_directory)
-    if species_for_thermo_lib:
-        plotter.save_thermo_lib(species_list=species_for_thermo_lib,
+    thermo_lib_species, spc_not_verified = select_thermo_lib_species(
+        species=converged_species, output_dict=output_dict, allow_not_verified=allow_not_verified_in_libraries)
+    if thermo_lib_species:
+        plotter.save_thermo_lib(species_list=thermo_lib_species,
                                 path=libraries_path,
                                 name=project,
-                                lib_long_desc=lib_long_desc)
+                                lib_long_desc=lib_long_desc,
+                                not_verified=spc_not_verified)
+    else:
+        remove_gated_out_library(libraries_path=libraries_path, library='thermo',
+                                 gated_out=any(spc.thermo is not None and spc.thermo.data and spc.include_in_thermo_lib
+                                               for spc in converged_species))
 
     # 3. Transport
     if compute_transport:
@@ -275,6 +413,7 @@ def process_arc_project(thermo_adapter: str,
                           unconverged_rxns=unconverged_rxns,
                           log_file_path=os.path.join(output_directory, 'unconverged_species.log'))
     clean_output_directory(project_directory)
+    return sorted(aec_yml_sha256s)
 
 
 def compare_thermo(species_for_thermo_lib: list,
@@ -287,6 +426,8 @@ def compare_thermo(species_for_thermo_lib: list,
         species_for_thermo_lib (list): Species for which thermochemical properties were computed.
         output_directory (str): The path to the project's output folder.
     """
+    if not species_for_thermo_lib:
+        return  # nothing to compare; avoid a pointless RMG database load and a spurious error report.
     species_to_compare = list()  # species for which thermo was both calculated and estimated.
     species_thermo_path = os.path.join(output_directory, 'RMG_thermo.yml')
     save_yaml_file(path=species_thermo_path,
@@ -295,9 +436,20 @@ def compare_thermo(species_for_thermo_lib: list,
     command = rmg_env_command(py_args=[THERMO_SCRIPT_PATH, species_thermo_path],
                               env_vars={'RMG_DB_PATH': rmg_db_path, 'RMG_DATABASE': rmg_db_path})
     stdout, stderr = execute_command(command=command, shell=True, no_fail=True, executable='/bin/bash')
-    if len(stderr):
-        logger.error(f'Error while running RMG thermo script: {stderr}')
-    species_list = read_yaml_file(path=species_thermo_path)
+    species_list = read_yaml_file(path=species_thermo_path) or list()
+    # RMG/Arkane route their normal startup logging (e.g. "INFO:root:Loading thermodynamics library ...",
+    # "WARNING:root:...") to stderr, so a non-empty stderr does NOT imply the script failed. Demote that
+    # benign log chatter to debug, and only report an error if genuine (non-log) content remains on stderr,
+    # or the deliverable wasn't actually produced (execute_command doesn't surface the return code here).
+    stderr_lines = stderr or list()
+    benign_log_regex = re.compile(r'^(INFO|WARNING|DEBUG):root')
+    error_lines = [line for line in stderr_lines if line.strip() and not benign_log_regex.match(line.strip())]
+    thermo_computed = any(isinstance(spc, dict) and spc.get('h298') is not None and spc.get('s298') is not None
+                          for spc in species_list)
+    if error_lines or not thermo_computed:
+        logger.error(f"Error while running RMG thermo script: {error_lines or stderr_lines}")
+    elif stderr_lines:
+        logger.debug('RMG thermo script log output (stderr):\n' + '\n'.join(stderr_lines))
     for original_spc, rmg_spc in zip(species_for_thermo_lib, species_list):
         h298, s298, comment = rmg_spc.get('h298', None), rmg_spc.get('s298', None), rmg_spc.get('comment', None)
         if h298 is not None and s298 is not None:

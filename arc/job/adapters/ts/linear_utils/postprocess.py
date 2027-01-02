@@ -1692,7 +1692,7 @@ def _orient_donor_h_away_from_acceptor(xyz: dict,
             continue
 
         # Axis: donor -> backbone; H's go on the opposite side.
-        axis = coords[donor] - coords[backbone]
+        axis = coords[backbone] - coords[donor]
         axis_norm = float(np.linalg.norm(axis))
         if axis_norm < 1e-6:
             continue
