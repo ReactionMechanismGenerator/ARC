@@ -76,6 +76,7 @@ def process_arc_project(thermo_adapter: str,
                         lib_long_desc: str = '',
                         compare_to_rmg: bool = True,
                         skip_nmd: bool = False,
+                        keep_failed_irc_rates: bool = False,
                         ) -> None:
     """
     Process an ARC project, generate thermo and rate coefficients using statistical mechanics (statmech).
@@ -104,6 +105,9 @@ def process_arc_project(thermo_adapter: str,
         compare_to_rmg (bool, optional): If ``True``, ARC's calculations will be compared against estimations
                                          from RMG's database.
         skip_nmd (bool, optional): Whether to skip the normal mode displacement check analysis. Defaults to ``False``.
+        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the
+                                                kinetics library, marked as invalid. Defaults to ``False``.
+                                                It acts on the export only, and only ``True`` keeps the rate.
     """
     T_min = T_min or (300, 'K')
     T_max = T_max or (3000, 'K')
@@ -114,7 +118,7 @@ def process_arc_project(thermo_adapter: str,
     T_count = T_count or 50
 
     species_for_thermo_lib, converged_species, converged_e0_only_species, unconverged_species = list(), list(), list(), list()
-    rxns_for_kinetics_lib, converged_rxns, unconverged_rxns = list(), list(), list()
+    rxns_for_kinetics_lib, converged_rxns, unconverged_rxns, failed_irc_rxns = list(), list(), list(), list()
     species_for_transport_lib = list()
     bde_report = dict()
 
@@ -168,13 +172,16 @@ def process_arc_project(thermo_adapter: str,
             else:
                 unconverged_rxns.append(reaction)
                 logger.error(f'Could not compute a rate coefficient for {reaction.label}.')
-        if rxns_for_kinetics_lib:
-            plotter.save_kinetics_lib(rxn_list=rxns_for_kinetics_lib,
+        rxns_to_save = plotter.leave_out_failed_irc_rates(rxns_for_kinetics_lib, keep_failed_irc_rates)
+        failed_irc_rxns = [rxn for rxn in rxns_for_kinetics_lib if rxn not in rxns_to_save]
+        if rxns_to_save:
+            plotter.save_kinetics_lib(rxn_list=rxns_to_save,
                                       path=libraries_path,
                                       name=project,
                                       lib_long_desc=lib_long_desc,
                                       T_min=T_min[0],
                                       T_max=T_max[0],
+                                      keep_failed_irc_rates=keep_failed_irc_rates,
                                       )
         elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
@@ -273,7 +280,8 @@ def process_arc_project(thermo_adapter: str,
 
     write_unconverged_log(unconverged_species=unconverged_species,
                           unconverged_rxns=unconverged_rxns,
-                          log_file_path=os.path.join(output_directory, 'unconverged_species.log'))
+                          log_file_path=os.path.join(output_directory, 'unconverged_species.log'),
+                          failed_irc_rxns=failed_irc_rxns)
     clean_output_directory(project_directory)
 
 
@@ -451,16 +459,19 @@ def process_bdes(label: str,
 def write_unconverged_log(unconverged_species: list,
                           unconverged_rxns: list,
                           log_file_path: str,
+                          failed_irc_rxns: list | None = None,
                           ) -> None:
     """
-    Write a log file of unconverged species and reactions.
+    Write a log file of unconverged species and reactions, and of reactions left out of the kinetics library.
+    With nothing to report, a log file of an earlier session is removed.
 
     Args:
         unconverged_species (list): List of unconverged species to report.
         unconverged_rxns (list): List of unconverged reactions to report.
         log_file_path (str): The path to the log file to write.
+        failed_irc_rxns (list, optional): List of reactions left out because their TS failed the IRC check.
     """
-    if unconverged_species or unconverged_rxns:
+    if unconverged_species or unconverged_rxns or failed_irc_rxns:
         with open(log_file_path, 'w') as f:
             if unconverged_species:
                 f.write('Species:')
@@ -474,7 +485,13 @@ def write_unconverged_log(unconverged_species: list,
             if unconverged_rxns:
                 f.write('Reactions:')
                 for reaction in unconverged_rxns:
-                    f.write(reaction.label)
+                    f.write(f'{reaction.label}\n')
+            if failed_irc_rxns:
+                f.write('Reactions left out of the kinetics library, their TS failed the IRC check:\n')
+                for reaction in failed_irc_rxns:
+                    f.write(f'{reaction.label}\n')
+    elif os.path.isfile(log_file_path):
+        os.remove(log_file_path)
 
 
 def clean_output_directory(project_directory: str) -> None:

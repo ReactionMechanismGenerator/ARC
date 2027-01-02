@@ -750,6 +750,107 @@ class TestARC(unittest.TestCase):
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
 
+    def test_the_info_file_agrees_with_the_kinetics_library_on_a_failed_irc(self):
+        """Test that a reaction whose rate the kinetics library leaves out is not reported as a success"""
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test_failed_irc'),
+                   job_types=self.job_types1,
+                   species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   )
+        arc0.species = list()
+        info_path = os.path.join(arc0.project_directory, 'arc_test_info.yml')
+        for irc, keep, converged, success in [(False, False, True, False),
+                                              (False, 'false', True, False),
+                                              (False, True, True, True),
+                                              (None, False, True, True),
+                                              (None, True, True, True),
+                                              (True, False, True, True),
+                                              (False, True, False, False)]:
+            with self.subTest(irc=irc, keep_failed_irc_rates=keep, converged=converged):
+                ts_species = SimpleNamespace(label='TS0', ts_checks={'IRC': irc})
+                arc0.reactions = [SimpleNamespace(label='A <=> B', ts_species=ts_species)]
+                arc0.output = {'TS0': {'convergence': converged}}
+                arc0.keep_failed_irc_rates = keep
+                arc0.save_project_info_file()
+                self.assertIs(read_yaml_file(info_path)['reactions'][0]['success'], success)
+
+    def test_keep_failed_irc_rates_refuses_a_value_that_is_no_boolean(self):
+        """Test that ARC() raises an InputError that names the option, the value and its type"""
+        accepted = list()
+        for value in ('false', 'True', 'yes', 1, 0):
+            try:
+                ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'keep_refused'),
+                    keep_failed_irc_rates=value)
+            except InputError as e:
+                self.assertIn('keep_failed_irc_rates must be True or False, got ', str(e))
+                self.assertIn(repr(value), str(e))
+                self.assertIn(type(value).__name__, str(e))
+            else:
+                accepted.append(value)
+        self.assertEqual(accepted, [])
+
+    def test_keep_failed_irc_rates_takes_a_boolean_or_none(self):
+        """Test that None is kept as False, and that only True is written to the restart file"""
+        for value, kept in [(True, True), (False, False), (None, False)]:
+            with self.subTest(keep_failed_irc_rates=value):
+                arc0 = ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'keep_taken'),
+                           keep_failed_irc_rates=value)
+                self.assertEqual('keep_failed_irc_rates' in arc0.as_dict(), kept)
+                self.assertIs(arc0.keep_failed_irc_rates, kept)
+
+    def test_a_run_hands_keep_failed_irc_rates_to_the_processor(self):
+        """Test that execute() calls process_arc_project() with the value that ARC() was given"""
+        for keep in (True, False):
+            with self.subTest(keep_failed_irc_rates=keep):
+                arc0 = ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'keep_handed'),
+                           species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                           keep_failed_irc_rates=keep)
+                scheduler = SchedulerStub(remote_project_paths=dict())
+                scheduler.output = {'spc1': {'convergence': True, 'job_types': {}}}
+                scheduler.ts_adapters, scheduler.ts_adapters_source = list(), None
+                with patch('arc.main.Scheduler', return_value=scheduler), \
+                        patch('arc.main.process_arc_project') as process, patch('arc.main.write_output_yml'):
+                    arc0.execute()
+                process.assert_called_once()
+                self.assertIs(process.call_args.kwargs.get('keep_failed_irc_rates'), keep)
+
+    def _summarize_a_converged_ts(self, irc, keep, of_a_reaction=True):
+        """Get the status and the log text that summary() gives for a converged TS with this IRC verdict"""
+        arc0 = ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'summary_failed_irc'),
+                   keep_failed_irc_rates=keep)
+        ts_species = SimpleNamespace(label='TS0', ts_checks={'IRC': irc})
+        arc0.reactions = [SimpleNamespace(label='A <=> B', ts_species=ts_species if of_a_reaction else None)]
+        arc0.species = list() if of_a_reaction else [ts_species]
+        arc0.output = {'TS0': {'convergence': True}}
+        with self.assertLogs(logger=get_logger(), level=logging.INFO) as captured:
+            status_dict = arc0.summary()
+        return status_dict['TS0'], '\n'.join(captured.output)
+
+    def test_summary_reports_a_converged_ts_that_failed_its_irc_as_failed(self):
+        """Test the status and the line of such a TS, be it known from a reaction or from the species"""
+        for of_a_reaction in (True, False):
+            status, text = self._summarize_a_converged_ts(irc=False, keep=False, of_a_reaction=of_a_reaction)
+            self.assertIn('Species TS0 converged, but it failed its IRC check: it is not a TS of its reaction', text)
+            self.assertNotIn('converged successfully', text)
+            self.assertIs(status, False)
+
+    def test_summary_names_the_failed_irc_of_a_ts_whose_rate_is_kept(self):
+        """Test that keep_failed_irc_rates changes the status of such a TS and not its line"""
+        status, text = self._summarize_a_converged_ts(irc=False, keep=True)
+        self.assertIn('Species TS0 converged, but it failed its IRC check: it is not a TS of its reaction', text)
+        self.assertNotIn('converged successfully', text)
+        self.assertIs(status, True)
+
+    def test_summary_reports_a_converged_ts_with_no_failed_irc_as_a_success(self):
+        """Test that a TS that passed its IRC check, or had none, converged successfully"""
+        for irc in (True, None):
+            with self.subTest(irc=irc):
+                status, text = self._summarize_a_converged_ts(irc=irc, keep=False)
+                self.assertIn('Species TS0 converged successfully', text)
+                self.assertIs(status, True)
+
+
     def test_two_spin_states_of_the_input_file_have_their_own_thermo_entries(self):
         """Test that the thermo library holds singlet and triplet CH2, each with its own structure"""
         project_directory = os.path.join(self.scratch_dir, 'arc_test_ch2')
