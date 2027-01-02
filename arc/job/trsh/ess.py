@@ -167,6 +167,7 @@ def trsh_ess_job(label: str,
                  is_ts: bool = False,
                  job_args: dict | None = None,
                  has_constraints: bool = False,
+                 has_restart_geometry: bool = False,
                  ) -> tuple:
     """
     Troubleshoot issues related to the electronic structure software, such as convergence.
@@ -190,6 +191,8 @@ def trsh_ess_job(label: str,
                       cartesian rung in its opt-cycle remedy ladder.
         job_args (dict, optional): The ``args`` of the failed job, which holds the keywords and blocks of the user.
         has_constraints (bool, optional): Whether the failed job had constraints.
+        has_restart_geometry (bool, optional): Whether the caller has a geometry of the failed job that the next job
+                                               can start from.
 
     Todo:
         - Change server to one that has the same ESS if running out of disk space.
@@ -224,7 +227,8 @@ def trsh_ess_job(label: str,
                           is_monoatomic=is_monoatomic,
                           is_ts=is_ts,
                           job_args=job_args,
-                          has_constraints=has_constraints)
+                          has_constraints=has_constraints,
+                          has_restart_geometry=has_restart_geometry)
     return tuple(troubleshoot_ess_job(context))
 
 
