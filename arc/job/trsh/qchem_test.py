@@ -9,6 +9,8 @@ and ``opt_max_cycles_geom_opt.out`` of ``arc/testing/trsh/qchem`` and the scans 
 ``arc/testing/rotor_scans/QChem_methanol`` are outputs of real Q-Chem 6.1 jobs (b3lyp, with def2-svp or def2-tzvp),
 trimmed to the head, the input echo, the starting geometry and the last steps of the optimizer or the points of the
 scan, with every kept line verbatim except the scratch path and the license line, which are replaced.
+``ts_max_cycles_near_converged.out`` holds steps 1, 49 and 50 of the output of a real Q-Chem 6.1 transition state
+search (wb97x-d3/def2-svp) that converged at step 74, followed by the closing lines of one that ran out of cycles.
 ``H2_opt.out`` is also a real output. The other output files (``scf_failed.out``, ``illegal_rem_input.out``,
 ``unknown_crash.out`` and ``completed_with_normal_error_lines.out``) are assembled.
 """
@@ -27,6 +29,8 @@ from arc.job.trsh import (REMEDIES_KEY,
                           TrshContext,
                           determine_ess_status,
                           get_qchem_history_remedies,
+                          get_qchem_ts_restart_xyz,
+                          is_qchem_ts_restart,
                           qchem_method_has_analytic_hessian,
                           )
 from arc.job.trsh.qchem import QCHEM_MIN_JOB_MEMORY_GB, determine_qchem_status
@@ -45,6 +49,7 @@ def make_context(keywords: list[str],
                  error: str = '',
                  job_args: dict | None = None,
                  has_constraints: bool = False,
+                 has_restart_geometry: bool = False,
                  ) -> TrshContext:
     """
     Make the context of a failed Q-Chem job.
@@ -62,6 +67,7 @@ def make_context(keywords: list[str],
                        ess_trsh_methods=ess_trsh_methods if ess_trsh_methods is not None else list(),
                        job_args=job_args,
                        has_constraints=has_constraints,
+                       has_restart_geometry=has_restart_geometry,
                        )
 
 
@@ -437,6 +443,49 @@ class TestQChemHistory(unittest.TestCase):
                          ['geom_opt_max_cycles'], 250)
 
 
+class TestQChemRestartGeometry(unittest.TestCase):
+    """
+    Contains unit tests for the geometry that a transition state search which ran out of cycles restarts from
+    """
+
+    LOG = os.path.join(FIXTURES, 'ts_max_cycles_near_converged.out')
+
+    def get_restart_xyz(self, gradient: str, limit: str = '3.00000000e-04') -> dict | None:
+        """Get the restart geometry of the output with another maximum gradient and limit at its last step."""
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        with open(self.LOG) as f:
+            content = f.read()
+        path = os.path.join(scratch, 'output.out')
+        with open(path, 'w') as f:
+            f.write(content.replace('2.09195591e-03\t3.00000000e-04', f'{gradient}\t{limit}'))
+        return get_qchem_ts_restart_xyz(path)
+
+    def test_a_search_that_is_close_to_convergence(self):
+        """Test that the last geometry is returned for a maximum gradient of seven times the limit"""
+        self.assertEqual(determine_ess_status(self.LOG, species_label='TS0', job_type='conf_opt',
+                                              software='qchem')[:2], ('errored', ['MaxOptCycles']))
+        xyz = get_qchem_ts_restart_xyz(self.LOG)
+        self.assertEqual(xyz['symbols'], ('C', 'C', 'O', 'H', 'H', 'H', 'H'))
+        self.assertEqual(xyz['coords'][0], (-0.6801674913, -0.6939556696, -1.0374342906))
+
+    def test_the_cutoff(self):
+        """Test the cutoff at ten times the limit, with the last gradients of searches that did not converge"""
+        self.assertIsNotNone(self.get_restart_xyz('2.99e-03'))
+        for gradient in ('3.01e-03', '5.00188730e-03', '1.35706863e-02', '4.13983401e-02', '2.06636847e-01', 'nan'):
+            with self.subTest(gradient=gradient):
+                self.assertIsNone(self.get_restart_xyz(gradient))
+
+    def test_the_cutoff_follows_the_limit_of_the_job(self):
+        """Test that a tighter convergence limit tightens the cutoff"""
+        self.assertIsNone(self.get_restart_xyz('2.09195591e-03', limit='1.50000000e-05'))
+        self.assertIsNotNone(self.get_restart_xyz('1.40000000e-04', limit='1.50000000e-05'))
+
+    def test_an_output_without_a_step(self):
+        """Test that an output that reports no optimization step has no restart geometry"""
+        self.assertIsNone(get_qchem_ts_restart_xyz(os.path.join(FIXTURES, 'scf_failed.out')))
+
+
 class TestQChemTroubleshooter(unittest.TestCase):
     """
     Contains unit tests for the troubleshooting ladders of Q-Chem
@@ -629,6 +678,85 @@ class TestQChemTroubleshooter(unittest.TestCase):
                                                                    'RECOMPUTE_HESSIAN_CYCLES 3'}})
         self.assertEqual(methods, ['coordinates=cartesian'])
         self.assertTrue(results[1].couldnt_trsh)
+
+    def troubleshoot(self, methods: list[str], restart: bool, keywords: tuple[str, ...] = ('MaxOptCycles',),
+                     **kwargs):
+        """Run a pass the way the scheduler does, with or without a restart geometry, on a shared history."""
+        methods.append('trsh_attempt')
+        return QChemTroubleshooter(make_context(list(keywords), methods, has_restart_geometry=restart,
+                                                **kwargs)).troubleshoot()
+
+    def test_a_restart_carries_the_cycle_limit_and_the_exact_hessian(self):
+        """Test that the first failure restarts with both remedies at once, recorded as a restart only"""
+        methods = list()
+        result = self.troubleshoot(methods, restart=True)
+        self.assertEqual(remedies_of(result), {'software': 'qchem', 'geom_opt_max_cycles': 200,
+                                               'geom_opt_initial_hessian': 'EXACT',
+                                               'geom_opt_recompute_hessian_cycles': 5})
+        self.assertEqual(methods, ['trsh_attempt', 'restart=last_geometry'])
+
+    def test_a_restart_of_a_method_without_an_analytic_hessian(self):
+        """Test that the restart raises only the cycle limit for a method without an analytic Hessian"""
+        result = self.troubleshoot(list(), restart=True, method='mp2')
+        self.assertEqual(remedies_of(result), {'software': 'qchem', 'geom_opt_max_cycles': 200})
+
+    def test_the_whole_ladder_follows_a_restart_that_failed(self):
+        """Test that a restart neither uses up nor changes the rungs that start from the original guess"""
+        methods = list()
+        self.troubleshoot(methods, restart=True)
+        results = [self.troubleshoot(methods, restart=False) for _ in range(3)]
+        expected, rungs = run_passes([['MaxOptCycles']] * 3)
+        self.assertEqual([remedies_of(result) for result in results], [remedies_of(result) for result in expected])
+        self.assertEqual([method for method in methods if method not in ('trsh_attempt', 'restart=last_geometry')],
+                         rungs)
+        self.assertTrue(self.troubleshoot(methods, restart=False).couldnt_trsh)
+
+    def test_a_restart_keeps_the_remedies_of_the_history(self):
+        """Test that a restart after other rungs, including all of them, keeps their remedies"""
+        methods = ['scf_algorithm=DIIS_GDM', 'geom_opt_max_cycles=200', 'initial_hessian=exact',
+                   'coordinates=cartesian']
+        result = self.troubleshoot(methods, restart=True)
+        self.assertFalse(result.couldnt_trsh)
+        self.assertEqual(remedies_of(result), {'software': 'qchem', 'scf_algorithm': 'DIIS_GDM',
+                                               'max_scf_cycles': 200, 'geom_opt_max_cycles': 200,
+                                               'geom_opt_initial_hessian': 'EXACT',
+                                               'geom_opt_recompute_hessian_cycles': 5,
+                                               'geom_opt_coordinates': 'CARTESIAN'})
+        self.assertEqual(remedies_of(self.troubleshoot(['max_cycles'], restart=True))['geom_opt_max_cycles'], 250)
+
+    def test_the_troubleshooting_ends_if_every_last_geometry_is_usable(self):
+        """Test that there are two restarts, then the three rungs, and then no more passes"""
+        methods = list()
+        results = [self.troubleshoot(methods, restart=True) for _ in range(6)]
+        self.assertEqual([result.couldnt_trsh for result in results], [False] * 5 + [True])
+        self.assertEqual([method for method in methods if method != 'trsh_attempt'],
+                         ['restart=last_geometry'] * 2 + ['geom_opt_max_cycles=200', 'initial_hessian=exact',
+                                                          'coordinates=cartesian'])
+
+    def test_the_remedies_of_a_restart_last_until_the_next_geometry_rung(self):
+        """Test the remedies of a restarted job that fails for memory, then for its SCF, and then for its cycles"""
+        restart = {'software': 'qchem', 'geom_opt_max_cycles': 200, 'geom_opt_initial_hessian': 'EXACT',
+                   'geom_opt_recompute_hessian_cycles': 5}
+        scf = {'scf_algorithm': 'DIIS_GDM', 'max_scf_cycles': 200}
+        methods = list()
+        self.troubleshoot(methods, restart=True)
+        self.assertEqual(remedies_of(self.troubleshoot(methods, restart=False, keywords=('Memory',))), restart)
+        self.assertEqual(remedies_of(self.troubleshoot(methods, restart=False, keywords=('SCF',))), restart | scf)
+        self.assertTrue(is_qchem_ts_restart(methods))
+        self.assertEqual(remedies_of(self.troubleshoot(methods, restart=False)),
+                         {'software': 'qchem', 'geom_opt_max_cycles': 200} | scf)
+        self.assertFalse(is_qchem_ts_restart(methods))
+        self.assertFalse(is_qchem_ts_restart(['trsh_attempt', 'memory']))
+
+    def test_only_a_cycle_limit_failure_restarts(self):
+        """Test that an SCF and a memory failure take their own remedies whether or not there is a geometry"""
+        for keywords in (('SCF',), ('Memory',)):
+            with self.subTest(keywords=keywords):
+                methods, expected = list(), list()
+                result = self.troubleshoot(methods, restart=True, keywords=keywords)
+                reference = self.troubleshoot(expected, restart=False, keywords=keywords)
+                self.assertEqual(methods, expected)
+                self.assertEqual(remedies_of(result), remedies_of(reference))
 
     def test_an_input_error_is_refused(self):
         """Test that a rejected input is not retried, and that the error is reported"""

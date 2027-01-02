@@ -74,7 +74,11 @@ from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, queue_outage_limit
 from arc.job.ssh import queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client
 from arc.job.trsh import (GAUSSIAN_CARTESIAN_JOB_TYPES,
+                          QCHEM_TS_RESTART_JOB_TYPES,
+                          QCHEM_TS_RESTART_MARKER,
                           get_gaussian_restart_xyz,
+                          get_qchem_ts_restart_xyz,
+                          is_qchem_ts_restart,
                           scan_quality_check,
                           trsh_conformer_isomorphism,
                           trsh_ess_job,
@@ -87,6 +91,7 @@ from arc.species.species import (ARCSpecies,
                                  check_label,
                                  colliding_atoms,
                                  determine_rotor_symmetry,
+                                 is_held_together,
                                  is_reactive_ring_rejection,
                                  TSGuess)
 from arc.species.converter import (check_isomorphism,
@@ -545,6 +550,7 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
 RESTARTABLE_GAUSSIAN_OPT_KEYWORDS = ('MaxOptCycles', 'InternalCoordinateError', 'ZMat', 'OptOrientation', 'SCF',
                                      'no_xqc', 'Unconverged')
 GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS = ('Memory', 'GaussianMemoryAllocation', 'CheckFile')
+GEOMETRY_INDEPENDENT_QCHEM_KEYWORDS = ('Memory', 'SCF')
 TS_GEOMETRY_JOB_TYPES = ('opt', 'optfreq', 'freq', 'composite')
 
 
@@ -6781,7 +6787,8 @@ class Scheduler(object):
         Troubleshoot issues related to the electronic structure software, such as conversion. A rotor scan is rerun
         as a scan at its scan resolution, and with the internal coordinates it freezes (``scan_trsh``) frozen. The job
         has constraints for the troubleshooting if it has constraints of its own or is a rotor scan that freezes
-        internal coordinates (see ``job_has_constraints``).
+        internal coordinates (see ``job_has_constraints``). A Q-Chem optimization of a transition state whose last
+        geometry is usable (see ``get_qchem_restart_xyz``) is rerun from it if the troubleshooting chose to restart.
 
         Args:
             label (str): The species label.
@@ -6853,6 +6860,8 @@ class Scheduler(object):
         is_h = self.species_dict[label].number_of_atoms == 1 and \
             self.species_dict[label].mol.atoms[0].element.symbol in ['H', 'D', 'T']
 
+        qchem_restart_xyz = self.get_qchem_restart_xyz(label=label, job=job, guess_xyz=xyz)
+
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, \
             software, job_type, fine, trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = \
             trsh_ess_job(label=label,
@@ -6871,6 +6880,7 @@ class Scheduler(object):
                          ess_trsh_methods=job.ess_trsh_methods,
                          job_args=job.args,
                          has_constraints=job_has_constraints(job.job_type, job.constraints, job.args),
+                         has_restart_geometry=qchem_restart_xyz is not None,
                          )
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
@@ -6881,7 +6891,8 @@ class Scheduler(object):
         job.ess_trsh_methods = ess_trsh_methods
 
         if not couldnt_trsh:
-            restart_xyz = self.get_restart_xyz(label=label, job=job)
+            restart_xyz = qchem_restart_xyz if QCHEM_TS_RESTART_MARKER in ess_trsh_methods[-1:] \
+                else self.get_restart_xyz(label=label, job=job)
             if restart_xyz is not None:
                 logger.info(f'Restarting {label} job {job.job_name} from a geometry of the failed job.')
                 xyz = restart_xyz
@@ -6970,14 +6981,22 @@ class Scheduler(object):
         (``GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS``), such as a lack of memory. The input geometry of a job that was
         itself restarted from a geometry of an earlier job is further along than the geometry the species holds.
 
+        A Q-Chem optimization of a transition state that was restarted from a geometry of an earlier job (see
+        ``arc.job.trsh.is_qchem_ts_restart``) does after a failure that says nothing against that geometry
+        (``GEOMETRY_INDEPENDENT_QCHEM_KEYWORDS``). Any other Q-Chem optimization does not.
+
         Args:
-            job (JobAdapter): The failed job.
+            job (JobAdapter): The failed job, with the troubleshooting methods of the job that replaces it.
 
         Returns:
             bool: Whether to start from ``job.xyz``.
         """
         if job.job_type == 'directed_scan':
             return job.xyz is not None
+        if job.job_adapter == 'qchem':
+            return job.job_type in QCHEM_TS_RESTART_JOB_TYPES and is_qchem_ts_restart(job.ess_trsh_methods) \
+                and any(keyword in job.job_status[1]['keywords'] for keyword in GEOMETRY_INDEPENDENT_QCHEM_KEYWORDS) \
+                and not job.run_multi_species and job.xyz is not None
         return job.job_adapter == 'gaussian' and job.job_type in GAUSSIAN_CARTESIAN_JOB_TYPES \
             and any(keyword in job.job_status[1]['keywords'] for keyword in GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS) \
             and not job.run_multi_species and job.xyz is not None
@@ -7022,6 +7041,41 @@ class Scheduler(object):
         if not spc.is_ts and spc.mol is not None and not spc.check_xyz_isomorphism(xyz=xyz, verbose=False):
             logger.info(f'The restart geometry of the failed job {job.job_name} of {label} is not isomorphic with '
                         f'the 2D structure of the species. Not restarting from it.')
+            return None
+        return xyz
+
+    def get_qchem_restart_xyz(self, label: str, job: JobAdapter, guess_xyz: dict | None) -> dict | None:
+        """
+        Get the last geometry of a Q-Chem optimization of a transition state that ran out of cycles, to restart the
+        job from.
+
+        It is used if its maximum gradient is close to the convergence limit (see
+        ``arc.job.trsh.get_qchem_ts_restart_xyz``), its atoms are those of the original guess in the same order, no
+        atoms collide, and it did not fall apart (see ``is_held_together``).
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The failed job.
+            guess_xyz (dict | None): The original guess, which the job restarts from otherwise.
+
+        Returns:
+            dict | None: The geometry to restart from, or ``None`` if there is none that can be used.
+        """
+        if job.job_adapter != 'qchem' or job.job_type not in QCHEM_TS_RESTART_JOB_TYPES \
+                or not self.species_dict[label].is_ts or guess_xyz is None \
+                or 'MaxOptCycles' not in job.job_status[1]['keywords'] or job.run_multi_species \
+                or not os.path.isfile(job.local_path_to_output_file):
+            return None
+        xyz = get_qchem_ts_restart_xyz(job.local_path_to_output_file)
+        if xyz is None or tuple(xyz['symbols']) != tuple(guess_xyz['symbols']):
+            return None
+        if colliding_atoms(xyz):
+            logger.info(f'The last geometry of the failed job {job.job_name} of {label} has colliding atoms. '
+                        f'Not restarting from it.')
+            return None
+        if not is_held_together(xyz, reference_xyz=guess_xyz):
+            logger.info(f'The last geometry of the failed job {job.job_name} of {label} is not in one piece. '
+                        f'Not restarting from it.')
             return None
         return xyz
 

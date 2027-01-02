@@ -29,6 +29,7 @@ QCHEM_RPATH_JOBTYPE_PATTERN = re.compile(r'^\s*jobtype\s*=?\s*rpath\s*(!.*)?$', 
 QCHEM_OPT_JOBTYPE_PATTERN = re.compile(r'^\s*jobtype\s*=?\s*opt\s*(!.*)?$', re.IGNORECASE)
 QCHEM_JOB_HEADER_PATTERN = re.compile(r'^\s*Running Job (\d+) of (\d+)\b')
 QCHEM_OPT_CONVERGED_LINE = 'OPTIMIZATION CONVERGED'
+QCHEM_OPT_GRADIENT_PATTERN = re.compile(r'^\s*Gradient\s+(\S+)\s+(\S+)\s+(?:true|false|yes|no)\s*$', re.IGNORECASE)
 QCHEM_ATOM_MASS_PATTERN = re.compile(r'^\s*Atom\s+(\d+)\s+Element\s+(\S+)\s+Has Mass\s+(\S+)\s*$')
 
 
@@ -61,6 +62,34 @@ def _read_last_orientation(lines: list[str], stop: int) -> dict[str, tuple] | No
                 break
         if coords and j < len(lines) and '---' in lines[j]:
             return xyz_from_data(coords=np.array(coords), symbols=symbols)
+    return None
+
+
+def read_last_opt_step(log_file_path: str) -> tuple[dict[str, tuple], float, float] | None:
+    """
+    Read the last optimization step that a Q-Chem output reports in full, with its convergence table.
+
+    Q-Chem prints the ``Standard Nuclear Orientation`` of a step, computes the energy and the gradient there, and then
+    prints the convergence table of the step, so the geometry is the last complete orientation table before the last
+    ``Gradient`` line of a convergence table, the one the gradient was computed at. A geometry that follows that line,
+    of a step that was not finished or of a later job of the output, is not read.
+
+    Args:
+        log_file_path (str): The path to the output file.
+
+    Returns: tuple[dict[str, tuple], float, float] | None
+        The geometry, the maximum gradient component and its convergence limit, both as printed in the convergence
+        table, or ``None`` if the output holds no convergence table with a numeric gradient after a geometry.
+    """
+    lines = _get_lines_from_file(log_file_path)
+    for i in range(len(lines) - 1, -1, -1):
+        match = QCHEM_OPT_GRADIENT_PATTERN.match(lines[i])
+        if match is None:
+            continue
+        xyz = _read_last_orientation(lines, i)
+        if xyz is None or not all(is_str_float(value) for value in match.groups()):
+            return None
+        return xyz, float(match.group(1)), float(match.group(2))
     return None
 
 

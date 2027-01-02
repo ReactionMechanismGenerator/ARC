@@ -8,6 +8,7 @@ import datetime
 import numpy as np
 import os
 from math import isclose, isfinite
+from scipy.sparse.csgraph import minimum_spanning_tree
 from typing import Any
 
 import arc.molecule.element as elements
@@ -15,6 +16,7 @@ from arc.common import (almost_equal_coords,
                         convert_list_index_0_to_1,
                         count_electrons,
                         dfs,
+                        get_atom_radius,
                         get_logger,
                         get_single_bond_length,
                         is_angle_linear,
@@ -54,6 +56,7 @@ from arc.species.converter import (check_isomorphism,
                                    str_to_xyz,
                                    translate_to_center_of_mass,
                                    xyz_from_data,
+                                   xyz_to_dmat,
                                    xyz_to_str,
                                    kabsch,
                                    )
@@ -3816,6 +3819,61 @@ def colliding_atoms(xyz: dict,
             if actual_r < single_bond_r * threshold:
                 return True
     return False
+
+
+def get_widest_gap(xyz: dict) -> tuple[float, float] | None:
+    """
+    Get the widest gap that has to be bridged to connect all atoms of a geometry: the longest edge of the minimum
+    spanning tree of the atoms, with the distance of two atoms relative to the sum of their covalent radii as the length
+    of an edge. Of all contacts between the two parts that the gap separates it is the one with the smallest ratio,
+    which is not always the shortest one in Angstroms. The ratio is about 1 for a molecule, 1.2 to 1.5 for the partial
+    bond of a typical transition state, and the separation of the closest fragments for a geometry that fell apart.
+
+    Args:
+        xyz (dict): The Cartesian coordinates, without atoms at the same position.
+
+    Returns:
+        tuple[float, float] | None: The gap relative to the sum of the covalent radii and in Angstroms, both 0 for a
+                                    single atom, or ``None`` if the covalent radius of an atom is not known.
+    """
+    radii = [get_atom_radius(symbol) for symbol in xyz['symbols']]
+    if any(radius is None for radius in radii):
+        return None
+    if len(radii) == 1:
+        return 0.0, 0.0
+    dmat = xyz_to_dmat(xyz)
+    ratios = dmat / np.add.outer(radii, radii)
+    tree = minimum_spanning_tree(ratios).tocoo()
+    edge = int(np.argmax(tree.data))
+    return float(tree.data[edge]), float(dmat[tree.row[edge], tree.col[edge]])
+
+
+def is_held_together(xyz: dict,
+                     reference_xyz: dict,
+                     max_ratio: float = 2.0,
+                     max_distance: float = 3.0,
+                     ) -> bool:
+    """
+    Check whether a geometry of a transition state is still in one piece, judged by its widest gap (see
+    ``get_widest_gap``), which is a pair of atoms. It is not in one piece if the distance of these two atoms relative to
+    the sum of their covalent radii exceeds both ``max_ratio`` and the ratio of the widest gap of the reference
+    geometry, and their distance in Angstroms exceeds ``max_distance``. The distance is that of the pair with the
+    smallest ratio between the two parts, so another pair, such as one with a hydrogen atom, may be closer than
+    ``max_distance`` in a geometry that is not in one piece.
+
+    Args:
+        xyz (dict): The Cartesian coordinates to check.
+        reference_xyz (dict): The Cartesian coordinates to compare with, such as the original guess.
+        max_ratio (float, optional): The largest gap relative to the sum of the covalent radii.
+        max_distance (float, optional): The largest distance in Angstroms of the two atoms of the gap.
+
+    Returns:
+        bool: Whether the geometry is in one piece. ``False`` if the covalent radius of an atom is not known.
+    """
+    gap, reference_gap = get_widest_gap(xyz), get_widest_gap(reference_xyz)
+    if gap is None or reference_gap is None:
+        return False
+    return gap[0] <= max_ratio or gap[1] <= max_distance or gap[0] <= reference_gap[0]
 
 
 def check_smiles(smiles: Any,

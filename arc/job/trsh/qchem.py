@@ -16,6 +16,7 @@ from arc.level import Level
 from arc.parser.adapters.qchem import (QCHEM_JOB_HEADER_PATTERN,
                                        QCHEM_OPT_CONVERGED_LINE,
                                        QCHEM_OPT_JOBTYPE_PATTERN,
+                                       read_last_opt_step,
                                        )
 
 logger = get_logger()
@@ -37,6 +38,11 @@ QCHEM_INCDFT_MARKER = 'incdft=false'
 QCHEM_OPT_CYCLES_MARKER = 'geom_opt_max_cycles='
 QCHEM_EXACT_HESSIAN_MARKER = 'initial_hessian=exact'
 QCHEM_CARTESIAN_MARKER = 'coordinates=cartesian'
+QCHEM_TS_RESTART_MARKER = 'restart=last_geometry'
+
+QCHEM_TS_RESTART_JOB_TYPES = ('conf_opt', 'opt', 'optfreq')
+QCHEM_TS_RESTART_GRADIENT_FACTOR = 10
+QCHEM_MAX_TS_RESTARTS = 2
 
 QCHEM_SCF_RUNGS = (f'{QCHEM_SCF_ALGORITHM_MARKER}DIIS_GDM',
                    f'{QCHEM_SCF_ALGORITHM_MARKER}ADIIS_DIIS',
@@ -233,6 +239,25 @@ def determine_qchem_status(reverse_lines: tuple[str, ...],
     return 'errored', ['Unknown'], 'QChem job terminated for an unknown reason.', generic_error_line or line
 
 
+def get_qchem_ts_restart_xyz(log_path: str) -> dict | None:
+    """
+    Read the geometry that a transition state optimization which ran out of cycles restarts from: the geometry of its
+    last step, if the maximum gradient there is at most ``QCHEM_TS_RESTART_GRADIENT_FACTOR`` times the convergence
+    limit that the output prints next to it.
+
+    Args:
+        log_path (str): The path to the output file of the failed job.
+
+    Returns:
+        dict | None: The geometry, or ``None`` if the gradient is larger or the output does not report a step.
+    """
+    step = read_last_opt_step(log_path)
+    if step is None:
+        return None
+    xyz, gradient, limit = step
+    return xyz if gradient <= QCHEM_TS_RESTART_GRADIENT_FACTOR * limit else None
+
+
 def qchem_method_has_analytic_hessian(level: Level) -> bool:
     """
     Determine whether Q-Chem 6.1 computes an analytic nuclear Hessian at a level of theory.
@@ -253,6 +278,26 @@ def qchem_method_has_analytic_hessian(level: Level) -> bool:
     return level.method_type == 'dft' and QCHEM_DFT_WITHOUT_ANALYTIC_HESSIAN_PATTERN.search(method) is None
 
 
+def is_qchem_ts_restart(ess_trsh_methods: list[str]) -> bool:
+    """
+    Check whether the last job that a troubleshooting history describes starts from a restart geometry: the history
+    has a restart, and no rung of the geometry ladder, which starts from the original guess, was attempted after it.
+
+    Args:
+        ess_trsh_methods (list[str]): The troubleshooting methods tried for the job.
+
+    Returns:
+        bool: Whether the job starts from a restart geometry.
+    """
+    for method in reversed(ess_trsh_methods or list()):
+        if method == QCHEM_TS_RESTART_MARKER:
+            return True
+        if method.startswith(QCHEM_OPT_CYCLES_MARKER) or method in (QCHEM_EXACT_HESSIAN_MARKER,
+                                                                    QCHEM_CARTESIAN_MARKER):
+            return False
+    return False
+
+
 def get_qchem_history_remedies(ess_trsh_methods: list[str]) -> dict:
     """
     Read the remedies that the troubleshooting history records as markers.
@@ -260,7 +305,9 @@ def get_qchem_history_remedies(ess_trsh_methods: list[str]) -> dict:
     Every remedy that was attempted persists, whatever failure it was attempted for, and the cycle limits only go up.
     A history of an earlier version of ARC is read for its ``DIIS_GDM``, ``max_cycles`` and ``SYM_IGNORE`` markers,
     with the cycle limits those versions requested (1000 SCF cycles for ``DIIS_GDM``, 250 for ``SYM_IGNORE``, 250
-    optimization cycles for ``max_cycles``); ``SYM_IGNORE`` is read as ``POINT_GROUP_SYMMETRY FALSE``.
+    optimization cycles for ``max_cycles``); ``SYM_IGNORE`` is read as ``POINT_GROUP_SYMMETRY FALSE``. The marker of a
+    restart from the last geometry requests no remedy, since the remedies of a restart end with it, see
+    ``is_qchem_ts_restart``.
 
     Args:
         ess_trsh_methods (list[str]): The troubleshooting methods tried for the job.
@@ -430,13 +477,16 @@ class QChemTroubleshooter(ESSTroubleshooter):
     5 cycles for a method with an analytic Hessian, and Cartesian coordinates. A rung whose remedies do not reach the
     input of the job is skipped, and the pass takes the next rung. Remedies do not reach the input if the user sets
     their variables, if the job has constraints or the user sets ``GEOM_OPT_DRIVER OPTIMIZE`` (``$geom_opt``), or if
-    the user sets ``GEN_SCFMAN`` (``SCF_GUESS``). A ``Memory`` failure
+    the user sets ``GEN_SCFMAN`` (``SCF_GUESS``). A ``MaxOptCycles`` failure whose context has a restart geometry
+    takes no rung: the next job starts from that geometry with the cycle limit and the exact Hessian of the geometry
+    ladder, at most ``QCHEM_MAX_TS_RESTARTS`` times per history (see ``remedy_restart``). They persist through the
+    ``SCF`` and ``Memory`` remedies of the restarted job, until a rung of the geometry ladder. A ``Memory`` failure
     doubles the job memory, which the adapter writes as ``MEM_TOTAL``, up to the memory a job may request on the
     server; a ``Memory`` failure that reports that the requested memory is too high lowers it instead (see
     ``lower_memory``), to no less than ``QCHEM_MIN_JOB_MEMORY_GB``. An ``InputError`` is refused.
 
     The remedies of every rung attempted so far are returned, rebuilt from the troubleshooting history, and the
-    cycle limits never decrease.
+    cycle limits of the rungs never decrease. The remedies that a restart adds are not recorded as rungs.
     """
 
     conformer_trsh_levels = ('wb97x-d3/def2-TZVP',)
@@ -477,7 +527,8 @@ class QChemTroubleshooter(ESSTroubleshooter):
     def apply_remedies(self) -> None:
         """
         Apply the next rung of the ladder of the failure that was not yet attempted, or mark the job as not
-        troubleshooted. The remedies are those of the whole history.
+        troubleshooted. The remedies are those of the whole history, and for a job that starts from a restart
+        geometry (see ``is_qchem_ts_restart``) also the cycle limit and the exact Hessian.
         """
         keywords = self.context.job_status['keywords']
         if 'Memory' in keywords:
@@ -486,7 +537,7 @@ class QChemTroubleshooter(ESSTroubleshooter):
             else:
                 applied = self.remedy_memory()
         elif 'MaxOptCycles' in keywords:
-            applied = self.remedy_geometry()
+            applied = self.remedy_restart() or self.remedy_geometry()
         elif 'SCF' in keywords:
             applied = self.remedy_scf()
         else:
@@ -494,8 +545,10 @@ class QChemTroubleshooter(ESSTroubleshooter):
         if not applied:
             self.couldnt_trsh = True
             return
-        history = get_qchem_history_remedies(self.ess_trsh_methods)
-        remedies = QChemRemedies(**history)
+        methods = list(self.ess_trsh_methods)
+        if is_qchem_ts_restart(methods):
+            methods.extend(rung for rung in self.get_geometry_rungs() if rung != QCHEM_CARTESIAN_MARKER)
+        remedies = QChemRemedies(**get_qchem_history_remedies(methods))
         self.remedies = remedies if remedies != QChemRemedies() else None
 
     def is_attempted(self, marker: str) -> bool:
@@ -590,14 +643,33 @@ class QChemTroubleshooter(ESSTroubleshooter):
                 return True
         return False
 
-    def remedy_geometry(self) -> bool:
+    def remedy_restart(self) -> bool:
         """
-        Apply the next rung of the geometry ladder whose remedies reach the input. The exact Hessian rung applies
-        only to a method with an analytic Hessian. A scan job, which minimizes under a dihedral constraint at each
-        point, has only the rung that raises the cycle limit.
+        Restart from the last geometry of the failed job, if the context has a restart geometry and the history has
+        fewer than ``QCHEM_MAX_TS_RESTARTS`` restarts. Only the restart is recorded, as the last entry of the history.
+        The cycle limit and the exact Hessian of the restart are not recorded as rungs of the geometry ladder, which
+        start from the original guess and remain available after it.
 
         Returns:
-            bool: Whether a rung remained.
+            bool: Whether the next job restarts from the last geometry.
+        """
+        context = self.context
+        if not context.has_restart_geometry \
+                or self.ess_trsh_methods.count(QCHEM_TS_RESTART_MARKER) >= QCHEM_MAX_TS_RESTARTS:
+            return False
+        self.ess_trsh_methods.append(QCHEM_TS_RESTART_MARKER)
+        logger.info(f'Troubleshooting {context.job_type} job in {context.software} for {context.label} '
+                    f'using {QCHEM_TS_RESTART_MARKER}')
+        return True
+
+    def get_geometry_rungs(self) -> list[str]:
+        """
+        Get the rungs of the geometry ladder of the job, in order. The exact Hessian rung applies only to a method
+        with an analytic Hessian. A scan job, which minimizes under a dihedral constraint at each point, has only the
+        rung that raises the cycle limit.
+
+        Returns:
+            list[str]: The markers of the rungs.
         """
         context = self.context
         rungs = [f'{QCHEM_OPT_CYCLES_MARKER}{QCHEM_TRSH_OPT_CYCLES}']
@@ -605,7 +677,16 @@ class QChemTroubleshooter(ESSTroubleshooter):
             if qchem_method_has_analytic_hessian(context.level_of_theory):
                 rungs.append(QCHEM_EXACT_HESSIAN_MARKER)
             rungs.append(QCHEM_CARTESIAN_MARKER)
-        for marker in rungs:
+        return rungs
+
+    def remedy_geometry(self) -> bool:
+        """
+        Apply the next rung of the geometry ladder whose remedies reach the input, see ``get_geometry_rungs``.
+
+        Returns:
+            bool: Whether a rung remained.
+        """
+        for marker in self.get_geometry_rungs():
             if self.is_attempted(marker):
                 continue
             if self.attempt_rung([marker]):
