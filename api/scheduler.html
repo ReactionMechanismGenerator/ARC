@@ -88,6 +88,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.server_job_ids"><code class="docutils literal notranslate"><span class="pre">Scheduler.server_job_ids</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.output"><code class="docutils literal notranslate"><span class="pre">Scheduler.output</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.output_multi_spc"><code class="docutils literal notranslate"><span class="pre">Scheduler.output_multi_spc</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.sp_at_opt_level_reported"><code class="docutils literal notranslate"><span class="pre">Scheduler.sp_at_opt_level_reported</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.ess_settings"><code class="docutils literal notranslate"><span class="pre">Scheduler.ess_settings</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.restart_dict"><code class="docutils literal notranslate"><span class="pre">Scheduler.restart_dict</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.project_directory"><code class="docutils literal notranslate"><span class="pre">Scheduler.project_directory</span></code></a></li>
@@ -164,8 +165,10 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_conformer_isomorphism_trsh_basis"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_conformer_isomorphism_trsh_basis()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_conformer_sp_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_conformer_sp_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_job_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_job_level()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_opt_job_at_sp_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_opt_job_at_sp_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_opt_job_for_sp"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_opt_job_for_sp()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_server_job_ids"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_server_job_ids()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_sp_software"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_sp_software()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_pending_pipe_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_pending_pipe_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_running_conformer_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_running_conformer_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_ts_results"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_ts_results()</span></code></a></li>
@@ -195,7 +198,9 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.refuse_job_on_unreadable_queue"><code class="docutils literal notranslate"><span class="pre">Scheduler.refuse_job_on_unreadable_queue()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.release_held_stability_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.release_held_stability_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.replace_dlpno_of_h_atom"><code class="docutils literal notranslate"><span class="pre">Scheduler.replace_dlpno_of_h_atom()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.report_missing_sp_energy"><code class="docutils literal notranslate"><span class="pre">Scheduler.report_missing_sp_energy()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.report_running_jobs_snapshot"><code class="docutils literal notranslate"><span class="pre">Scheduler.report_running_jobs_snapshot()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.report_sp_at_opt_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.report_sp_at_opt_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.resolve_ts_adapters"><code class="docutils literal notranslate"><span class="pre">Scheduler.resolve_ts_adapters()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.respawn_conformers"><code class="docutils literal notranslate"><span class="pre">Scheduler.respawn_conformers()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.restart_command"><code class="docutils literal notranslate"><span class="pre">Scheduler.restart_command()</span></code></a></li>
@@ -614,6 +619,17 @@ Keys are species/TS label, values are lists of job names (e.g. ‘conformer3’,
 <dl class="field-list simple">
 <dt class="field-odd">Type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>dict</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.sp_at_opt_level_reported">
+<span class="sig-name descname"><span class="pre">sp_at_opt_level_reported</span></span><a class="headerlink" href="#arc.scheduler.Scheduler.sp_at_opt_level_reported" title="Link to this definition"></a></dt>
+<dd><p>Labels of species for which an sp job at the opt level was explained in the log.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>set</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1820,11 +1836,33 @@ the given level.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_opt_job_at_sp_level">
+<span class="sig-name descname"><span class="pre">get_opt_job_at_sp_level</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_opt_job_at_sp_level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_opt_job_at_sp_level" title="Link to this definition"></a></dt>
+<dd><p>Get the optimization job of this session that made the geometry of a species at the level of its sp job.</p>
+<p>There is none if the configured sp and opt levels differ, or if the method is composite. The levels that are
+compared are the ones the jobs run at, so an adaptive level replaces <code class="docutils literal notranslate"><span class="pre">level</span></code> where one applies.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>level</strong> (<a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a><em>, </em><em>optional</em>) – The sp level. Defaults to <code class="docutils literal notranslate"><span class="pre">self.sp_level</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The optimization job, whether or not its output can serve as the sp output.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>JobAdapter | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_opt_job_for_sp">
 <span class="sig-name descname"><span class="pre">get_opt_job_for_sp</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_opt_job_for_sp"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_opt_job_for_sp" title="Link to this definition"></a></dt>
 <dd><p>Get the optimization job of this session whose output holds the sp energy of a species.</p>
-<p>This job made the geometry of the species, and ran at the level that the sp job would run at. There is none
-if the configured sp and opt levels differ, if the method is composite, or for a TS at an xtb level.</p>
+<p>This is the job of <code class="docutils literal notranslate"><span class="pre">get_opt_job_at_sp_level</span></code>, unless the sp runs in Molpro, whose optimization output holds
+the full energy output of the starting geometry only, or in a software that is not known, or in xtb for a TS.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -1862,6 +1900,27 @@ reads as an empty queue only while ARC tracks no queue job there and the local s
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
 <dd class="field-even"><p><strong>SettingsError</strong> – If the queue command is missing on a server whose queue has not answered in this run.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_sp_software">
+<span class="sig-name descname"><span class="pre">get_sp_software</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_sp_software"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_sp_software" title="Link to this definition"></a></dt>
+<dd><p>Get the software the sp job of a species runs in, or <code class="docutils literal notranslate"><span class="pre">None</span></code> if its level does not resolve to one.
+The software is the one <code class="docutils literal notranslate"><span class="pre">Level.deduce_software</span></code> sets for the sp job type on the level the job runs at.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>level</strong> (<a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a><em>, </em><em>optional</em>) – The sp level. Defaults to <code class="docutils literal notranslate"><span class="pre">self.sp_level</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The software.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str | None</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2420,12 +2479,43 @@ Heavier monoatomics (e.g. [O], [N]) run DLPNO fine in ORCA and are left alone.</
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.report_missing_sp_energy">
+<span class="sig-name descname"><span class="pre">report_missing_sp_energy</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sp_path</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.report_missing_sp_energy"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.report_missing_sp_energy" title="Link to this definition"></a></dt>
+<dd><p>Record that no electronic energy could be read from the output that holds the sp energy of a species.
+Logs one ERROR and adds one error entry per output. The convergence of the species is not changed.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>sp_path</strong> (<em>str</em>) – The path to the output.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.report_running_jobs_snapshot">
 <span class="sig-name descname"><span class="pre">report_running_jobs_snapshot</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.report_running_jobs_snapshot"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.report_running_jobs_snapshot" title="Link to this definition"></a></dt>
 <dd><p>Overwrite <code class="docutils literal notranslate"><span class="pre">&lt;project&gt;/running_jobs.yml</span></code> with a timestamped snapshot of
 the currently running jobs and active pipes. If the payload is identical
 to the previous snapshot, the file is left untouched and only a one-line
 heartbeat is logged to ARC.log.</p>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.report_sp_at_opt_level">
+<span class="sig-name descname"><span class="pre">report_sp_at_opt_level</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.report_sp_at_opt_level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.report_sp_at_opt_level" title="Link to this definition"></a></dt>
+<dd><p>Log why a species gets an sp job although its optimization was done at the same level, once per species.
+Nothing is logged if no optimization of this session made its geometry at the sp level, or if the software
+of the level is known and is not Molpro.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>level</strong> (<a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a><em>, </em><em>optional</em>) – The sp level. Defaults to <code class="docutils literal notranslate"><span class="pre">self.sp_level</span></code>.</p></li>
+</ul>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py method">
