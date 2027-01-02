@@ -26,11 +26,12 @@ from arc.checks.common import get_imaginary_freqs, get_ts_validation_caution
 from arc.common import (
     ARC_PATH,
     NUMBER_BY_SYMBOL,
-    VERSION,
+    get_arc_release,
     get_git_commit,
     get_logger,
     is_str_float,
     is_str_int,
+    read_arc_release,
     read_yaml_file,
     save_yaml_file,
 )
@@ -90,6 +91,7 @@ from arc.parser_evidence import (
 
 logger = get_logger()
 
+JOB_LOG_KEYS = ('opt_log', 'coarse_opt_log', 'freq_log', 'sp_log', 'composite_log', 'neb_log', 'gsm_log')
 LEVEL_JOB_KEYS = ('opt', 'freq', 'sp', 'composite', 'irc')
 INPUT_OPTIONS_JOB_KEYS = ('opt', 'freq', 'sp', 'composite')
 LEVEL_DICT_STRIPPED_KEYS = ('repr', 'compatible_ess')
@@ -258,10 +260,8 @@ def write_output_yml(
 
     # ---- header ----------------------------------------------------------------
     doc['schema_version'] = OUTPUT_SCHEMA_VERSION
-    arc_git, _ = get_git_commit(ARC_PATH)
     doc['project'] = project
-    doc['arc_version'] = VERSION
-    doc['arc_git_commit'] = arc_git or None
+    doc.update(get_arc_release())
     arkane_version, arkane_git_commit = _get_arkane_provenance(project_directory, t0)
     doc['arkane_version'] = arkane_version
     doc['arkane_git_commit'] = arkane_git_commit
@@ -348,6 +348,7 @@ def write_output_yml(
 
     doc['arc_aec_yml_sha256'] = _get_recorded_aec_yml_sha256(aec_yml_sha256s)
     doc['gsm_level'] = _state_gsm_provenance(doc['transition_states'], project_directory)
+    doc['job_arc_releases'] = _get_job_arc_releases(doc['species'] + doc['transition_states'], project_directory)
 
     # ---- reactions --------------------------------------------------------------
     doc['reactions'] = [_rxn_to_dict(rxn, irc_requested=irc_requested, output_dict=output_dict)
@@ -415,6 +416,22 @@ GSM_XTB_CHARGE_REGEX = re.compile(r'(?:^|\s)--chrg\s+(-?\d+)(?:\s|$)')
 GSM_XTB_UHF_REGEX = re.compile(r'(?:^|\s)--uhf\s+(\d+)(?:\s|$)')
 GSM_XTB_VERSION_REGEX = re.compile(r'^\s*\*?\s*(xtb version\s+\S.*)$')
 GSM_XTB_SCAN_LINE_LIMIT = 800
+
+
+def _get_job_arc_releases(records: list[dict], project_directory: str) -> dict[str, dict | None]:
+    """
+    Which ARC ran each job whose log the species and TS records name (``JOB_LOG_KEYS``, ``irc_logs`` and the
+    ``source_log`` of each rotor scan), keyed by the run-relative log path as the records state it.
+
+    A value is the ``arc_version`` and ``arc_git_commit`` recorded in the job's folder (``read_arc_release``), or
+    ``None`` for a job with no record.
+    """
+    logs = list()
+    for record in records:
+        logs.extend(record.get(key) for key in JOB_LOG_KEYS)
+        logs.extend(record.get('irc_logs') or list())
+        logs.extend(scan.get('source_log') for scan in record.get('rotor_scans') or list())
+    return {log: read_arc_release(os.path.join(project_directory, log)) for log in logs if log}
 
 
 def _gsm_xtbout_paths(gsm_log: str | None, project_directory: str) -> list[str]:
@@ -1056,6 +1073,35 @@ def _get_conformer_ess(spc,
         version.append(banner if program is not None else None)
         native_log.append(native if program is not None else None)
     return software, version, native_log
+
+
+def _get_conformer_arc_releases(spc,
+                                n_conformers: int,
+                                ) -> tuple[list[dict | None], list[dict | None]]:
+    """
+    Build ``conformer_arc_releases`` and ``conformer_energy_arc_releases``, each with one entry per exported
+    conformer: the version and git commit of the ARC that ran the conformer optimization the geometry was parsed
+    from (``conformer_arc_releases`` of the species), and of the ARC that ran the job whose electronic energy
+    ``conformer_energies`` holds (the ``'arc_release'`` of its energy source). Both were recorded when the value was
+    parsed, since a later job of the same conformer runs in the same folder.
+
+    An entry is ``None`` where no job produced the value, or where none was recorded.
+
+    Args:
+        spc: The species (an ``ARCSpecies`` or anything with the same conformer attributes).
+        n_conformers (int): The number of exported conformers.
+
+    Returns:
+        tuple: ``(conformer_arc_releases, conformer_energy_arc_releases)``.
+    """
+    def _padded(attr: str) -> list:
+        values = getattr(spc, attr, None)
+        values = list(values) if isinstance(values, (list, tuple)) else list()
+        return (values + [None] * n_conformers)[:n_conformers]
+
+    return ([release if isinstance(release, dict) else None for release in _padded('conformer_arc_releases')],
+            [source.get('arc_release') if isinstance(source, dict) and energy is not None else None
+             for energy, source in zip(_padded('conformer_energies'), _padded('conformer_energy_sources'))])
 
 
 def _get_conformers_isotopes(spc, conformers: list, project_directory: str) -> list[list[int] | None]:
@@ -3106,6 +3152,8 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['conformers_isotopes'] = _get_conformers_isotopes(spc, raw_conformers, project_directory)
         d['conformer_ess_software'], d['conformer_ess_version'], d['conformer_ess_native_log'] = \
             _get_conformer_ess(spc, len(raw_conformers), project_directory)
+        d['conformer_arc_releases'], d['conformer_energy_arc_releases'] = \
+            _get_conformer_arc_releases(spc, len(raw_conformers))
     d['conformer_levels'], d['conformer_energy_kind'], d['conformer_energy_level'], d['conformer_force_field'] = \
         _conformer_provenance_to_fields(spc, len(raw_conformers), d.get('conformer_ess_software'))
     d['conformer_input_options'], d['conformer_energy_input_options'] = \

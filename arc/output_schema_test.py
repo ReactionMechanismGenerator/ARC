@@ -1277,7 +1277,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
     ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
     rotor, the new ``schema_version``, ``skipped_ts_methods`` on TS records, and ``optical_isomers_cause``,
     ``ring_check_dropped_bonds``, ``harmonic_fallback_torsions``, ``n_harmonic_fallback_torsions`` and
-    ``n_ring_torsions`` on each statmech.
+    ``n_ring_torsions`` on each statmech. The ``job_arc_releases`` of the document, and ``conformer_arc_releases`` and
+    ``conformer_energy_arc_releases`` of its records, state null for every job, since the fixtures record no ARC.
 
     The earlier documents were written from the same fixtures. The run-time header values (``arc_git_commit``,
     ``arc_version``, ``datetime_completed`` and the evidence ``document_id``) are nulled in both.
@@ -1327,6 +1328,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
                 else ('is_cyclic', 'internal_rotors', 'sp_energy_method_taken', 'ess_native_logs')
             if 'conformers' in record:
                 keys += ('conformer_ess_native_log',)
+                for key in ('conformer_arc_releases', 'conformer_energy_arc_releases'):
+                    self.assertEqual(record.pop(key), [None] * len(record['conformers']))
             stripped = {key: record.pop(key) for key in keys}
             for key in ('conformer_verified', 'conformer_verified_cause', 'conformer_change_pending'):
                 self.assertIsNone(record.pop(key))
@@ -1343,6 +1346,7 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             self.assertEqual(statmech.pop('n_harmonic_fallback_torsions'), len(fallback))
             self.assertEqual(statmech.pop('n_ring_torsions'), 0)
             added.append(stripped)
+        self.assertEqual(set(document.pop('job_arc_releases').values()) - {None}, set())
         self.assert_equal_documents(self.without_run_time_values(document), expected)
         return added
 
@@ -2230,6 +2234,25 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
             del document['species'][0][key]
         self.assert_invalid(document, 'conformer_ess_software')
 
+    def test_the_arc_release_keys_are_optional_nullable_and_closed(self):
+        """A document without them validates; an entry is null or states both keys; the conformer lists go together"""
+        release = {'arc_version': '1.1.0', 'arc_git_commit': None}
+        document = copy.deepcopy(self.document)
+        del document['job_arc_releases']
+        for key in ('conformer_arc_releases', 'conformer_energy_arc_releases'):
+            del document['species'][0][key]
+        self.assert_valid(document)
+        document['job_arc_releases'] = {'calcs/Species/H2/opt_a1/output.out': release,
+                                        'calcs/Species/H2/sp_a2/output.out': None}
+        document['species'][0]['conformer_arc_releases'] = [release, None]
+        self.assert_invalid(document, 'conformer_energy_arc_releases')
+        document['species'][0]['conformer_energy_arc_releases'] = [None, release]
+        self.assert_valid(document)
+        document['job_arc_releases'] = {'calcs/Species/H2/opt_a1/output.out': {'arc_git_commit': 'a' * 40}}
+        self.assert_invalid(document, 'arc_version')
+        document['job_arc_releases'] = {'calcs/Species/H2/opt_a1/output.out': {**release, 'branch': 'main'}}
+        self.assert_invalid(document, 'branch')
+
     def test_an_unknown_ts_adapters_source_is_rejected(self):
         """The ts_adapters source vocabulary is closed."""
         self.document['ts_adapters'] = {'adapters': ['linear'], 'source': 'somewhere'}
@@ -2823,6 +2846,8 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         del self.species['conformer_ess_software']
         del self.species['conformer_ess_version']
         del self.species['conformer_ess_native_log']
+        del self.species['conformer_arc_releases']
+        del self.species['conformer_energy_arc_releases']
         self.assert_invalid(self.document, 'conformer_levels')
         self.species['conformer_levels'] = None
         self.assert_invalid(self.document, 'conformer_energy_kind')

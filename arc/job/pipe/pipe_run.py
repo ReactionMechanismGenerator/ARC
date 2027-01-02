@@ -26,7 +26,7 @@ except ImportError:
     psutil = None
 
 import arc.parser.parser as parser
-from arc.common import ARC_PATH, get_logger
+from arc.common import ARC_PATH, get_logger, read_arc_release
 from arc.imports import pipe_submit, settings
 
 from arc.job.local import SUBMISSION_CAP_REACHED
@@ -807,8 +807,8 @@ def task_input_options(attempt_dir: str, label: str) -> str | None:
 
 def _ingest_conf_opt(run_id, pipe_root, spec, state, species_dict, label, conformer_index):
     """
-    Ingest a completed conf_opt task: update the geometry and the opt-level energy, and record the task's level, log
-    and the input options its worker reported.
+    Ingest a completed conf_opt task: update the geometry and the opt-level energy, and record the task's level, log,
+    ARC release and the input options its worker reported.
     Where the optimized geometry parses but the energy does not, the energy is ``None`` with no recorded kind.
     """
     attempt_dir = get_task_attempt_dir(pipe_root, spec.task_id, state.attempt_index)
@@ -827,14 +827,16 @@ def _ingest_conf_opt(run_id, pipe_root, spec, state, species_dict, label, confor
         return
     if conformer_index < len(species.conformers) and xyz is not None:
         input_options = task_input_options(attempt_dir, label)
+        arc_release = read_arc_release(output_file)
         species.conformers[conformer_index] = xyz
         species.record_conformer_geometry_level(conformer_index, _task_level(spec), log_path=str(output_file),
-                                                input_options=input_options)
+                                                input_options=input_options, arc_release=arc_release)
         if conformer_index < len(species.conformer_energies):
             species.conformer_energies[conformer_index] = e_elect
             species.record_conformer_energy_source(
                 conformer_index, CONFORMER_ENERGY_KIND_ELECTRONIC if e_elect is not None else None,
-                _task_level(spec), input_options=input_options if e_elect is not None else None)
+                _task_level(spec), input_options=input_options if e_elect is not None else None,
+                arc_release=arc_release if e_elect is not None else None)
 
 
 def _ingest_conf_sp(run_id, pipe_root, spec, state, species_dict, label, conformer_index):
@@ -858,7 +860,8 @@ def _ingest_conf_sp(run_id, pipe_root, spec, state, species_dict, label, conform
     if conformer_index < len(species.conformer_energies) and e_elect is not None:
         species.conformer_energies[conformer_index] = e_elect
         species.record_conformer_energy_source(conformer_index, CONFORMER_ENERGY_KIND_ELECTRONIC, _task_level(spec),
-                                               input_options=task_input_options(attempt_dir, label))
+                                               input_options=task_input_options(attempt_dir, label),
+                                               arc_release=read_arc_release(output_file))
 
 
 def _ingest_ts_guess_batch(run_id, pipe_root, spec, state, species_dict, label):

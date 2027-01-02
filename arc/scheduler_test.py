@@ -59,7 +59,8 @@ from arc.job.ssh import SSHClient
 from arc.job.trsh import GaussianRemedies, MolproRemedies, QChemRemedies, determine_ess_status, trsh_ess_job
 from arc.testing.qchem_outputs import qchem_irc_truncations
 from arc.level import Level, get_freq_level_for_composite_method
-from arc.output import _get_internal_rotors, _rxn_to_dict, _spc_to_dict, _statmech_to_dict, write_output_yml
+from arc.output import (EnergyCorrections, _get_conformer_arc_releases, _get_internal_rotors, _rxn_to_dict, _spc_to_dict,
+                        _statmech_to_dict, write_output_yml)
 from arc.plotter import save_conformers_file
 from arc.processor import not_verified_causes
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
@@ -10141,6 +10142,61 @@ H       1.07909286   -1.35116195   -0.33912189""")
         retry = sched.job_dict['C2H6']['opt'][names[-1]]
         self.assertEqual(retry.args['keyword'], {'opt': 'opt=(verytight)'})
 
+    def test_each_job_keeps_the_arc_release_that_ran_it_through_a_restart(self):
+        """
+        Test that output.yml names, for each job, the ARC that submitted it: an opt that ended before a restart
+        under another ARC, a freq that was running through it, and an sp that the restarted ARC submitted. A job with
+        no record, as an older ARC leaves it, stays null.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_test_job_arc_release_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        old, new = ({'arc_version': '1.1.0', 'arc_git_commit': commit * 40} for commit in 'ab')
+        level = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        restart_path = os.path.join(project_directory, 'restart.yml')
+
+        def scheduler(restart_dict):
+            return Scheduler(project='test_job_arc_release', ess_settings=self.ess_settings,
+                             species_list=[ARCSpecies(label='iC3H7', smiles='C[CH]C')], opt_level=level,
+                             freq_level=level, sp_level=level, project_directory=project_directory,
+                             restart_dict=restart_dict, testing=True, job_types=self.job_types1)
+
+        def run(sched, job_type):
+            sched.run_job(label='iC3H7', job_type=job_type, level_of_theory=level, job_adapter='gaussian')
+            return list(sched.job_dict['iC3H7'][job_type].values())[-1]
+
+        with patch.object(JobAdapter, '_dispatch_execution'), \
+                patch('arc.job.adapter.get_default_pool'), \
+                patch.object(JobAdapter, 'write_initiated_job_to_csv_file'), \
+                patch.object(Scheduler, 'check_max_simultaneous_jobs_limit', return_value=SUBMIT):
+            with patch('arc.job.adapter.get_arc_release', return_value=old):
+                sched = scheduler(dict())
+                opt, freq, composite = run(sched, 'opt'), run(sched, 'freq'), run(sched, 'composite')
+                freq.job_id, freq.job_status[0] = '123', 'running'
+                sched.running_jobs['iC3H7'] = [freq.job_name]
+                sched.save_restart_dict()
+            os.remove(os.path.join(composite.local_path, 'arc_release.yml'))
+            with patch('arc.job.adapter.get_arc_release', return_value=new):
+                sched = scheduler(read_yaml_file(restart_path))
+                self.assertEqual(list(sched.job_dict['iC3H7']['freq']), [freq.job_name])
+                sp = run(sched, 'sp')
+        paths = sched.output['iC3H7']['paths']
+        for key, job, log in [('geo', opt, 'opt'), ('freq', freq, 'freq'), ('sp', sp, 'opt'),
+                              ('composite', composite, 'opt')]:
+            shutil.copy(os.path.join(ARC_TESTING_PATH, log, 'iC3H7.out'), job.local_path_to_output_file)
+            paths[key] = job.local_path_to_output_file
+        with patch('arc.output._compute_point_groups', return_value=dict()), \
+                patch('arc.output._compute_species_corrections', return_value=dict()), \
+                patch('arc.output._get_energy_corrections', return_value=EnergyCorrections(None, None, None, None)), \
+                patch('arc.output.get_arc_release', return_value=new):
+            write_output_yml(project='test_job_arc_release', project_directory=project_directory,
+                             species_dict=sched.species_dict, reactions=list(), output_dict=sched.output,
+                             opt_level=level, freq_level=level, sp_level=level)
+        document = read_yaml_file(os.path.join(project_directory, 'output', 'output.yml'))
+        self.assertEqual(document['arc_git_commit'], new['arc_git_commit'])
+        record, releases = document['species'][0], document['job_arc_releases']
+        self.assertEqual(releases, {record['opt_log']: old, record['freq_log']: old, record['sp_log']: new,
+                                    record['composite_log']: None})
+
     @patch('arc.scheduler.Scheduler.check_max_simultaneous_jobs_limit')
     @patch('arc.scheduler.job_factory')
     def test_run_job_records_the_remote_project_path_of_each_server(self, mock_job_factory, mock_limit):
@@ -17563,6 +17619,50 @@ class TestConformerProvenanceRecording(unittest.TestCase):
         self.assertEqual(self.spc.conformer_energies, [None] * 3)
         self.assertEqual(self.spc.conformer_levels, [None] * 3)
         self.assertEqual(self.spc.conformer_energy_sources, [None] * 3)
+
+    def test_a_conformer_job_records_the_arc_release_beside_its_log(self):
+        """Test that the energy source names the ARC recorded in the job's folder, and nothing when there is none"""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        log = shutil.copy(self.LOG_0, os.path.join(folder, 'output.out'))
+        self.parse(self.make_job(log, self.sp_level, job_type='conf_sp'), 0)
+        self.assertNotIn('arc_release', self.spc.conformer_energy_sources[0])
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'a' * 40}
+        save_yaml_file(os.path.join(folder, 'arc_release.yml'), release)
+        shutil.copy(self.LOG_0, log)
+        self.parse(self.make_job(log, self.sp_level, job_type='conf_sp'), 0)
+        self.assertEqual(self.spc.conformer_energy_sources[0]['arc_release'], release)
+        self.assertEqual(ARCSpecies(species_dict=self.spc.as_dict()).conformer_energy_sources[0]['arc_release'],
+                         release)
+
+    def test_a_respawn_in_the_same_folder_keeps_the_arc_release_of_the_geometry(self):
+        """
+        Test that a geometry parsed under one ARC keeps its release when a restarted, newer ARC runs the conformer
+        again in the same folder and that job does not converge, and takes the new release once one does.
+        """
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        log = os.path.join(folder, 'output.out')
+        old, new = ({'arc_version': '1.1.0', 'arc_git_commit': commit * 40} for commit in 'ab')
+
+        def execute(release):
+            with patch('arc.job.adapter.get_arc_release', return_value=release):
+                JobAdapter.write_arc_release_file(SimpleNamespace(local_path=folder, job_name='conf_opt_0'))
+            shutil.copy(self.LOG_0, log)
+
+        execute(old)
+        self.parse(self.make_job(log, self.sp_level), 0)
+        restored = ARCSpecies(species_dict=self.spc.as_dict())
+        self.sched.species_dict[self.spc.label] = self.spc = restored
+        execute(new)
+        failed = self.make_job(log, self.sp_level)
+        failed.job_status = ['done', {'status': 'unconverged', 'keywords': list(), 'error': '', 'line': ''}]
+        failed.times_rerun = 1
+        self.parse(failed, 0)
+        self.assertEqual(self.spc.conformer_arc_releases, [old, None])
+        self.assertEqual(_get_conformer_arc_releases(self.spc, 2)[0], [old, None])
+        self.parse(self.make_job(log, self.sp_level), 0)
+        self.assertEqual(self.spc.conformer_arc_releases, [new, None])
 
     def test_each_conformer_job_records_the_options_it_wrote(self):
         """Test that a conf_opt's options describe the geometry and its energy, and a conf_sp's only the energy"""

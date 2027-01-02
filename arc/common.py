@@ -8,6 +8,7 @@ VERSION is the full ARC version, using `semantic versioning <https://semver.org/
 
 import ast
 import datetime
+import functools
 import logging
 import math
 import os
@@ -50,6 +51,7 @@ except ImportError:
 # Absolute path to the ARC folder.
 ARC_PATH = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 ARC_TESTING_PATH = os.path.join(ARC_PATH, 'arc', 'testing')
+ARC_RELEASE_FILENAME = 'arc_release.yml'
 
 VERSION = '1.1.0'
 
@@ -396,7 +398,7 @@ def log_header(project: str,
     paths_dict = {'ARC': ARC_PATH}
     for repo, path in paths_dict.items():
         # Extract HEAD git commit.
-        head, date = get_git_commit(path)
+        head, date = get_arc_git_head()
         branch_name = get_git_branch(path)
         if head != '' and date != '':
             logger.log(level, f'The current git HEAD for {repo} is:')
@@ -506,6 +508,58 @@ def get_git_commit(path: str | None = None) -> tuple[str, str]:
         except (subprocess.CalledProcessError, OSError):
             return head, date
     return head, date
+
+
+@functools.lru_cache(maxsize=1)
+def get_arc_git_head() -> tuple[str, str]:
+    """
+    Get the git HEAD of the ARC checkout as it was when this process first asked for it.
+
+    The ARC log header asks for it at start-up, so a checkout that is updated while ARC runs does not change it.
+
+    Returns: tuple
+        The git HEAD commit hash and the git HEAD commit date, each as a string, empty if they cannot be determined.
+    """
+    return get_git_commit(ARC_PATH)
+
+
+def get_arc_release() -> dict[str, str | None]:
+    """
+    Get the version and the git commit of the ARC that is running, see :func:`get_arc_git_head`.
+
+    Returns: dict
+        ``{'arc_version': <version>, 'arc_git_commit': <commit hash, or None if it cannot be determined>}``.
+    """
+    return {'arc_version': VERSION, 'arc_git_commit': get_arc_git_head()[0] or None}
+
+
+def read_arc_release(log_path: str | None) -> dict[str, str | None] | None:
+    """
+    Read which ARC ran the job that wrote a log, as recorded in the job's folder (``ARC_RELEASE_FILENAME``).
+
+    Args:
+        log_path (str, optional): The path of a log in the job's folder.
+
+    Returns: dict | None
+        The ``arc_version`` and ``arc_git_commit`` of that ARC, or ``None`` if the folder holds no readable record,
+        e.g., because an ARC that did not write one ran the job, if there is no log, or if the log is older than the
+        record: it is then the log of an earlier job in the same folder.
+    """
+    path = os.path.join(os.path.dirname(log_path), ARC_RELEASE_FILENAME) if log_path else None
+    if path is None or not os.path.isfile(path) or not os.path.isfile(log_path):
+        return None
+    try:
+        if os.path.getmtime(log_path) < os.path.getmtime(path):
+            return None
+        content = read_yaml_file(path)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+        logger.warning(f'Could not read the ARC release recorded in {path}: {type(e).__name__}: {e}')
+        return None
+    if not isinstance(content, dict):
+        return None
+    release = {key: content.get(key) if isinstance(content.get(key), str) and content[key] else None
+               for key in ('arc_version', 'arc_git_commit')}
+    return release if any(release.values()) else None
 
 
 def get_git_branch(path: str | None = None) -> str:

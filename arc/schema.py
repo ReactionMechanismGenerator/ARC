@@ -158,6 +158,7 @@ class Species(BaseModel):
     chosen_ts_method: str | None = None
     compute_thermo: Flag | None = None
     conf_is_isomorphic: Flag | None = None
+    conformer_arc_releases: list | None = None
     conformer_energies: list | None = None
     conformer_energy_sources: list | None = None
     conformer_input_options: list | None = None

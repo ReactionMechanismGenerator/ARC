@@ -1039,7 +1039,8 @@ class TestSchemaDrift(unittest.TestCase):
         ts.ts_atom_map = {'ts_label': 'TS0', 'reactants': [0, 1, 2], 'products': [0, 1, 2]}
         ts.ts_atom_map_unavailable_reason = 'not_recorded'
         spc_dict, ts_dict = spc.as_dict(), ts.as_dict()
-        for key in ('conformer_levels', 'conformer_logs', 'conformer_input_options', 'conformer_energy_sources',
+        for key in ('conformer_levels', 'conformer_logs', 'conformer_input_options', 'conformer_arc_releases',
+                    'conformer_energy_sources',
                     'e0_atom_corrections_applied', 'e0_bond_corrections_applied', 'e0_aec_yml_sha256',
                     'arkane_rotor_modes'):
             self.assertIn(key, spc_dict)

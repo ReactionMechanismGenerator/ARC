@@ -26,6 +26,7 @@ output.yml
 ├── project
 ├── arc_version
 ├── arc_git_commit?
+├── job_arc_releases: {<run-relative log path>: {arc_version?, arc_git_commit?}?}
 ├── arkane_version?
 ├── arkane_git_commit?
 ├── rmg_database: {path_kind, git_commit?, version?, quantum_corrections_sha256?}
@@ -63,6 +64,7 @@ output.yml
 │       ├── xyz?, xyz_isotopes?
 │       ├── conformers, conformer_energies, conformers_isotopes   (all omitted when none were screened)
 │       ├── conformer_ess_software, conformer_ess_version, conformer_ess_native_log   (omitted with conformers)
+│       ├── conformer_arc_releases, conformer_energy_arc_releases   (omitted with conformers)
 │       ├── conformer_levels?, conformer_energy_kind?, conformer_energy_level?, conformer_force_field?
 │       ├── conformer_input_options?, conformer_energy_input_options?
 │       ├── sp_energy_hartree?, sp_energy_method_taken?, zpe_hartree?, opt_converged?
@@ -184,7 +186,8 @@ TS entries share all species fields but add IRC/NEB/method fields and always hav
 | `schema_version` | `str` | Output contract version, emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift. See [Version history](#version-history) |
 | `project` | `str` | ARC project name |
 | `arc_version` | `str` | ARC version string |
-| `arc_git_commit` | `str?` | ARC repo HEAD commit hash |
+| `arc_git_commit` | `str?` | HEAD commit hash of the ARC that wrote this document, read once when that ARC started |
+| `job_arc_releases` | `dict` | Which ARC ran each job, keyed by run-relative log path. See [ARC provenance of each job](#arc-provenance-of-each-job) |
 | `arkane_version` | `str?` | Version of the Arkane (RMG-Py) install ARC invoked for this run, whether or not that run produced corrections; `null` when it cannot be resolved |
 | `arkane_git_commit` | `str?` | RMG-Py (Arkane) repo HEAD commit hash, from the same install as `arkane_version` |
 | `rmg_database` | `dict` | The identity of the quantum corrections tables Arkane used: `{path_kind, git_commit, version, quantum_corrections_sha256}`. Arkane reads `quantum_corrections/data.py` from the database its own `rmgpy` settings point at (`arkane.encorr.data.quantum_corrections_path`, reported by the RMG conda environment), which is not necessarily the file under ARC's `RMG_DB_PATH`; `quantum_corrections_sha256` is the SHA-256 of that file's bytes. `path_kind` is `"git"` when it lies in a git checkout (`git_commit` is then its `HEAD`, read from the `.git` files without running git), `"package"` when it lies inside a conda prefix that lists the `rmgdatabase` package (`version` is then that package's version, and there is no commit), and `"unknown"` otherwise. `path_kind` is `"git"` only when the database root, three directories above that file (`<root>/input/quantum_corrections/data.py`), holds a `.git`; an unrelated repository further up is not taken for it. The tables themselves come from the file Arkane loaded. When the file ARC matches its correction keys against under `RMG_DB_PATH` has another digest, a matched key may be missing or different in Arkane's file, and ARC logs a warning. Each value but `path_kind` is `null` when it cannot be determined. The digest identifies the `data.py` tables only: atom energies ARC renders from its own `data/AEC.yml` are identified by `arc_aec_yml_sha256`, and two runs with the same digest can still have used different atom energies. Always emitted, never raises |
@@ -213,6 +216,32 @@ the Arkane fields entirely. Naming the Arkane install in the sidecar lets a read
 identify the software ARC invoked without holding `output.yml` alongside it; both
 files report it from the single resolution described under
 [Arkane provenance](#arkane-provenance), so they cannot disagree.
+
+### ARC provenance of each job
+
+`arc_version` and `arc_git_commit` name the ARC that wrote the document. After a restart under newer code that is not
+the ARC that ran the earlier jobs, so `job_arc_releases` states the ARC of each job:
+
+```yaml
+arc_version: 1.1.0
+arc_git_commit: 9f1c...      # the ARC that wrote this file
+job_arc_releases:
+  calcs/Species/CH4/opt_a12/output.out: {arc_version: 1.1.0, arc_git_commit: 3b07...}
+  calcs/Species/CH4/freq_a31/output.out: {arc_version: 1.1.0, arc_git_commit: 9f1c...}
+  calcs/Species/CH4/sp_a8/output.out: null
+```
+
+The keys are the log paths exactly as the records state them: `opt_log`, `coarse_opt_log`, `freq_log`, `sp_log`,
+`composite_log`, `neb_log`, `gsm_log`, each entry of `irc_logs`, and the `source_log` of each rotor scan. Two records or
+fields that name the same log share one entry. Screened conformers have no log path in the document, so
+`conformer_arc_releases` and `conformer_energy_arc_releases` of each record state theirs, in lockstep with `conformers`.
+
+ARC writes `arc_release.yml` into a job's local folder when it submits or runs the job. A restarted ARC does not rewrite
+the file of a job it only resumes tracking, and a pipe worker writes its own. A conformer that is run again reuses
+its folder, so ARC reads the file when it parses the conformer and keeps the result with the geometry and the energy.
+The value is `null` when the folder has no such file, which is so for every job run by an ARC that did not write it or
+could not (e.g. a full disk), and when the log is older than the file, which then describes a later job in the same
+folder. An unknown ARC is never replaced by the header's. `arc_git_commit` inside an entry is `null` when that ARC could not read its own commit.
 
 ### Arkane provenance
 
@@ -459,7 +488,7 @@ one-based-index, calculation-DAG, or payload nesting conversion.
 
 ### Screened Conformers
 
-`conformers`, `conformer_energies`, `conformers_isotopes`, `conformer_ess_software`, `conformer_ess_version` and `conformer_ess_native_log` are **omitted** (absent, not `null`) when ARC
+`conformers`, `conformer_energies`, `conformers_isotopes`, `conformer_ess_software`, `conformer_ess_version`, `conformer_ess_native_log`, `conformer_arc_releases` and `conformer_energy_arc_releases` are **omitted** (absent, not `null`) when ARC
 screened no conformers for the species, so a consumer must use `.get()` rather than
 indexing. `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`, `conformer_force_field`,
 `conformer_input_options` and `conformer_energy_input_options` are always present and are `null` in that case.
@@ -472,6 +501,8 @@ indexing. `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`,
 | `conformer_ess_software` | `list[str?]` | In lockstep with `conformers`: the ESS that ran the conformer optimization that produced each conformer geometry, identified from that optimization log (recorded in `conformer_logs`) by the same identification as `ess_software`. A conformer single point does not change it: when conformer single points ran, the scheduler may write the single point's geometry into `conformers[i]`, while this entry still names the optimization log, so it is not the program of the single-point energy (`conformer_energy_level` states that level). An entry is `null` for a conformer whose geometry came from no ESS optimization (a force-field geometry, a conformer whose optimization failed, a user-supplied one), whose log was not recorded (a restart written before the log was recorded), or whose log is missing from disk or states no program. Omitted with `conformers` |
 | `conformer_ess_version` | `list[str?]` | In lockstep with `conformers`: the full banner the program printed in that same log, as for `ess_versions`. `null` wherever the matching `conformer_ess_software` entry is `null`, and when the optimization log states no banner. Omitted with `conformers` |
 | `conformer_ess_native_log` | `list[str?]` | In lockstep with `conformers`: the run-relative path of the program's own log that the same optimization log names beside itself, as for `ess_native_logs` (the `pyscf.log` of a PySCF conformer optimization). `null` wherever the matching `conformer_ess_software` entry is `null`, and when that log is the program's own log or names no native log that exists inside the project directory. Omitted with `conformers` |
+| `conformer_arc_releases` | `list[dict?]` | In lockstep with `conformers`: the `{arc_version, arc_git_commit}` of the ARC that ran the optimization each geometry was parsed from, recorded when it was parsed. `null` for a geometry that was not optimized and for a job with no record of its ARC. Omitted with `conformers` |
+| `conformer_energy_arc_releases` | `list[dict?]` | In lockstep with `conformers`: the same, for the job whose electronic energy `conformer_energies` holds (the optimization or a conformer single point). `null` for a conformer without an energy and for a force-field energy as well. Omitted with `conformers` |
 | `conformer_levels` | `list[dict?]?` | In lockstep with `conformers` (always the same length): the level of the conformer optimization job that produced each geometry. An entry is `null` for a geometry that was never optimized (a force-field geometry, including the one kept by a conformer whose optimization failed, or a user-supplied one) and for one whose level was not recorded (a restart written before this key existed). It is the level of the job that produced the geometry, so conformer troubleshooting at another level shows up here. A conformer single point does not change it. The whole key is `null` when the record has no conformers, which includes every transition state (TS guesses are not exported as conformers) |
 | `conformer_energy_kind` | `str?` | `"force_field_kcal_mol"` when every energy held in `conformer_energies` is a force-field energy known to be in kcal/mol for the force field and backend that computed it; `"electronic_kj_mol"` when every one is an electronic energy in kJ/mol parsed from an ESS log. `null` when there is no energy, when the list mixes the two kinds (some conformers optimized, others still holding force-field energies), when the origin of an energy was not recorded (older restarts, energies read from a user-supplied conformers file), when an energy is a placeholder that no force field computed (the cheat-sheet, monoatomic and diatomic species), and when the force field's energy unit is not known to be kcal/mol (OpenBabel's UFF and Ghemical energies are kJ/mol) |
 | `conformer_force_field` | `str?` | The force field and backend that produced `conformer_energies`, e.g. `"MMFF94s (rdkit)"`. RDKit falls back from MMFF to UFF when MMFF cannot be set up, and then it reads `"UFF (rdkit)"`. Set when every energy held came from one force field and backend, including one whose unit is not known to be kcal/mol (`conformer_energy_kind` is then `null`). `null` when there is no energy, for electronic energies, for placeholder energies, when the energies came from different force fields or backends, and when it was not recorded (older restarts) |
@@ -1396,7 +1427,7 @@ What each `schema_version` of `output.yml` added or changed.
 
 ### 1.4
 
-`1.4` adds `is_cyclic` to species records, `ess_native_logs`, `conformer_ess_native_log` and `internal_rotors` to species and TS records, `delocalised` to every entry of `statmech.torsions`, `statmech.rejected_torsions` and `statmech.unresolved_torsions`, the optional `sp_energy_method_taken` to species and TS records, the optional `thermo_discarded_reason` to species records and the optional `reverse_rate_computed` to a reaction's `kinetics`, and the value `harmonic` to `statmech.torsions[].treatment`, for a conformer Arkane kept no rotor for. `1.4` also holds the optional `statmech.optical_isomers_cause`, `statmech.ring_check_dropped_bonds`, `statmech.harmonic_fallback_torsions`, `statmech.n_harmonic_fallback_torsions` and `statmech.n_ring_torsions`. Writers that declare `1.1` and earlier `1.4` builds differ in whether they emit them, and an absent one says nothing about the species. The same holds for the optional header key `ts_adapters` and the TS records' optional `skipped_ts_methods`, which `main`'s later `1.1` writers and `1.4` writers that include them emit: where one is absent from a document of another writer, that says nothing about the adapters of the run. `1.4` states in `ess_software` the program an in-core job ran (`pyscf`), named by the `output.yml` the job handed its results over in, where earlier writers stated ARC's parser name `yaml`, and so do `conformer_ess_software` and a rotor scan's `ess_software`. Earlier `1.4` builds and the `1.3` writers wrote a `null` `treatment` for a conformer Arkane kept no rotor for, so a `null` `treatment` next to `statmech.arkane_rotors_applied: 0` does not say the torsion was not harmonic.
+`1.4` adds `is_cyclic` to species records, `ess_native_logs`, `conformer_ess_native_log` and `internal_rotors` to species and TS records, `delocalised` to every entry of `statmech.torsions`, `statmech.rejected_torsions` and `statmech.unresolved_torsions`, the optional `sp_energy_method_taken` to species and TS records, the optional `thermo_discarded_reason` to species records and the optional `reverse_rate_computed` to a reaction's `kinetics`, and the value `harmonic` to `statmech.torsions[].treatment`, for a conformer Arkane kept no rotor for. `1.4` also holds the optional `statmech.optical_isomers_cause`, `statmech.ring_check_dropped_bonds`, `statmech.harmonic_fallback_torsions`, `statmech.n_harmonic_fallback_torsions` and `statmech.n_ring_torsions`. Writers that declare `1.1` and earlier `1.4` builds differ in whether they emit them, and an absent one says nothing about the species. The same holds for the optional header key `ts_adapters` and the TS records' optional `skipped_ts_methods`, which `main`'s later `1.1` writers and `1.4` writers that include them emit: where one is absent from a document of another writer, that says nothing about the adapters of the run. The same holds for `job_arc_releases`, `conformer_arc_releases` and `conformer_energy_arc_releases`, which earlier `1.4` builds do not emit: where they are absent, the ARC of every job is unknown. `1.4` states in `ess_software` the program an in-core job ran (`pyscf`), named by the `output.yml` the job handed its results over in, where earlier writers stated ARC's parser name `yaml`, and so do `conformer_ess_software` and a rotor scan's `ess_software`. Earlier `1.4` builds and the `1.3` writers wrote a `null` `treatment` for a conformer Arkane kept no rotor for, so a `null` `treatment` next to `statmech.arkane_rotors_applied: 0` does not say the torsion was not harmonic.
 
 The reactions' optional `ts_validation_caution` is written, where it applies, by writers whose `arc_git_commit` includes commit 2da8bd746 (main's `1.1` writer from that commit on, and `1.4` writers that include it). Documents from any other writer, including earlier `1.1` builds, the `1.2` and `1.3` writers and `1.4` builds without that commit, never carry it, so in those documents an absent `ts_validation_caution` says nothing about the TS.
 

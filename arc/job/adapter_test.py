@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import paramiko
 
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_RELEASE_FILENAME, ARC_TESTING_PATH, read_yaml_file
 from arc.exceptions import QueueQueryError, ServerError
 from arc.imports import settings
 from arc.job.adapter import JobAdapter, JobEnum, JobTypeEnum, JobExecutionTypeEnum
@@ -718,6 +718,37 @@ class _MinimalAdapter(JobAdapter):
     def set_input_file_memory(self): pass
     def upload_during_execution(self): pass
     def _log_job_execution(self): pass
+    def write_arc_release_file(self): pass
+
+
+class TestWriteArcReleaseFile(unittest.TestCase):
+    """Contains unit tests for JobAdapter.write_arc_release_file()."""
+
+    def setUp(self):
+        self.adapter = _MinimalAdapter(server='local')
+        self.adapter.local_path = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.adapter.local_path, ignore_errors=True)
+        self.path = os.path.join(self.adapter.local_path, ARC_RELEASE_FILENAME)
+
+    def write(self, commit):
+        """Record an ARC release with the given commit."""
+        with patch('arc.job.adapter.get_arc_release', return_value={'arc_version': '1.1.0', 'arc_git_commit': commit}):
+            JobAdapter.write_arc_release_file(self.adapter)
+
+    def test_a_later_job_replaces_the_record(self):
+        """Test that the record names the ARC of the last job executed in the folder"""
+        self.write('a' * 40)
+        self.write('b' * 40)
+        self.assertEqual(read_yaml_file(self.path), {'arc_version': '1.1.0', 'arc_git_commit': 'b' * 40})
+
+    def test_a_failed_write_is_a_warning_and_leaves_no_earlier_record(self):
+        """Test that a full disk neither raises nor leaves the record of an earlier job in the folder"""
+        self.write('a' * 40)
+        with patch('arc.job.adapter.save_yaml_file', side_effect=OSError(122, 'Disk quota exceeded')):
+            with self.assertLogs('arc', level='WARNING') as logs:
+                self.write('b' * 40)
+        self.assertIn('Disk quota exceeded', logs.output[0])
+        self.assertFalse(os.path.exists(self.path))
 
 
 class TestJobStatusWhenTheQueueCannotBeRead(unittest.TestCase):

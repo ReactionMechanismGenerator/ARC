@@ -5472,6 +5472,26 @@ class TestConformerProvenance(unittest.TestCase):
         spc.reset_conformer_provenance()
         self.assertEqual(spc.conformer_input_options, [None] * len(spc.conformers))
 
+    def test_the_conformer_arc_releases_are_recorded_and_stay_in_lockstep(self):
+        """Test that the ARC that ran each conformer's optimization survives a restart, and an old dict has none"""
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'a' * 40}
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=3)
+        n_confs = len(spc.conformers)
+        spc.record_conformer_geometry_level(1, Level(method='wb97xd', basis='def2svp'), arc_release=release)
+        self.assertEqual(spc.conformer_arc_releases, [None, release] + [None] * (n_confs - 2))
+        restart = spc.as_dict()
+        self.assertEqual(ARCSpecies(species_dict=restart).conformer_arc_releases, spc.conformer_arc_releases)
+        del restart['conformer_arc_releases']
+        self.assertEqual(ARCSpecies(species_dict=restart).conformer_arc_releases, [None] * n_confs)
+        spc.generate_conformers(n_confs=2)
+        self.assertEqual(len(spc.conformer_arc_releases), len(spc.conformers))
+        spc.record_conformer_geometry_level(1, Level(method='wb97xd', basis='def2svp'))
+        self.assertIsNone(spc.conformer_arc_releases[1])
+        spc.record_conformer_geometry_level(1, Level(method='wb97xd', basis='def2svp'), arc_release=release)
+        spc.reset_conformer_provenance()
+        self.assertEqual(spc.conformer_arc_releases, [None] * len(spc.conformers))
+
     def test_the_e0_switches_and_arkane_rotor_modes_round_trip_and_default_to_null(self):
         """Test that the record of the Arkane run that wrote e0 survives a restart, and an old dict has none"""
         spc = ARCSpecies(label='ethanol', smiles='CCO')
