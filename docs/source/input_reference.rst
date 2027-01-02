@@ -238,7 +238,8 @@ Accepted level dictionary keys are:
 * ``solvation_method``
 * ``solvent``
 * ``solvation_scheme_level``: ARC computes single-point energies at this level with and without
-  solvation, but does not yet apply them to thermo or kinetics.
+  solvation, but does not yet apply them to thermo or kinetics. The program of the ``sp_level`` and
+  the one of this level must both support the ``solvation_method``, or ARC refuses the input.
 * ``args``
 * ``year``
 

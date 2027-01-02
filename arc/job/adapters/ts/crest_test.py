@@ -22,6 +22,7 @@ from arc.job.adapters.ts import crest as crest_mod
 from arc.job.adapters.ts.crest import CrestAdapter
 from arc.job.adapters.ts.seed_hub import get_ts_seeds, get_wrapper_constraints
 from arc.job.factory import job_factory
+from arc.level import Level
 from arc.reaction import ARCReaction
 from arc.settings.settings import output_filenames, ts_adapters
 from arc.species.converter import str_to_xyz, xyz_to_str
@@ -885,6 +886,17 @@ class TestCrestQueueJob(CrestQueueTestCase):
         self.assertEqual(self.adapter.server, 'local')
         self.assertEqual(self.adapter.cpu_cores, LOCAL_SERVER['cpus'])
         self.assertEqual(os.path.basename(self.adapter.local_path_to_output_file), 'output.yml')
+
+    def test_a_solvated_level_warns_and_names_the_dropped_model(self):
+        """CREST gives a guess refined later at the user's level, so a dropped solvation model warns, not raises."""
+        with self.assertLogs('arc', level='WARNING') as cm:
+            adapter = self.make_adapter(self.rxn, level=Level(method='gfn2', solvation_method='alpb',
+                                                              solvent='water'))
+        messages = [m for m in cm.output if 'alpb' in m]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('CrestAdapter', messages[0])
+        self.assertIn('water', messages[0])
+        self.assertEqual(adapter.execution_type, 'queue')
 
     def test_the_job_time_limit_covers_the_wall_time_and_is_stable_across_restarts(self):
         """The queue walltime is the per-seed timeout plus a margin, and rebuilding the adapter keeps it."""

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from arc.common import ARC_PATH, almost_equal_coords, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import DependencyError
 from arc.imports import settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, missing_engine_file_reason, order_product_guess_by_atom_map
 from arc.job.env_run import run_in_conda_env
 from arc.job.factory import register_job_adapter
@@ -96,6 +96,8 @@ class KinBotAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.exempt
 
     def __init__(self,
                  project: str,
