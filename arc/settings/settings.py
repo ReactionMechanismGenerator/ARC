@@ -173,6 +173,8 @@ levels_ess = {
 # polling that server and leaves its jobs in restart.yml for a restart.
 # A status command attempt that does not answer within `queue_query_timeout` seconds (default 120) is stopped and
 # counts as a failed attempt.
+# ARC reads each server's queue once in each round of its main loop, and pauses `queue_poll_interval` seconds between
+# two rounds (default 30, e.g. `queue_poll_interval = 180` in ~/.arc/settings.py for a busy login node).
 check_status_command = {'OGE': 'export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER',
                         'Slurm': '/usr/bin/squeue -u $USER',
                         'PBS': '/usr/local/bin/qstat -u $USER',

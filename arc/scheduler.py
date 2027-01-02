@@ -73,7 +73,7 @@ from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner
 from arc.job.pipe.pipe_run import rotor_scan_1d_task_id
 from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_task_state
-from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, queue_outage_limit
+from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, configured_queue_poll_interval, queue_outage_limit
 from arc.job.ssh import queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client
 from arc.job.trsh import (scan_quality_check,
@@ -210,6 +210,7 @@ times the single bond length of its two elements.
 """
 
 QUEUE_QUERY_COOLDOWN = 60
+FULL_QUEUE_WAIT = 90
 QUEUE_OUTAGE_WARNING_INTERVAL = 600
 UNREADABLE_QUEUE_ERROR = 'The queue on {server} was unreadable past the outage limit, ' \
                          'jobs {job_names} were left running for a restart; '
@@ -1461,6 +1462,8 @@ class Scheduler(object):
             self.unlisted_job_running = False
             self.strand_unreadable_queue_jobs()
             self.submit_unsubmitted_jobs()
+            self.get_server_job_ids()
+            self.get_completed_incore_jobs()
             for label in self.unique_species_labels:
                 if label in self.output and self.output[label]['convergence'] is False:
                     # Skip unconverged species.
@@ -1468,8 +1471,6 @@ class Scheduler(object):
                         del self.running_jobs[label]
                     continue
                 # Look for completed jobs and decide what jobs to run next.
-                self.get_server_job_ids()  # updates ``self.server_job_ids``
-                self.get_completed_incore_jobs()  # updates ``self.completed_incore_jobs``
                 if label not in self.running_jobs.keys():
                     continue
                 job_list = self.running_jobs[label]
@@ -1702,7 +1703,7 @@ class Scheduler(object):
             should_sleep = (self.timer or self.job_query_failed or self.unlisted_job_running) \
                 and (self.running_jobs or self.active_pipes or self.unsubmitted_jobs)
             if should_sleep:
-                time.sleep(30)  # wait 30 sec before bugging the servers again.
+                time.sleep(configured_queue_poll_interval())
             t = time.time() - self.report_time
             if t > 3600 and (self.running_jobs or self.active_pipes):
                 self.report_time = time.time()
@@ -1949,6 +1950,8 @@ class Scheduler(object):
                 return
         if not self.execute_job(label=label, job=job):
             return
+        if job.execution_type != 'incore' and job.job_id:
+            self.server_job_ids.append(job.job_id)
         self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
         self.save_restart_dict(force=getattr(job, '_queue_submission_checkpointed', False))
 
@@ -6566,6 +6569,7 @@ class Scheduler(object):
             self.queue_query_failures.pop(server, None)
             if not exempt_127:
                 self.answered_queue_servers.add(server)
+                logger.debug(f'Read the queue on {server}: {len(server_job_ids)} jobs.')
             self.clear_job_query_failures_seen_running(server, server_job_ids)
             self.server_job_ids.extend(server_job_ids)
         if specific_server is None:
@@ -7286,8 +7290,8 @@ class Scheduler(object):
                     self.troubleshoot_ess(label=label,
                                           job=job,
                                           level_of_theory=self.opt_level)
-        else:
-            job.troubleshoot_server()
+        elif job.troubleshoot_server() and job.job_id and job.execution_type != 'incore':
+            self.server_job_ids.append(job.job_id)
 
     def record_tsg_job_error(self,
                              label: str,
@@ -7380,6 +7384,8 @@ class Scheduler(object):
                 self.park_unknown_submission(label=label, job=job)
                 return None
             if submitted:
+                if job.job_id and job.execution_type != 'incore':
+                    self.server_job_ids.append(job.job_id)
                 if job.job_name not in self.running_jobs.setdefault(label, []):
                     self.running_jobs[label].append(job.job_name)
                 self.save_restart_dict()
@@ -8072,10 +8078,12 @@ class Scheduler(object):
         """
         Check if the number of running jobs on the server is not above the set server limit.
 
-        While the server's queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does not
+        While the server's queue answers and is full, ARC waits for a slot, and looks again after the pause of the main
+        loop, but not sooner than after ``FULL_QUEUE_WAIT`` seconds. While the queue cannot be read, ARC does not
         wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit,
-        the job is held back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it,
-        with no query of the other servers.
+        the job is held back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it.
+        Otherwise the IDs that the server listed join it, and none leaves it: a job that ended meanwhile is seen in the
+        next round. No other server is queried.
 
         Args:
             server (str): The server name.
@@ -8096,10 +8104,11 @@ class Scheduler(object):
                     self.server_job_ids = pass_job_ids
                     return REFUSE if self.queue_clock() - failure['since'] >= self.queue_outage_limit else DEFER
                 if len(self.server_job_ids) >= servers_dict[server]['max_simultaneous_jobs']:
-                    time.sleep(90)
+                    time.sleep(max(FULL_QUEUE_WAIT, configured_queue_poll_interval()))
                 else:
                     continue_lopping = False
-            self.get_server_job_ids()
+            self.server_job_ids = pass_job_ids + [job_id for job_id in self.server_job_ids
+                                                  if job_id not in pass_job_ids]
         return SUBMIT
 
 

@@ -8,6 +8,7 @@ This module contains unit tests of the arc.job.queue_status module
 import unittest
 from unittest.mock import patch
 
+import arc.job.queue_status as queue_status
 from arc.exceptions import QueueQueryError, ServerError
 from arc.job.queue_status import (QUEUE_OUTAGE_LIMIT_HRS, QUEUE_QUERY_RETRY_DELAYS, QUEUE_QUERY_TIMEOUT,
                                   configured_lost_submission_wait, configured_queue_query_timeout,
@@ -163,6 +164,39 @@ class TestLostSubmissionWait(unittest.TestCase):
                 for _ in range(3):
                     self.assertEqual(configured_lost_submission_wait(), 10)
         self.assertEqual(len(logged.output), 1)
+
+
+class TestQueuePollInterval(unittest.TestCase):
+    """
+    Contains unit tests for configured_queue_poll_interval()
+    """
+
+    def setUp(self):
+        for patcher in (patch.dict('arc.job.queue_status._resolved_query_timeout', clear=True),
+                        patch.dict('arc.job.queue_status.settings')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        queue_status.settings.pop('queue_poll_interval', None)
+
+    def test_an_absent_setting_pauses_thirty_seconds_silently(self):
+        with self.assertNoLogs('arc', level='WARNING'):
+            self.assertEqual(queue_status.configured_queue_poll_interval(), 30)
+
+    def test_a_valid_setting_is_used(self):
+        for value in (180, 0.5):
+            queue_status.settings['queue_poll_interval'] = value
+            with self.assertNoLogs('arc', level='WARNING'):
+                self.assertEqual(queue_status.configured_queue_poll_interval(), value)
+
+    def test_a_malformed_setting_warns_once_and_uses_the_default(self):
+        for value in ('30', True, 0, -1, float('nan'), float('inf'), [30]):
+            with self.subTest(value=value):
+                queue_status.settings['queue_poll_interval'] = value
+                with self.assertLogs('arc', level='WARNING') as logged:
+                    for _ in range(3):
+                        self.assertEqual(queue_status.configured_queue_poll_interval(), 30)
+                self.assertEqual(len(logged.output), 1)
+                self.assertIn('queue_poll_interval', logged.output[0])
 
 
 class TestRunQueueQuery(unittest.TestCase):
