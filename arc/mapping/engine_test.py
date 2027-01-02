@@ -12,7 +12,7 @@ import os
 import itertools
 
 import arc.mapping.engine as engine
-from arc.common import ARC_PATH, is_equal_family_product_dicts
+from arc.common import ARC_PATH, almost_equal_coords, is_equal_family_product_dicts
 from arc.exceptions import VectorsError
 from arc.family import determine_possible_reaction_products_from_family
 from arc.reaction import ARCReaction
@@ -1262,24 +1262,116 @@ class TestMappingEngine(unittest.TestCase):
         self.assertAlmostEqual(get_delta_angle(angle_b, 0.0), 0, places=3)
         self.assertAlmostEqual(get_delta_angle(angle_a, angle_b), 0, places=3)
 
-    def test_get_backbone_dihedral_deviation_score(self):
-        """Test the get_backbone_dihedral_deviation_score() function."""
-        self.spc1_dihedral_deviation.determine_rotors()
-        self.spc2_dihedral_deviation.determine_rotors()
-        fingerprint_1, fingerprint_2 = engine.fingerprint(self.spc1), engine.fingerprint(self.spc2)
-        backbone_map = engine.identify_superimposable_candidates(fingerprint_1, fingerprint_2)[0]
-        score = engine.get_backbone_dihedral_deviation_score(spc_1=self.spc1, spc_2=self.spc2, backbone_map=backbone_map)
-        self.assertAlmostEqual(score, 106.8417836)
+    def test_fix_dihedrals_by_backbone_mapping_leaves_a_linear_segment_alone(self):
+        """Test that a torsion spanning a near-linear segment does not rotate either species.
 
-    def test_get_backbone_dihedral_angles(self):
-        """Test the get_backbone_dihedral_angles() function."""
+        Two rotamers of 2-pentyne whose C#C-C angle is 178.5 degrees, bent in different directions.
+        The dihedral angle of the only heavy-atom torsion, [1, 2, 3, 4], is set by the direction of the bend.
+        """
+        xyz_1 = """C 0.0000 0.0000 -1.4600
+                   C 0.0000 0.0000 0.0000
+                   C 0.0000 0.0000 1.2100
+                   C 0.0382 0.0000 2.6695
+                   C 1.4661 0.0000 3.2464
+                   H 1.0210 0.0000 -1.8417
+                   H -0.5105 0.8842 -1.8417
+                   H -0.5105 -0.8842 -1.8417
+                   H -0.4771 0.8925 3.0244
+                   H -0.4771 -0.8925 3.0244
+                   H 2.1954 0.0000 2.4364
+                   H 1.6199 -0.8870 3.8609
+                   H 1.6199 0.8870 3.8609"""
+        xyz_2 = """C 0.0000 0.0000 -1.4600
+                   C 0.0000 0.0000 0.0000
+                   C 0.0000 0.0000 1.2100
+                   C -0.0359 -0.0131 2.6695
+                   C 0.8819 1.0807 3.2464
+                   H 1.0210 0.0000 -1.8417
+                   H -0.5105 0.8842 -1.8417
+                   H -0.5105 -0.8842 -1.8417
+                   H -1.0509 0.1659 3.0244
+                   H 0.3166 -0.9815 3.0244
+                   H 1.3507 1.6395 2.4364
+                   H 1.6603 0.6284 3.8609
+                   H 0.3013 1.7687 3.8609"""
+        spc_1 = ARCSpecies(label='pentyne_1', smiles='CC#CCC', xyz=xyz_1)
+        spc_2 = ARCSpecies(label='pentyne_2', smiles='CC#CCC', xyz=xyz_2)
+        spc_1.determine_rotors()
+        spc_2.determine_rotors()
+        self.assertIn([1, 2, 3, 4], [rotor_dict['torsion'] for rotor_dict in spc_1.rotors_dict.values()])
+        fixed_1, fixed_2 = engine.fix_dihedrals_by_backbone_mapping(spc_1=spc_1, spc_2=spc_2,
+                                                                    backbone_map={i: i for i in range(5)})
+        self.assertTrue(almost_equal_coords(fixed_1.get_xyz(), spc_1.get_xyz()))
+        self.assertTrue(almost_equal_coords(fixed_2.get_xyz(), spc_2.get_xyz()))
+
+    def test_map_two_species_with_an_exactly_linear_segment(self):
+        """Test mapping two rotamers of 2-pentyne whose four C-C#C-C atoms are exactly collinear."""
+        xyz_1 = """C 0.0000 0.0000 -1.4600
+                   C 0.0000 0.0000 0.0000
+                   C 0.0000 0.0000 1.2100
+                   C 0.0000 0.0000 2.6700
+                   C 1.4279 0.0000 3.2469
+                   H 1.0210 0.0000 -1.8417
+                   H -0.5105 0.8842 -1.8417
+                   H -0.5105 -0.8842 -1.8417
+                   H -0.5153 0.8925 3.0249
+                   H -0.5153 -0.8925 3.0249
+                   H 2.1572 0.0000 2.4369
+                   H 1.5817 -0.8870 3.8614
+                   H 1.5817 0.8870 3.8614"""
+        xyz_2 = """C 0.0000 0.0000 -1.4600
+                   C 0.0000 0.0000 0.0000
+                   C 0.0000 0.0000 1.2100
+                   C 0.0000 0.0000 2.6700
+                   C 0.9178 1.0938 3.2469
+                   H 1.0210 0.0000 -1.8417
+                   H -0.5105 0.8842 -1.8417
+                   H -0.5105 -0.8842 -1.8417
+                   H -1.0150 0.1790 3.0249
+                   H 0.3525 -0.9685 3.0249
+                   H 1.3866 1.6525 2.4369
+                   H 1.6962 0.6415 3.8614
+                   H 0.3372 1.7818 3.8614"""
+        spc_1 = ARCSpecies(label='pentyne_1', smiles='CC#CCC', xyz=xyz_1)
+        spc_2 = ARCSpecies(label='pentyne_2', smiles='CC#CCC', xyz=xyz_2)
+        self.assertEqual(engine.map_two_species(spc_1, spc_2), list(range(13)))
+
+    def test_fix_dihedrals_by_backbone_mapping_aligns_beside_a_linear_segment(self):
+        """Test that a regular torsion is aligned in a species that also has a linear segment (2-hexyne)."""
+        spc_1 = ARCSpecies(label='hexyne_1', smiles='CC#CCCC')
+        spc_1.determine_rotors()
+        spc_2 = spc_1.copy()
+        for spc, angle in ((spc_1, 60), (spc_2, 160)):
+            spc.set_dihedral(scan=[2, 3, 4, 5], index=0, deg_abs=angle, count=False, chk_rotor_list=False,
+                             xyz=spc.get_xyz())
+            spc.final_xyz = spc.initial_xyz
+        fixed_1, fixed_2 = engine.fix_dihedrals_by_backbone_mapping(spc_1=spc_1, spc_2=spc_2,
+                                                                    backbone_map={i: i for i in range(6)})
+        for spc in (fixed_1, fixed_2):
+            self.assertAlmostEqual(calculate_dihedral_angle(coords=spc.get_xyz(), torsion=[2, 3, 4, 5]), 110, places=2)
+
+    def test_is_torsion_pair_linear(self):
+        """Test that a torsion pair is linear if the torsion of either species spans a linear segment."""
+        bent = {'symbols': ('C', 'C', 'C', 'C'), 'isotopes': (12, 12, 12, 12),
+                'coords': ((0.0, 1.4, 0.5), (0.0, 0.0, 0.0), (1.5, 0.0, 0.0), (2.0, 1.4, 0.0))}
+        linear = {'symbols': ('C', 'C', 'C', 'C'), 'isotopes': (12, 12, 12, 12),
+                  'coords': ((-1.4, 0.1, 0.0), (0.0, 0.0, 0.0), (1.2, 0.0, 0.0), (1.7, 1.4, 0.0))}
+        torsion = [0, 1, 2, 3]
+        self.assertFalse(engine._is_torsion_pair_linear(bent, bent, torsion, torsion))
+        self.assertTrue(engine._is_torsion_pair_linear(linear, bent, torsion, torsion))
+        self.assertTrue(engine._is_torsion_pair_linear(bent, linear, torsion, torsion))
+
+    def test_backbone_torsion_pairs_and_their_dihedral_deviation(self):
+        """Test pairing the backbone torsions of two species, and the sum of their dihedral angle differences."""
         self.spc1.determine_rotors()
         self.spc2.determine_rotors()
-        torsions = engine.get_backbone_dihedral_angles(self.spc1, self.spc2, backbone_map={0: 0, 3: 1, 5: 3, 6: 4, 4: 2})
-        self.assertEqual(torsions[0]['torsion 1'], [0, 3, 5, 6])
-        self.assertEqual(torsions[0]['torsion 2'], [0, 1, 3, 4])
-        self.assertAlmostEqual(torsions[0]['angle 1'], 67.81049913527622)
-        self.assertAlmostEqual(torsions[0]['angle 2'], 174.65228274664804)
+        torsion_pairs = engine._build_torsion_pairs(self.spc1, self.spc2, backbone_map={0: 0, 3: 1, 5: 3, 6: 4, 4: 2})
+        self.assertEqual(torsion_pairs, [([0, 3, 5, 6], [0, 1, 3, 4])])
+        xyz_1, xyz_2 = self.spc1.get_xyz(), self.spc2.get_xyz()
+        self.assertAlmostEqual(calculate_dihedral_angle(coords=xyz_1, torsion=torsion_pairs[0][0]), 67.8104991, places=5)
+        self.assertAlmostEqual(calculate_dihedral_angle(coords=xyz_2, torsion=torsion_pairs[0][1]), 174.6522827, places=5)
+        self.assertAlmostEqual(engine._dihedral_deviation(xyz_1['coords'], xyz_2['coords'], torsion_pairs),
+                               106.8417836, places=5)
 
     def test_map_lists(self):
         """Test the map_lists function."""

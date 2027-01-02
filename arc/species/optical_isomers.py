@@ -22,8 +22,8 @@ from arc.mapping.cluster import ComplexGraph, core_automorphisms
 from arc.species.conformers import (get_graph_stereocenters, get_neighbors, get_reachable, get_ts_bonds,
                                     is_ring_twist, is_ts_graph_out_of_order)
 from arc.species.species import USER_OPTICAL_ISOMERS_CAUSE
-from arc.species.vectors import (apply_rodrigues_rotation, calculate_angle, calculate_dihedral_angles, get_normal,
-                                 unit_vector)
+from arc.species.vectors import (LINEAR_ANGLE_THRESHOLD, apply_rodrigues_rotation, calculate_angle,
+                                 calculate_dihedral_angles, get_normal, unit_vector)
 
 if TYPE_CHECKING:
     from arc.reaction import ARCReaction
@@ -34,9 +34,6 @@ logger = get_logger()
 # The largest signed-torsion deviation (degrees) between a structure and its aligned mirror image for the two to count
 # as the same well.
 MIRROR_TORSION_TOLERANCE = 25.0
-
-# Torsions through a bond angle above this (degrees) are not compared.
-LINEAR_ANGLE_THRESHOLD = 165.0
 
 # The smallest sum of the three bond angles (degrees) at a planar three-coordinate centre, and the margin (degrees)
 # around it within which a centre is reported as near-planar.

@@ -20,8 +20,9 @@ from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.species import ARCSpecies
 from arc.species.conformers import determine_chirality
 from arc.species.converter import compare_confs, sort_xyz_using_indices, xyz_from_data
-from arc.species.vectors import (apply_rodrigues_rotation, calculate_dihedral_angle, get_angle, get_delta_angle,
-                                 get_perpendicular_axes, get_vector, get_vector_length, unit_vector)
+from arc.species.vectors import (LINEAR_ANGLE_THRESHOLD, apply_rodrigues_rotation, calculate_dihedral_angle,
+                                 get_angle, get_delta_angle, get_perpendicular_axes, get_vector,
+                                 get_vector_length, is_torsion_linear, unit_vector)
 from arc.species.zmat import TOL_180
 
 if TYPE_CHECKING:
@@ -804,6 +805,28 @@ def _build_torsion_pairs(spc_1: ARCSpecies,
     return pairs
 
 
+def _is_torsion_pair_linear(xyz_1: dict,
+                            xyz_2: dict,
+                            torsion_1: list[int],
+                            torsion_2: list[int],
+                            ) -> bool:
+    """
+    Determine whether either of two paired torsions spans a linear segment, i.e., a bond angle above
+    ``LINEAR_ANGLE_THRESHOLD`` (e.g., an alkyne C-C#C), so that their dihedral angles cannot be compared.
+
+    Args:
+        xyz_1 (dict): The 3D coordinates of species 1.
+        xyz_2 (dict): The 3D coordinates of species 2.
+        torsion_1 (list[int]): The 0-indexed torsion atom indices in species 1.
+        torsion_2 (list[int]): The 0-indexed torsion atom indices in species 2.
+
+    Returns:
+        bool: Whether either torsion spans a linear segment.
+    """
+    return any(is_torsion_linear(xyz=xyz, torsion=torsion, tolerance=180.0 - LINEAR_ANGLE_THRESHOLD)
+               for xyz, torsion in ((xyz_1, torsion_1), (xyz_2, torsion_2)))
+
+
 def _dihedral_deviation(coords_1: list, coords_2: list,
                          torsion_pairs: list[tuple[list[int], list[int]]]) -> float:
     """Sum of absolute dihedral differences (degrees) over all torsion pairs."""
@@ -822,6 +845,7 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
                                       ) -> tuple[ARCSpecies, ARCSpecies]:
     """
     Fix the dihedral angles of two mapped species to align them.
+    Torsions that span a linear segment in either species are left as they are.
 
     Args:
         spc_1 (ARCSpecies): Species 1.
@@ -848,6 +872,11 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
     xyz_1 = spc_1.get_xyz()
     xyz_2 = spc_2.get_xyz()
     if xyz_1 is None or xyz_2 is None:
+        spc_1_copy, spc_2_copy = spc_1.copy(), spc_2.copy()
+        return spc_1_copy, spc_2_copy
+    torsion_pairs = [(torsion_1, torsion_2) for torsion_1, torsion_2 in torsion_pairs
+                     if not _is_torsion_pair_linear(xyz_1, xyz_2, torsion_1, torsion_2)]
+    if not torsion_pairs:
         spc_1_copy, spc_2_copy = spc_1.copy(), spc_2.copy()
         return spc_1_copy, spc_2_copy
     coords_1 = list(xyz_1['coords'])
@@ -910,73 +939,6 @@ def fix_dihedrals_by_backbone_mapping(spc_1: ARCSpecies,
     spc_2_copy.initial_xyz = {**xyz_2, 'coords': tuple(coords_2)}
     spc_2_copy.final_xyz = spc_2_copy.initial_xyz
     return spc_1_copy, spc_2_copy
-
-
-def get_backbone_dihedral_deviation_score(spc_1: ARCSpecies,
-                                          spc_2: ARCSpecies,
-                                          backbone_map: dict[int, int],
-                                          torsions: list[dict[str, float | list[int]]] | None = None
-                                          ) -> float:
-    """
-    Determine a deviation score for dihedral angles of torsions.
-    We don't consider here "terminal" torsions, just pure backbone torsions.
-
-    Args:
-        spc_1 (ARCSpecies): Species 1.
-        spc_2 (ARCSpecies): Species 2.
-        backbone_map (dict[int, int]): The backbone map.
-        torsions (list[dict[str, float | list[int]]] | None, optional): The backbone dihedral angles.
-
-    Returns:
-        Float: The dihedral deviation score.
-    """
-    torsions = torsions or get_backbone_dihedral_angles(spc_1, spc_2, backbone_map)
-    return sum([abs(torsion_dict['angle 1'] - torsion_dict['angle 2']) for torsion_dict in torsions])
-
-
-def get_backbone_dihedral_angles(spc_1: ARCSpecies,
-                                 spc_2: ARCSpecies,
-                                 backbone_map: dict[int, int],
-                                 ) -> list[dict[str, float | list[int]]]:
-    """
-    Determine the dihedral angles of the backbone torsions of two backbone mapped species.
-    The output has the following format::
-
-        torsions = [{'torsion 1': [0, 1, 2, 3],  # The first torsion in terms of species 1's indices.
-                     'torsion 2': [5, 7, 2, 4],  # The first torsion in terms of species 2's indices.
-                     'angle 1': 60.0,  # The corresponding dihedral angle to 'torsion 1'.
-                     'angle 2': 125.1,  # The corresponding dihedral angle to 'torsion 2'.
-                    },
-                    {}, ...  # The second torsion, and so on.
-                   ]
-
-    Args:
-        spc_1 (ARCSpecies): Species 1.
-        spc_2 (ARCSpecies): Species 2.
-        backbone_map (dict[int, int]): The backbone map.
-
-    Returns:
-        list[dict[str, float | list[int]]]: The corresponding species with aligned dihedral angles.
-    """
-    torsions = list()
-    if not spc_1.rotors_dict or not spc_2.rotors_dict:
-        spc_1.determine_rotors()
-        spc_2.determine_rotors()
-    if spc_1.rotors_dict is not None and spc_2.rotors_dict is not None:
-        for rotor_dict_1 in spc_1.rotors_dict.values():
-            torsion_1 = rotor_dict_1['torsion']
-            if spc_1.mol.atoms[torsion_1[0]].is_non_hydrogen() \
-                    and spc_1.mol.atoms[torsion_1[3]].is_non_hydrogen():
-                # This is not a "terminal" torsion.
-                for rotor_dict_2 in spc_2.rotors_dict.values():
-                    torsion_2 = [backbone_map[t_1] for t_1 in torsion_1]
-                    if all(pivot_2 in [torsion_2[1], torsion_2[2]]
-                           for pivot_2 in [rotor_dict_2['torsion'][1], rotor_dict_2['torsion'][2]]):
-                        torsions.append({'torsion 1': torsion_1,
-                                         'torsion 2': torsion_2,
-                                         'angle 1': calculate_dihedral_angle(coords=spc_1.get_xyz(), torsion=torsion_1),
-                                         'angle 2': calculate_dihedral_angle(coords=spc_2.get_xyz(), torsion=torsion_2)})
-    return torsions
 
 
 def map_lists(list_1: list[float],
