@@ -204,12 +204,14 @@ class Species(BaseModel):
     scf_references: dict | None = None
     skipped_methods: dict[str, str] | None = None
     smiles: str | None = None
+    sp_level: str | None = None
     stability_analysis_ran: Flag = False
     stability_pending_opt_job: str | None = None
     stability_reoptimized: Flag = False
     successful_methods: list | None = None
     t1: Number | None = None
     thermo_at_own_level: Flag = False
+    ts_adapter_failures: list[dict] | None = None
     ts_checks: dict | None = None
     ts_conf_spawned: Flag | None = None
     ts_guesses: list | None = None
