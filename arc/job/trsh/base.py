@@ -68,7 +68,8 @@ class TrshContext:
 
     ``ess_trsh_methods`` is the caller's list, which the pass appends to in place. ``job_args`` is the ``args`` of the
     failed job, which holds the keywords and blocks of the user, and ``has_constraints`` is whether the job had
-    constraints.
+    constraints. ``has_restart_geometry`` is whether the caller has a geometry of the failed job that the next job can
+    start from.
     """
     label: str
     level_of_theory: Level
@@ -86,6 +87,7 @@ class TrshContext:
     is_ts: bool = False
     job_args: dict | None = None
     has_constraints: bool = False
+    has_restart_geometry: bool = False
 
 
 class TrshResult(NamedTuple):
