@@ -1694,6 +1694,12 @@ also when the rotors dictionary already exists.</p>
 The graph of a SMILES or InChI takes a stated <code class="docutils literal notranslate"><span class="pre">multiplicity</span></code> if pairing electrons of one atom
 reaches it (see <code class="docutils literal notranslate"><span class="pre">reconcile_mol_multiplicity()</span></code>). A missing <code class="docutils literal notranslate"><span class="pre">charge</span></code> is the net charge of the
 structure, but 0 beside a ‘mol’ key and for a TS.</p>
+<p>For a non-TS species, a missing multiplicity is read from a given <code class="docutils literal notranslate"><span class="pre">mol</span></code>, <code class="docutils literal notranslate"><span class="pre">adjlist</span></code> or
+<code class="docutils literal notranslate"><span class="pre">smiles</span></code> before perceiving the coordinates. An InChI does not specify spin, so its graph
+does not constrain perception; multiplicity comes from the perceived graph, or from the
+InChI graph if there are no coordinates. With no given structure it comes from perception.
+For a TS with coordinates, a missing multiplicity is determined from the coordinates even
+when a 2D structure is given; without coordinates it comes from the given structure.</p>
 </dd></dl>
 
 <dl class="py method">

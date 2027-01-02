@@ -62,6 +62,7 @@
 <li class="toctree-l2"><a class="reference internal" href="#ess-specific-arguments">ESS-Specific Arguments</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#running-ase-uma-jobs-on-a-cluster">Running ASE / UMA jobs on a cluster</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#multireference-methods-mrci">Multireference Methods (MRCI)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#which-energy-arc-reads-from-a-molpro-output">Which energy ARC reads from a Molpro output</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#solvation">Solvation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#adaptive-levels">Adaptive Levels</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#memory-cpus-and-wall-time">Memory, CPUs, and Wall Time</a></li>
@@ -529,6 +530,38 @@ electrons (estimated as 2 per heavy atom) from the total nuclear charge:</p>
 <p>The active-space routine returns a dictionary containing the <code class="docutils literal notranslate"><span class="pre">'e_o'</span></code> tuple
 (electrons, orbitals) alongside lists of occupied (<code class="docutils literal notranslate"><span class="pre">'occ'</span></code>) and closed-shell
 (<code class="docutils literal notranslate"><span class="pre">'closed'</span></code>) orbitals per irreducible representation.</p>
+</section>
+<section id="which-energy-arc-reads-from-a-molpro-output">
+<span id="molpro-energies"></span><h2>Which energy ARC reads from a Molpro output<a class="headerlink" href="#which-energy-arc-reads-from-a-molpro-output" title="Link to this heading"></a></h2>
+<p>Some Molpro single-point outputs hold more than one energy. ARC reports one of them as the
+electronic energy of the species (<code class="docutils literal notranslate"><span class="pre">sp_energy_hartree</span></code> in <code class="docutils literal notranslate"><span class="pre">output.yml</span></code>):</p>
+<ul class="simple">
+<li><p><strong>CCSD(T)-F12.</strong> Molpro computes both an F12a and an F12b energy by default. ARC takes F12a for a
+double or triple zeta basis set, and F12b for a quadruple zeta or larger one. It recognizes the
+basis set by its name: <code class="docutils literal notranslate"><span class="pre">VDZ</span></code> or <code class="docutils literal notranslate"><span class="pre">VTZ</span></code> in the name, as in <code class="docutils literal notranslate"><span class="pre">cc-pVTZ-F12</span></code>, gives F12a, and
+<code class="docutils literal notranslate"><span class="pre">VQZ</span></code>, <code class="docutils literal notranslate"><span class="pre">V5Z</span></code> and so on give F12b. A method that names its variant, e.g. <code class="docutils literal notranslate"><span class="pre">CCSD(T)-F12b</span></code>, gives
+that variant with any basis set.</p></li>
+<li><p><strong>MRCI.</strong> ARC takes the Davidson-corrected energy (relaxed reference) if the output has one, and
+the MRCI energy otherwise.</p></li>
+</ul>
+<p>If the output does not hold the energy that these rules select, or if they select none, ARC does not
+take another one. It logs an error that names the species and the output, and <code class="docutils literal notranslate"><span class="pre">sp_energy_hartree</span></code>
+is <code class="docutils literal notranslate"><span class="pre">null</span></code>.</p>
+<p>Arkane, which reads the same output to compute E0, applies the same rules, except that it follows the
+basis set even if the method names the variant.</p>
+<p>Development versions of ARC between August 2025 and the 2.0.0 release could report the F12b energy
+with a double or triple zeta basis set, and the MRCI energy without the Davidson correction. (Earlier
+versions read these energies with Arkane.) Where they did, the energy is now lower:</p>
+<ul class="simple">
+<li><p>For CCSD(T)-F12, by 8 to 51 kJ/mol in the five outputs we compared whose energy changed, all with a
+triple zeta basis set.</p></li>
+<li><p>For MRCI, by the size of the Davidson correction, 66.93 kJ/mol in the hydrazine output we compared.</p></li>
+</ul>
+<p>Do not combine old and new energies, e.g. in a reaction energy. A project that is restarted with a
+newer version keeps the single-point energies that it already read.</p>
+<p>If the single-point level equals the optimization level, ARC usually reads the energy from the
+optimization output. At a Molpro level it runs a separate single-point job instead, since a Molpro
+optimization output holds the full energy output of the starting geometry only.</p>
 </section>
 <section id="solvation">
 <h2>Solvation<a class="headerlink" href="#solvation" title="Link to this heading"></a></h2>

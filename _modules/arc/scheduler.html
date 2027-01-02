@@ -795,6 +795,7 @@
 <span class="sd">        server_job_ids (list): A list of relevant job IDs currently running on the server.</span>
 <span class="sd">        output (dict): Output dictionary with status per job type and final QM file paths for all species.</span>
 <span class="sd">        output_multi_spc (dict): Output dictionary with status per job type of multi-species clusters.</span>
+<span class="sd">        sp_at_opt_level_reported (set): Labels of species for which an sp job at the opt level was explained in the log.</span>
 <span class="sd">        ess_settings (dict): A dictionary of available ESS and a corresponding server list.</span>
 <span class="sd">        restart_dict (dict): A restart dictionary parsed from a YAML restart file.</span>
 <span class="sd">        project_directory (str): Folder path for the project: the input file path or ARC/Projects/project-name.</span>
@@ -921,6 +922,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">ts_adapters</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">ts_adapters_source</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">absent_ts_adapters</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(),</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">dict</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">output</span> <span class="o">=</span> <span class="n">output</span> <span class="ow">or</span> <span class="nb">dict</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">output_multi_spc</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">sp_at_opt_level_reported</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">report_e_elect</span> <span class="o">=</span> <span class="n">report_e_elect</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">skip_nmd</span> <span class="o">=</span> <span class="n">skip_nmd</span>
 
@@ -1419,6 +1421,8 @@
                 <span class="n">individual</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
         <span class="n">batch</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span> <span class="o">-</span> <span class="n">individual</span><span class="p">)</span>
         <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_species_sp</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span> <span class="k">if</span> <span class="n">batch</span> <span class="k">else</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">piped</span><span class="p">):</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">report_sp_at_opt_level</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span> <span class="o">-</span> <span class="n">piped</span><span class="p">):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">run_sp_job</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
 
@@ -2746,14 +2750,60 @@
                          <span class="n">level_of_theory</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">,</span> <span class="n">job_type</span><span class="o">=</span><span class="s1">'freq'</span><span class="p">)</span></div>
 
 
+<div class="viewcode-block" id="Scheduler.get_opt_job_at_sp_level">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.get_opt_job_at_sp_level">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">get_opt_job_at_sp_level</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">level</span><span class="p">:</span> <span class="n">Level</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">JobAdapter</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Get the optimization job of this session that made the geometry of a species at the level of its sp job.</span>
+
+<span class="sd">        There is none if the configured sp and opt levels differ, or if the method is composite. The levels that are</span>
+<span class="sd">        compared are the ones the jobs run at, so an adaptive level replaces ``level`` where one applies.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            label (str): The species label.</span>
+<span class="sd">            level (Level, optional): The sp level. Defaults to ``self.sp_level``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            JobAdapter | None: The optimization job, whether or not its output can serve as the sp output.</span>
+<span class="sd">        """</span>
+        <span class="n">level</span> <span class="o">=</span> <span class="n">level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span>
+        <span class="k">if</span> <span class="n">level</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="n">sp_level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">,</span> <span class="s1">'sp'</span><span class="p">)</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">software</span> <span class="o">==</span> <span class="s1">'gaussian'</span> <span class="ow">and</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">basis</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">sp_level</span><span class="o">.</span><span class="n">basis</span> <span class="o">=</span> <span class="n">get_gaussian_basis</span><span class="p">(</span><span class="n">sp_level</span><span class="o">.</span><span class="n">basis</span><span class="p">)</span>
+        <span class="n">geo_path</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'paths'</span><span class="p">,</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'geo'</span><span class="p">)</span>
+        <span class="k">return</span> <span class="nb">next</span><span class="p">((</span><span class="n">job</span> <span class="k">for</span> <span class="n">job</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'opt'</span><span class="p">,</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">values</span><span class="p">()</span>
+                     <span class="k">if</span> <span class="n">geo_path</span> <span class="ow">and</span> <span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span> <span class="o">==</span> <span class="n">geo_path</span> <span class="ow">and</span> <span class="n">job</span><span class="o">.</span><span class="n">level</span> <span class="o">==</span> <span class="n">sp_level</span><span class="p">),</span> <span class="kc">None</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="Scheduler.get_sp_software">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.get_sp_software">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">get_sp_software</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">level</span><span class="p">:</span> <span class="n">Level</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Get the software the sp job of a species runs in, or ``None`` if its level does not resolve to one.</span>
+<span class="sd">        The software is the one ``Level.deduce_software`` sets for the sp job type on the level the job runs at.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            label (str): The species label.</span>
+<span class="sd">            level (Level, optional): The sp level. Defaults to ``self.sp_level``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            str | None: The software.</span>
+<span class="sd">        """</span>
+        <span class="n">sp_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">,</span> <span class="s1">'sp'</span><span class="p">))</span>
+        <span class="n">sp_level</span><span class="o">.</span><span class="n">deduce_software</span><span class="p">(</span><span class="n">job_type</span><span class="o">=</span><span class="s1">'sp'</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">software</span></div>
+
+
 <div class="viewcode-block" id="Scheduler.get_opt_job_for_sp">
 <a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.get_opt_job_for_sp">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">get_opt_job_for_sp</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">level</span><span class="p">:</span> <span class="n">Level</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">JobAdapter</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""</span>
 <span class="sd">        Get the optimization job of this session whose output holds the sp energy of a species.</span>
 
-<span class="sd">        This job made the geometry of the species, and ran at the level that the sp job would run at. There is none</span>
-<span class="sd">        if the configured sp and opt levels differ, if the method is composite, or for a TS at an xtb level.</span>
+<span class="sd">        This is the job of ``get_opt_job_at_sp_level``, unless the sp runs in Molpro, whose optimization output holds</span>
+<span class="sd">        the full energy output of the starting geometry only, or in a software that is not known, or in xtb for a TS.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            label (str): The species label.</span>
@@ -2762,16 +2812,13 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            JobAdapter | None: The optimization job, or ``None`` if an sp job is needed.</span>
 <span class="sd">        """</span>
-        <span class="n">level</span> <span class="o">=</span> <span class="n">level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span>
-        <span class="k">if</span> <span class="n">level</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> \
-                <span class="ow">or</span> <span class="p">(</span><span class="n">level</span><span class="o">.</span><span class="n">software</span> <span class="o">==</span> <span class="s1">'xtb'</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">is_ts</span><span class="p">):</span>
+        <span class="n">opt_job</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_opt_job_at_sp_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">opt_job</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">None</span>
-        <span class="n">sp_level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">,</span> <span class="s1">'sp'</span><span class="p">)</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
-        <span class="k">if</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">software</span> <span class="o">==</span> <span class="s1">'gaussian'</span> <span class="ow">and</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">basis</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">sp_level</span><span class="o">.</span><span class="n">basis</span> <span class="o">=</span> <span class="n">get_gaussian_basis</span><span class="p">(</span><span class="n">sp_level</span><span class="o">.</span><span class="n">basis</span><span class="p">)</span>
-        <span class="n">geo_path</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'paths'</span><span class="p">,</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'geo'</span><span class="p">)</span>
-        <span class="k">return</span> <span class="nb">next</span><span class="p">((</span><span class="n">job</span> <span class="k">for</span> <span class="n">job</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'opt'</span><span class="p">,</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">values</span><span class="p">()</span>
-                     <span class="k">if</span> <span class="n">geo_path</span> <span class="ow">and</span> <span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span> <span class="o">==</span> <span class="n">geo_path</span> <span class="ow">and</span> <span class="n">job</span><span class="o">.</span><span class="n">level</span> <span class="o">==</span> <span class="n">sp_level</span><span class="p">),</span> <span class="kc">None</span><span class="p">)</span></div>
+        <span class="n">software</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_sp_software</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">software</span> <span class="ow">in</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="s1">'molpro'</span><span class="p">)</span> <span class="ow">or</span> <span class="p">(</span><span class="n">software</span> <span class="o">==</span> <span class="s1">'xtb'</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">is_ts</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="k">return</span> <span class="n">opt_job</span></div>
 
 
 <div class="viewcode-block" id="Scheduler.sp_reuses_opt_output">
@@ -2788,6 +2835,30 @@
 <span class="sd">            bool: ``True`` if the optimization output serves as the sp output.</span>
 <span class="sd">        """</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_opt_job_for_sp</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span></div>
+
+
+<div class="viewcode-block" id="Scheduler.report_sp_at_opt_level">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.report_sp_at_opt_level">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">report_sp_at_opt_level</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">level</span><span class="p">:</span> <span class="n">Level</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Log why a species gets an sp job although its optimization was done at the same level, once per species.</span>
+<span class="sd">        Nothing is logged if no optimization of this session made its geometry at the sp level, or if the software</span>
+<span class="sd">        of the level is known and is not Molpro.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            label (str): The species label.</span>
+<span class="sd">            level (Level, optional): The sp level. Defaults to ``self.sp_level``.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">label</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_at_opt_level_reported</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_opt_job_at_sp_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span>
+        <span class="n">software</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_sp_software</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">software</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="s1">'molpro'</span><span class="p">):</span>
+            <span class="k">return</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">sp_at_opt_level_reported</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
+        <span class="n">reason</span> <span class="o">=</span> <span class="s1">'a Molpro optimization output holds the full energy output of the starting geometry only'</span> \
+            <span class="k">if</span> <span class="n">software</span> <span class="o">==</span> <span class="s1">'molpro'</span> <span class="k">else</span> <span class="s1">'the software of this level could not be determined'</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Running an sp job for </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> at </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span><span class="w"> </span><span class="n">level</span><span class="w"> </span><span class="ow">or</span><span class="w"> </span><span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">,</span><span class="w"> </span><span class="s2">"sp"</span><span class="p">)</span><span class="si">}</span><span class="s1"> '</span>
+                    <span class="sa">f</span><span class="s1">'although the optimization was done at the same level of theory: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="Scheduler.lacks_active_space">
@@ -2978,7 +3049,8 @@
         <span class="n">is_multireference</span> <span class="o">=</span> <span class="s1">'mrci'</span> <span class="ow">in</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'rs2'</span> <span class="ow">in</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">method</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'sp'</span><span class="p">]</span> <span class="ow">and</span> <span class="n">level</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">]</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'geo'</span><span class="p">)</span> \
                 <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">level</span><span class="o">.</span><span class="n">software</span> <span class="o">==</span> <span class="s1">'xtb'</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">is_ts</span><span class="p">)</span> \
-                <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">is_multireference</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]):</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">is_multireference</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">])</span> \
+                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_opt_job_at_sp_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Running an sp job for </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> at </span><span class="si">{</span><span class="n">sp_level</span><span class="si">}</span><span class="s1">: no optimization job of this session is known '</span>
                         <span class="sa">f</span><span class="s1">'to have made its geometry at this level.'</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">is_multireference</span><span class="p">:</span>
@@ -3004,6 +3076,7 @@
             <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Using HF/</span><span class="si">{</span><span class="n">level</span><span class="o">.</span><span class="n">basis</span><span class="si">}</span><span class="s1"> for </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> (single electron, no correlation).'</span><span class="p">)</span>
             <span class="n">level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">replace_dlpno_of_h_atom</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'sp'</span><span class="p">]:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">report_sp_at_opt_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">multi_species</span><span class="p">:</span>
                 <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">output_multi_spc</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">multi_species</span><span class="p">]</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'sp'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
                     <span class="k">return</span>
@@ -3770,10 +3843,12 @@
 <span class="sd">        The value is read off the job adapter's own memo of the decision it made while writing</span>
 <span class="sd">        that input, not recomputed, so a species whose reference decision changed after the job</span>
 <span class="sd">        ran still reports what the job did. Jobs whose level carries no reference prefix, the</span>
-<span class="sd">        force field, composite and semiempirical methods, are not recorded: their 'restricted'</span>
-<span class="sd">        flag is not a reference choice ARC made, and comparing it against a DFT job's would</span>
-<span class="sd">        report a mismatch that does not exist. Anything that is not a submitted ESS job, pipe</span>
-<span class="sd">        tasks among them, carries no memo and is skipped.</span>
+<span class="sd">        force field and semiempirical methods and a composite method written bare, are not</span>
+<span class="sd">        recorded: their 'restricted' flag is not a reference choice ARC made, and comparing it</span>
+<span class="sd">        against a DFT job's would report a mismatch that does not exist. A composite job written</span>
+<span class="sd">        with the 'u' prefix (a bi-rad singlet at a method in U_PREFIXED_COMPOSITE_METHODS) is</span>
+<span class="sd">        recorded as unrestricted. Anything that is not a submitted ESS job, pipe tasks among them,</span>
+<span class="sd">        carries no memo and is skipped.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            label (str): The species label.</span>
@@ -5754,6 +5829,8 @@
             <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">t1</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_t1</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">])</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">e_elect</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_e_elect</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">])</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">sp_level</span> <span class="o">=</span> <span class="n">get_level_name</span><span class="p">(</span><span class="n">level</span><span class="p">)</span> <span class="k">if</span> <span class="n">level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">e_elect</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">report_missing_sp_energy</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">sp_path</span><span class="o">=</span><span class="n">sp_path</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">check_spin_contamination</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">sp_path</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">])</span>
         <span class="k">if</span> <span class="n">level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">level</span><span class="o">.</span><span class="n">method_type</span> <span class="o">==</span> <span class="s1">'wavefunction'</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">active</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">active</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_active_space</span><span class="p">(</span><span class="n">sp_path</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">],</span>
@@ -5791,6 +5868,27 @@
             <span class="k">if</span> <span class="n">has_scheme_level</span><span class="p">:</span>
                 <span class="c1"># last, since run_job() saves the restart file, and the E0 check is not repeated after a restart</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">spawn_solvation_scheme_sps</span><span class="p">(</span><span class="n">label</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="Scheduler.report_missing_sp_energy">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.report_missing_sp_energy">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">report_missing_sp_energy</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">sp_path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Record that no electronic energy could be read from the output that holds the sp energy of a species.</span>
+<span class="sd">        Logs one ERROR and adds one error entry per output. The convergence of the species is not changed.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            label (str): The species label.</span>
+<span class="sd">            sp_path (str): The path to the output.</span>
+<span class="sd">        """</span>
+        <span class="n">reason</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'No electronic energy could be read for </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> from </span><span class="si">{</span><span class="n">sp_path</span><span class="si">}</span><span class="s1">'</span>
+        <span class="k">if</span> <span class="n">reason</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'errors'</span><span class="p">]:</span>
+            <span class="k">return</span>
+        <span class="n">explanation</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">explain_missing_e_elect</span><span class="p">(</span><span class="n">sp_path</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">explanation</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">reason</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">': </span><span class="si">{</span><span class="n">explanation</span><span class="si">}</span><span class="s1">'</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'errors'</span><span class="p">]</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">'Error: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">; '</span></div>
 
 
 <div class="viewcode-block" id="Scheduler.spawn_solvation_scheme_sps">
