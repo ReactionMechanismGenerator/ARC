@@ -126,6 +126,27 @@ def initialize_job_types(job_types: dict | None = None,
     return job_types
 
 
+def normalize_name(name: str | None) -> str | None:
+    """
+    Normalize a method or basis name for comparison:
+      - lowercase
+      - remove hyphens and spaces
+
+    Examples:
+        "DLPNO-CCSD(T)-F12" -> "dlpnoccsd(t)f12"
+        "cc-pVTZ-F12"       -> "ccpvtzf12"
+
+    Args:
+        name (str, optional): The name.
+
+    Returns:
+        str | None: The normalized name, ``None`` if no name was given.
+    """
+    if name is None:
+        return None
+    return name.replace('-', '').replace(' ', '').lower()
+
+
 def check_ess_settings(ess_settings: dict | None = None,
                        ts_adapters: list[str] | None = None,
                        ) -> dict:
