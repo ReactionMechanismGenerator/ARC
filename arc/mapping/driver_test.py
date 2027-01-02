@@ -1031,7 +1031,7 @@ class TestMappingDriver(unittest.TestCase):
         """Test that flatten_bond_orders() discards the directed rotor scans along with the rotors."""
         spc = ARCSpecies(label='nbutane', smiles='CCCC', directed_rotors={'brute_force_sp': [[[1, 2], [2, 3]]]})
         spc.determine_rotors()
-        self.assertEqual(spc.directed_rotors, {'brute_force_sp': [[[5, 1, 2, 3], [1, 2, 3, 4]]]})
+        self.assertEqual([rotor['pivots'] for rotor in spc.rotors_dict.values()], [[3, 4], [[1, 2], [2, 3]]])
 
         flatten_bond_orders(spc)
 

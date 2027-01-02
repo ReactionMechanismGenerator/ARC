@@ -5,9 +5,11 @@
 This module contains unit tests of the arc.species.species module
 """
 
+import copy
 import datetime
 import math
 import os
+import logging
 import shutil
 import tempfile
 import unittest
@@ -29,10 +31,13 @@ from arc.species.conformers import find_internal_rotors
 from arc.species.converter import check_xyz_dict
 from arc.exceptions import InputError, SpeciesError
 from arc.level import Level
+from arc.main import ARC
 from arc.molecule.molecule import Molecule
 from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.plotter import save_conformers_file
 from arc.reaction import ARCReaction
+from arc.schema import validate_input_dict
+from arc.settings.settings import default_job_types
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ, load_ts_graph_case)
 from arc.species.converter import (check_isomorphism,
@@ -876,11 +881,14 @@ H      -1.97060638    1.29922153   -0.25658392"""
                             }
         spc1 = ARCSpecies(label='spc1', smiles='CCCC', xyz=xyz1, directed_rotors=directed_rotors1)
         spc1.determine_rotors()  # also initializes directed_rotors
-        self.assertIn([[3, 1, 2, 4]], spc1.directed_rotors['cont_opt'])
-        self.assertIn([[2, 1, 3, 9]], spc1.directed_rotors['cont_opt'])
-        self.assertIn([[1, 2, 4, 12]], spc1.directed_rotors['cont_opt'])
-        self.assertIn([3, 1, 2, 4], spc1.directed_rotors['brute_force_sp'][0])
-        self.assertIn([[3, 1, 2, 4], [2, 1, 3, 9]], spc1.directed_rotors['brute_force_opt'])
+        self.assertEqual(spc1.directed_rotors, {'cont_opt': ['all'],
+                                                'brute_force_sp': [['all'], [1, 2]],
+                                                'brute_force_opt': [[1, 2], [1, 3], [2, 4], [[1, 2], [1, 3]]]})
+        scans = [(rotor['directed_scan_type'], rotor['scan']) for rotor in spc1.rotors_dict.values()]
+        for scan in ([[3, 1, 2, 4]], [[2, 1, 3, 9]], [[1, 2, 4, 12]]):
+            self.assertIn(('cont_opt', scan), scans)
+        self.assertIn(('brute_force_sp', [[3, 1, 2, 4], [2, 1, 3, 9], [1, 2, 4, 12]]), scans)
+        self.assertIn(('brute_force_opt', [[3, 1, 2, 4], [2, 1, 3, 9]]), scans)
         self.assertEqual(len(spc1.rotors_dict.keys()), 9)
         self.assertEqual(spc1.rotors_dict[3]['dimensions'], 3)
         self.assertIn([1, 3], spc1.rotors_dict[3]['pivots'])
@@ -890,9 +898,49 @@ H      -1.97060638    1.29922153   -0.25658392"""
 
         spc2 = ARCSpecies(label='propanol', smiles='CCO', directed_rotors={'brute_force_sp': [['all']]})
         spc2.determine_rotors()  # also initializes directed_rotors
-        self.assertEqual(spc2.directed_rotors, {'brute_force_sp': [[[4, 1, 2, 3], [1, 2, 3, 9]]]})
+        self.assertEqual(spc2.directed_rotors, {'brute_force_sp': [['all']]})
+        self.assertEqual(spc2.rotors_dict[0]['scan'], [[4, 1, 2, 3], [1, 2, 3, 9]])
         self.assertEqual(len(spc2.rotors_dict), 1)
         self.assertEqual(spc2.rotors_dict[0]['dimensions'], 2)
+
+    def test_directed_rotors_are_found_again(self):
+        """The same scans are found a second time, and from the four-atom scans of an older restart file."""
+        for directed, older in (({'cont_opt': [[1, 2]]}, {'cont_opt': [[[4, 1, 2, 3]]]}),
+                                ({'brute_force_sp': [['all']]}, {'brute_force_sp': [[[4, 1, 2, 3], [1, 2, 3, 9]]]}),
+                                ({'cont_opt': ['all']}, {'cont_opt': [[[4, 1, 2, 3]], [[1, 2, 3, 9]]]})):
+            with self.subTest(directed=directed):
+                spc = ARCSpecies(label='ethanol', smiles='CCO', directed_rotors=directed)
+                spc.determine_rotors()
+                rotors = copy.deepcopy(spc.rotors_dict)
+                self.assertEqual(spc.number_of_rotors, len(rotors))
+                self.assertEqual(spc.directed_rotors, directed)
+                spc.rotors_dict, spc.number_of_rotors = dict(), 0
+                spc.determine_rotors()
+                self.assertEqual(spc.rotors_dict, rotors)
+                spc.directed_rotors, spc.rotors_dict, spc.number_of_rotors = older, dict(), 0
+                spc.determine_rotors()
+                self.assertEqual(spc.rotors_dict, rotors)
+
+    def test_directed_rotors_that_are_not_pivots(self):
+        """A list of three or four atoms, or a pair that is no rotor, is an error for a species that is no TS."""
+        for scan, message in (([1, 2, 3], 'length 2'), ([4, 1, 2, 3], 'length 2'), ([[1, 2, 3]], 'length 2'),
+                              ([1, 3], 'do not represent a rotor')):
+            with self.subTest(scan=scan):
+                spc = ARCSpecies(label='ethanol', smiles='CCO', directed_rotors={'cont_opt': [scan]})
+                with self.assertRaisesRegex(SpeciesError, message):
+                    spc.determine_rotors()
+
+    def test_directed_rotors_of_three_pairs_and_of_no_rotor(self):
+        """A scan over three named pairs is one rotor, and all rotors of a species without a rotor are none."""
+        spc = ARCSpecies(label='nbutane', smiles='CCCC', directed_rotors={'brute_force_sp': [[[1, 2], [2, 3], [3, 4]]]})
+        spc.determine_rotors()
+        self.assertEqual([(rotor['pivots'], rotor['dimensions']) for rotor in spc.rotors_dict.values()],
+                         [([[1, 2], [2, 3], [3, 4]], 3)])
+        for directed in ({'cont_opt': ['all']}, {'cont_opt': [['all']]}):
+            with self.subTest(directed=directed):
+                spc = ARCSpecies(label='methane', smiles='C', directed_rotors=directed)
+                spc.determine_rotors()
+                self.assertEqual((spc.rotors_dict, spc.number_of_rotors), (dict(), 0))
 
     def test_xyz_format_conversion(self):
         """Test conversions from string to dict xyz formats"""
@@ -4901,6 +4949,159 @@ class TestTsAdapterFailuresPersistence(unittest.TestCase):
         species_dict = ARCSpecies(label='TS0', is_ts=True).as_dict()
         species_dict.pop('ts_adapter_failures', None)
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_adapter_failures, list())
+
+
+class TestKeysOfASpeciesDictionary(unittest.TestCase):
+    """A key of a species dictionary counts when it is read, in a copy and after a restart."""
+
+    vinoxy_xyz = """O   1.2300   0.0000   0.0000
+                    C  -0.7788   1.1993   0.0000
+                    C   0.0000   0.0000   0.0000
+                    H  -0.5164  -0.9712   0.0000
+                    H  -0.2885   2.1616   0.0000
+                    H  -1.8573   1.1428   0.0000"""
+    formaldehyde_xyz = """C  0.00   0.00   0.00
+                          O  0.00   0.00   1.21
+                          H  0.00   0.94  -0.54
+                          H  0.00  -0.94  -0.54"""
+    ether_xyz = """H   1.8853  -0.0401   1.0854
+                   C   1.2699  -0.0477   0.1772
+                   C  -1.2699   0.0477  -0.1772
+                   H   1.5840   0.8007  -0.4449
+                   H   1.5089  -0.9636  -0.3791
+                   O   0.0033   0.0100   0.5400
+                   H  -1.8853   0.0401  -1.0854
+                   H  -1.5840  -0.8007   0.4449
+                   H  -1.5089   0.9636   0.3791"""
+    kept_graphs = {'C=C[O]': {'orders': (1, 2), 'radical': 0}, '[CH2]C=O': {'orders': (2, 1), 'radical': 1}}
+
+    def vinoxy(self, **given) -> dict:
+        """Get a dictionary of a species with the coordinates of the vinoxy radical."""
+        return {'label': 'vinoxy_a', 'xyz': self.vinoxy_xyz, 'charge': 0, 'multiplicity': 2, **given}
+
+    def check_fit(self, spc: ARCSpecies) -> None:
+        """Check that the atoms of the graph are in the order of the coordinates of the vinoxy radical."""
+        atoms = spc.mol.atoms
+        self.assertEqual([atom.element.symbol for atom in atoms], ['O', 'C', 'C', 'H', 'H', 'H'])
+        bonds = {tuple(sorted((atoms.index(atom_1), atoms.index(atom_2))))
+                 for atom_1 in atoms for atom_2 in atom_1.bonds}
+        self.assertEqual(bonds, {(0, 2), (1, 2), (2, 3), (1, 4), (1, 5)})
+
+    def check_kept(self, spc: ARCSpecies, smiles: str) -> None:
+        """Check that the species has the graph of the SMILES in the order of the coordinates."""
+        self.assertTrue(spc.keep_mol)
+        self.check_fit(spc)
+        atoms = spc.mol.atoms
+        orders = tuple(spc.mol.get_bond(atoms[i], atoms[2]).get_order_num() for i in (0, 1))
+        self.assertEqual(orders, self.kept_graphs[smiles]['orders'])
+        self.assertEqual([atom.radical_electrons for atom in atoms],
+                         [int(i == self.kept_graphs[smiles]['radical']) for i in range(6)])
+        self.assertEqual([atom.charge for atom in atoms], [0] * 6)
+
+    def test_a_kept_graph_has_the_order_of_the_coordinates(self):
+        """The graph of the user is kept, and its atoms are in the order of the coordinates."""
+        for smiles in self.kept_graphs:
+            with self.subTest(smiles=smiles):
+                self.check_kept(ARCSpecies(species_dict=self.vinoxy(smiles=smiles, keep_mol=True)), smiles)
+
+    def test_a_kept_graph_in_a_copy(self):
+        """A copy has the kept graph and the key."""
+        for smiles in self.kept_graphs:
+            with self.subTest(smiles=smiles):
+                self.check_kept(ARCSpecies(species_dict=self.vinoxy(smiles=smiles, keep_mol=True)).copy(), smiles)
+
+    def test_a_kept_graph_after_a_restart(self):
+        """The key is written, and a restart has the kept graph and the key."""
+        for smiles in self.kept_graphs:
+            with self.subTest(smiles=smiles):
+                species_dict = ARCSpecies(species_dict=self.vinoxy(smiles=smiles, keep_mol=True)).as_dict()
+                self.assertIs(species_dict.get('keep_mol'), True)
+                self.check_kept(ARCSpecies(species_dict=species_dict), smiles)
+
+    def test_no_kept_graph(self):
+        """Without the key, or with None, the graph fits the coordinates and the key is not written."""
+        for given in ({}, {'keep_mol': None}):
+            with self.subTest(given=given):
+                spc = ARCSpecies(species_dict=self.vinoxy(smiles='C=C[O]', **given))
+                self.assertFalse(spc.keep_mol)
+                self.check_fit(spc)
+                self.assertNotIn('keep_mol', spc.as_dict())
+
+    def test_a_kept_graph_with_other_bonds(self):
+        """A kept graph whose bonds are not those of the coordinates is an error."""
+        with self.assertRaisesRegex(SpeciesError, 'vinoxy_a'):
+            ARCSpecies(species_dict=self.vinoxy(smiles='C[C]=O', keep_mol=True))
+
+    def test_a_kept_triplet_graph_with_other_bonds(self):
+        """A kept triplet graph whose bonds are not those of the coordinates is an error."""
+        with self.assertRaisesRegex(SpeciesError, 'formaldehyde_a'):
+            ARCSpecies(species_dict={'label': 'formaldehyde_a', 'xyz': self.formaldehyde_xyz, 'smiles': '[CH]O',
+                                     'multiplicity': 3, 'keep_mol': True})
+
+    def test_a_kept_graph_and_no_perceived_graph(self):
+        """With no perceived graph, a kept graph stays with a warning if its elements fit, else it is an error."""
+        with patch('arc.species.species.perceive_molecule_from_xyz', return_value=None):
+            with self.assertRaisesRegex(SpeciesError, 'vinoxy_a'):
+                ARCSpecies(species_dict=self.vinoxy(smiles='C=C[O]', keep_mol=True))
+            with self.assertLogs('arc', level='WARNING') as logs:
+                spc = ARCSpecies(species_dict={'label': 'formaldehyde_a', 'xyz': self.formaldehyde_xyz, 'smiles': 'C=O',
+                                               'keep_mol': True})
+        self.assertTrue(spc.keep_mol)
+        self.assertEqual([atom.element.symbol for atom in spc.mol.atoms], ['C', 'O', 'H', 'H'])
+        self.assertEqual(len([record for record in logs.records if record.levelno == logging.WARNING
+                              and 'kept 2D graph of formaldehyde_a' in record.getMessage()]), 1)
+
+    def test_a_kept_graph_of_an_input_file(self):
+        """The key of an input file reaches the species of ARC."""
+        folder = tempfile.mkdtemp(prefix='test_keep_mol_')
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = os.path.join(folder, 'input.yml')
+        save_yaml_file(path=path, content={'project': 'keep_mol', 'project_directory': folder,
+                                           'job_types': {job_type: False for job_type in default_job_types},
+                                           'species': [self.vinoxy(smiles='C=C[O]', keep_mol=True)]})
+        arc_object = ARC(**validate_input_dict(read_yaml_file(path=path, project_directory=folder)))
+        self.check_kept(arc_object.species[0], 'C=C[O]')
+
+    def test_the_rotors_of_a_kept_graph_of_an_input_file(self):
+        """The rotors of a kept graph are those of the coordinates, which have another order than the SMILES."""
+        folder = tempfile.mkdtemp(prefix='test_keep_mol_')
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = os.path.join(folder, 'input.yml')
+        save_yaml_file(path=path, content={'project': 'keep_mol', 'project_directory': folder,
+                                           'job_types': {job_type: False for job_type in default_job_types},
+                                           'species': [{'label': 'ether_a', 'smiles': 'COC', 'keep_mol': True,
+                                                        'xyz': self.ether_xyz}]})
+        spc = ARC(**validate_input_dict(read_yaml_file(path=path, project_directory=folder))).species[0]
+        spc.determine_rotors()
+        self.assertEqual([rotor['pivots'] for rotor in spc.rotors_dict.values()], [[2, 6], [3, 6]])
+        self.assertEqual([atom.element.symbol for atom in spc.mol.atoms], list('HCCHHOHHH'))
+        self.assertTrue(spc.keep_mol)
+
+    def test_a_kept_graph_of_the_constructor(self):
+        """A kept graph has the order of the coordinates in the constructor too, and a given Molecule is not touched."""
+        spc = ARCSpecies(label='ether_a', smiles='COC', xyz=self.ether_xyz, keep_mol=True)
+        spc.determine_rotors()
+        self.assertEqual([rotor['pivots'] for rotor in spc.rotors_dict.values()], [[2, 6], [3, 6]])
+        self.assertEqual([atom.element.symbol for atom in spc.mol.atoms], list('HCCHHOHHH'))
+        mol = spc.mol.copy(deep=True)
+        self.assertIs(ARCSpecies(label='ether_b', mol=mol, xyz=self.ether_xyz, keep_mol=True).mol, mol)
+
+    def test_the_key_of_a_ts(self):
+        """The key of a TS is read and written if a graph is given, and has no effect if none is given."""
+        for given in ({'smiles': 'C=O'}, {}):
+            spc = ARCSpecies(species_dict={'label': 'TS_a', 'is_ts': True, 'keep_mol': True, 'multiplicity': 1,
+                                           'xyz': self.formaldehyde_xyz, **given})
+            for name, ts in {'loaded': spc, 'copy': spc.copy(),
+                             'restart': ARCSpecies(species_dict=spc.as_dict())}.items():
+                with self.subTest(name=name, given=given):
+                    self.assertTrue(ts.is_ts)
+                    self.assertIsNotNone(ts.mol)
+                    self.assertEqual(ts.keep_mol, bool(given))
+
+    def test_a_kept_graph_of_a_ts_in_another_order(self):
+        """A given graph of a TS whose elements are not in the order of the coordinates is an error."""
+        with self.assertRaisesRegex(SpeciesError, 'elements of the kept 2D graph of TS_a'):
+            ARCSpecies(species_dict=self.vinoxy(label='TS_a', is_ts=True, keep_mol=True, smiles='C=C[O]'))
 
 
 if __name__ == '__main__':

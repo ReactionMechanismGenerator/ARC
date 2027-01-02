@@ -84,6 +84,7 @@ from arc.species.species import (ARCSpecies,
                                  determine_rotor_symmetry,
                                  is_reactive_ring_rejection,
                                  TSGuess)
+from arc.species.conformers import find_internal_rotors
 from arc.species.converter import (check_isomorphism,
                                    compare_confs,
                                    xyz_to_coords_list,
@@ -956,12 +957,18 @@ class Scheduler(object):
                 # Evaluated before determine_rotors(), which adds never-scanned rotors to any species whose
                 # restored number_of_rotors is 0; asking afterwards would re-scan every converged species.
                 restored_rotor_scans_owed = self.rotor_scans_pending_on_restart(species, include_failed=False)
-                if self.job_types['rotors'] and (not species.number_of_rotors or species.is_ts) \
+                if species.is_ts and species.chosen_ts is not None and species.final_xyz is None \
+                        and not species.rotors_dict \
+                        and (self.job_types['opt'] or self.composite_method and self.job_types['conf_opt']):
+                    self.clear_ts_graph(species.label)
+                elif self.job_types['rotors'] and (not species.number_of_rotors or species.is_ts) \
                         and species.rotors_dict is not None:
                     # if species.rotors_dict is None, it means the species is marked to not spawn rotor scans
                     species.determine_rotors(reaction=self.rxn_dict.get(species.rxn_index))
                     if species.is_ts:
                         self.cancel_reactive_ring_scan_jobs(label=species.label)
+                        if not self.job_types['opt']:
+                            species.warn_if_directed_rotors_are_missing()
                 if not self.job_types['opt'] and species.final_xyz is not None:
                     # opt wasn't asked for, and it's not needed, declare it as converged
                     self.output[species.label]['job_types']['opt'] = True
@@ -3700,7 +3707,9 @@ class Scheduler(object):
 
         # Spawn scan jobs.
         if self.job_types['rotors'] and self.species_dict[label].irc_label is None:
+            self.warn_if_ts_rotors_changed(label)
             self.species_dict[label].determine_rotors(reaction=self.rxn_dict.get(self.species_dict[label].rxn_index))
+            self.species_dict[label].warn_if_directed_rotors_are_missing()
             self.run_scan_jobs(label)
 
         # Spawn post sp actions if this is a composite job.
@@ -4559,6 +4568,7 @@ class Scheduler(object):
         """
         Determine the most likely TS conformer.
         Save the resulting xyz as the ``.initial_xyz`` attribute of the TS Species.
+        Its graph and its rotors are cleared (see ``clear_ts_graph()``). A graph that is kept must fit the chosen guess.
 
         A successful guess credits its method and every method listed in its ``method_sources``
         to the species' ``successful_methods``, deduplicated case-insensitively. A guess's method
@@ -4636,6 +4646,9 @@ class Scheduler(object):
                     self.species_dict[label].chosen_ts_method = tsg.method
                     self.species_dict[label].initial_xyz = tsg.opt_xyz
                     self.species_dict[label].final_xyz = None
+                    self.clear_ts_graph(label)
+                    if self.species_dict[label].mol is not None:
+                        self.species_dict[label].mol_from_xyz(xyz=tsg.opt_xyz)
                     self.species_dict[label].ts_guesses_exhausted = False
                     paths_key, log_path = _ts_guess_path_provenance(tsg)
                     if paths_key and log_path:
@@ -5291,11 +5304,48 @@ class Scheduler(object):
                     f'stability-matrix detail of the abandoned geometry: the next guess runs unrestricted from '
                     f'its first job.')
 
+    def clear_ts_graph(self, label: str) -> None:
+        """
+        Clear the graph of a TS unless it has ``keep_mol``, since it holds the bonds of another geometry: that of the
+        abandoned guess, or that of the first guess after a restart. The rotors are cleared as well, unless
+        ``rotors_dict`` is ``None``, which means that none is scanned. ``spawn_post_opt_jobs()`` finds both again. A
+        restart between the choice of a guess and the end of its optimization clears them too, since loading the TS
+        perceives a graph from the guess.
+        """
+        if self.job_types['rotors'] and self.species_dict[label].rotors_dict is not None:
+            self.species_dict[label].rotors_dict, self.species_dict[label].number_of_rotors = dict(), 0
+        if not self.species_dict[label].keep_mol:
+            self.species_dict[label].mol, self.species_dict[label].mol_list = None, None
+
+    def warn_if_ts_rotors_changed(self, label: str) -> None:
+        """
+        Warn if the graph of a TS, from which its rotors are found, has other rotors than its present geometry.
+        If the two cannot be compared, a warning says so.
+        This check raises no error.
+        """
+        ts = self.species_dict[label]
+        if not ts.is_ts or ts.mol is None or ts.rotors_dict is None:
+            return
+        try:
+            mol = ARCSpecies(label=label, is_ts=True, xyz=ts.get_xyz(), charge=ts.charge, multiplicity=ts.multiplicity,
+                             number_of_radicals=ts.number_of_radicals, fragments=ts.fragments).mol
+            if mol is None:
+                logger.warning(f'Could not compare the rotors of {label} with those of its optimized geometry, since '
+                               f'no 2D graph was perceived from it.')
+                return
+            used, new = (sorted(r['pivots'] for r in find_internal_rotors(m.copy(deep=True))) for m in (ts.mol, mol))
+        except Exception as e:
+            logger.warning(f'Could not compare the rotors of {label} with those of its optimized geometry '
+                           f'({exception_summary_line(e)}).')
+            return
+        if used != new:
+            logger.warning(f'The rotors of {label} come from a graph of it that has rotors with pivots {used}. '
+                           f'The optimized geometry has rotors with pivots {new}.')
+
     def switch_ts(self, label: str):
         """
         Try the next optimized TS guess in line if a previous TS guess was found to be wrong.
-        The molecular graph is cleared unless the species has ``keep_mol``, since it holds the bonds of the abandoned
-        geometry. ``spawn_post_opt_jobs()`` perceives the new one, from which the rotors are found.
+        The graph and the rotors of the abandoned guess are cleared, also if no guess is left.
 
         Args:
             label (str): The TS species label.
@@ -5308,13 +5358,7 @@ class Scheduler(object):
         if os.path.isfile(freq_path):
             os.remove(freq_path)
         self.species_dict[label].populate_ts_checks()  # Restart the TS checks dict.
-        if self.job_types['rotors'] and self.species_dict[label].rotors_dict is not None:
-            # Reset rotors so they are re-determined from the new TS geometry.
-            # rotors_dict=None is a sentinel meaning "skip rotor scans"; preserve it.
-            self.species_dict[label].rotors_dict = {}
-            self.species_dict[label].number_of_rotors = 0
-        if not self.species_dict[label].keep_mol:
-            self.species_dict[label].mol, self.species_dict[label].mol_list = None, None
+        self.clear_ts_graph(label)
         if not self.species_dict[label].ts_guesses_exhausted and self.species_dict[label].chosen_ts is not None:
             logger.info(f'Optimizing species {label} again using a different TS guess: '
                         f'conformer {self.species_dict[label].chosen_ts}')
