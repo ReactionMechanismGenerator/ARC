@@ -25,6 +25,7 @@ from arc.exceptions import InputError, RecipeError
 from arc.level import Level, adaptive_levels_as_list, set_recorded_irc_log_level, set_recorded_level
 from arc.common import ARC_TESTING_PATH, NUMBER_BY_SYMBOL
 from arc.output import (
+    _get_job_input_xyz,
     EnergyCorrections,
     GAUSSIAN_CORRELATED_METHOD_REGEX,
     _bac_is_applied_to,
@@ -104,9 +105,13 @@ from arc.family.family import get_reaction_family
 from arc.imports import settings
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.parser.adapters.molpro import MolproParser
-from arc.parser.parser import get_normal_mode_displacement, parse_e_elect, parse_frequencies
+from arc.parser.parser import (get_normal_mode_displacement, parse_e_elect, parse_frequencies, parse_geometry,
+                               parse_xyz_from_file)
+from arc.job.factory import job_factory
+from arc.plotter import save_geo
 from arc.reaction.reaction import ARCReaction
 from arc.species.converter import get_element_mass_from_xyz, xyz_from_data
+from arc.species.converter import xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess, ThermoData, adopt_arkane_statmech_value
 
 
@@ -1228,6 +1233,93 @@ class TestParseOptLog(unittest.TestCase):
         from arc.parser.parser import parse_opt_steps
         opt_path = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
         self.assertEqual(parse_opt_steps(opt_path), 4)
+
+
+class TestJobInputXyz(unittest.TestCase):
+    """The input geometry of a job is the one in its own input file, whatever ``initial_xyz`` holds by then."""
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+        self.xyz = parse_geometry(self.opt_log)
+
+    def shifted(self, shift: float) -> dict:
+        """The geometry of the opt log with the first atom displaced."""
+        (x, y, z), *others = self.xyz['coords']
+        return {**self.xyz, 'coords': ((x + shift, y, z), *others)}
+
+    def write_job(self, name: str, adapter: str = 'gaussian', xyz: dict | None = None, charge: int = 0) -> str:
+        """Let an adapter write the input file of an opt job, and return the path of the log of that job."""
+        xyz = xyz or self.xyz
+        job = job_factory(job_adapter=adapter, job_type='opt', job_name=name, execution_type='incore', testing=True,
+                          level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                          project_directory=self.project_directory, server='local', xyz=xyz,
+                          species=[ARCSpecies(label='iC3H7', xyz=xyz, charge=charge,
+                                              multiplicity=1 if charge else 2)])
+        job.write_input_file()
+        if adapter == 'terachem':
+            save_geo(xyz=job.xyz, path=job.local_path, filename='coords', format_='xyz')
+        return job.local_path_to_output_file
+
+    def spc_to_dict(self, paths: dict) -> dict:
+        """The record of a converged species whose ``initial_xyz`` ARC replaced with the optimized geometry."""
+        species = ARCSpecies(label='iC3H7', xyz=self.xyz, multiplicity=2)
+        species.initial_xyz = species.final_xyz = self.xyz
+        return _spc_to_dict(species, {'iC3H7': {'convergence': True, 'paths': paths, 'job_types': {'opt': True}}},
+                            self.project_directory)
+
+    def test_the_geometry_an_adapter_wrote_is_read_back(self):
+        """Every atom is read in order from the input file of each program, for a charged species as well."""
+        for adapter in ['gaussian', 'molpro', 'orca', 'qchem', 'terachem', 'pyscf', 'mockter']:
+            for charge in [0, -1]:
+                with self.subTest(adapter=adapter, charge=charge):
+                    log = self.write_job(f'opt_{adapter}_{charge}', adapter=adapter, charge=charge)
+                    expected = parse_xyz_from_file(os.path.join(os.path.dirname(log), 'input.yml')) \
+                        if adapter == 'mockter' else self.xyz
+                    self.assertEqual(_get_job_input_xyz(log, self.xyz['symbols'], self.project_directory),
+                                     xyz_to_str(expected))
+
+    def test_an_input_that_does_not_give_the_geometry_of_the_job_is_left_out(self):
+        """No input file, other elements, several input files or jobs, and the inputs of CFOUR and xTB give None."""
+        symbols = self.xyz['symbols']
+        log = self.write_job('opt_a1')
+        deck = os.path.join(os.path.dirname(log), 'input.gjf')
+        self.assertIsNotNone(_get_job_input_xyz(log, symbols, self.project_directory))
+        self.assertIsNone(_get_job_input_xyz(log, symbols[::-1], self.project_directory))
+        for adapter in ['cfour', 'xtb']:
+            self.assertIsNone(_get_job_input_xyz(self.write_job(f'opt_{adapter}', adapter=adapter), symbols,
+                                                 self.project_directory))
+        with open(deck, 'a') as f:
+            f.write('--link1--\n')
+        self.assertIsNone(_get_job_input_xyz(log, symbols, self.project_directory))
+        log = self.write_job('opt_a3')
+        shutil.copyfile(os.path.join(os.path.dirname(log), 'input.gjf'), os.path.join(os.path.dirname(log), 'input.in'))
+        self.assertIsNone(_get_job_input_xyz(log, symbols, self.project_directory))
+        self.assertIsNone(_get_job_input_xyz('calcs/opt_a4/input.log', symbols, self.project_directory))
+        self.assertIsNone(_get_job_input_xyz(None, symbols, self.project_directory))
+
+    def test_each_stage_states_its_own_input(self):
+        """The coarse input is not the coarse output, nor is the fine input after another job ran in between."""
+        coarse, fine = self.write_job('opt_a1', xyz=self.shifted(0.3)), self.write_job('opt_a2', xyz=self.shifted(0.1))
+        for log in (coarse, fine):
+            shutil.copyfile(self.opt_log, log)
+        record = self.spc_to_dict({'geo_coarse': coarse, 'geo': fine})
+        self.assertEqual(record['coarse_opt_input_xyz'], xyz_to_str(self.shifted(0.3)))
+        self.assertEqual(record['coarse_opt_output_xyz'], xyz_to_str(self.xyz))
+        self.assertEqual(record['opt_input_xyz'], xyz_to_str(self.shifted(0.1)))
+        os.remove(os.path.join(os.path.dirname(coarse), 'input.gjf'))
+        record = self.spc_to_dict({'geo_coarse': coarse, 'geo': fine})
+        self.assertIsNone(record['coarse_opt_input_xyz'])
+        self.assertEqual(record['coarse_opt_output_xyz'], xyz_to_str(self.xyz))
+
+    def test_a_single_stage_opt_and_a_species_without_an_opt(self):
+        """A single opt or composite job states its own input, and without an opt there is no input to state."""
+        log = self.write_job('opt_a1', xyz=self.shifted(0.2))
+        shutil.copyfile(self.opt_log, log)
+        for key in ['geo', 'composite']:
+            self.assertEqual(self.spc_to_dict({key: log})['opt_input_xyz'], xyz_to_str(self.shifted(0.2)))
+        self.assertIsNone(self.spc_to_dict({'geo': ''})['opt_input_xyz'])
 
 
 class TestParseSpinDiagnostic(unittest.TestCase):
@@ -8383,16 +8475,25 @@ class TestLatentExports(unittest.TestCase):
                                       (1, '1.00783')))
         self.assertIsNone(self._species_dict(spc, paths={'geo': log})['xyz_isotopes'])
 
+    def _write_deck(self, log: str, xyz: dict) -> None:
+        """Write the Gaussian input file of the job behind a log."""
+        with open(os.path.join(os.path.dirname(log), 'input.gjf'), 'w') as handle:
+            handle.write(f'#P opt hf/sto-3g\n\nCH4\n\n0 1\n{xyz_to_str(xyz)}\n\n')
+
     def test_the_isotopes_of_the_opt_input_come_only_from_the_log_of_the_job_that_read_it(self):
         """Test opt_input_xyz_isotopes: null unless the opt log states the masses, never ARC's xyz dict"""
         spc = TestSpcToDict._make_spc_mock(self)
         spc.initial_xyz = dict(spc.final_xyz, isotopes=(12, 2, 2, 1, 1))
         result = self._species_dict(spc)
-        self.assertIsNotNone(result['opt_input_xyz'])
         self.assertIsNone(result['opt_input_xyz_isotopes'])
         self.assertIsNone(result['coarse_opt_input_xyz_isotopes'])
+        log = self._stated_log()
         with patch('arc.output.parse_geometry', return_value=spc.final_xyz):
-            result = self._species_dict(spc, paths={'geo': self._stated_log()})
+            result = self._species_dict(spc, paths={'geo': log})
+            self.assertIsNone(result['opt_input_xyz'])
+            self.assertIsNone(result['opt_input_xyz_isotopes'])
+            self._write_deck(log, spc.final_xyz)
+            result = self._species_dict(spc, paths={'geo': log})
         self.assertEqual(result['opt_input_xyz_isotopes'], [13, 2, 1, 1, 1])
         self.assertIsNone(result['coarse_opt_input_xyz_isotopes'])
 
@@ -8510,6 +8611,8 @@ class TestLatentExports(unittest.TestCase):
         coarse = self._stated_log('coarse.out')
         fine = self._stated_log('fine.out', atoms=((6, '12.00000'), (1, '1.00783'), (1, '1.00783'), (1, '2.01410'),
                                                    (1, '1.00783')))
+        for log in (coarse, fine):
+            self._write_deck(log, spc.final_xyz)
         with patch('arc.output.parse_geometry', return_value=spc.final_xyz):
             result = self._species_dict(spc, paths={'geo_coarse': coarse, 'geo': fine})
         self.assertEqual(result['coarse_opt_input_xyz_isotopes'], [13, 2, 1, 1, 1])

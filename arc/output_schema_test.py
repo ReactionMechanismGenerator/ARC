@@ -34,6 +34,7 @@ from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.parser.adapters.molpro import MOLPRO_E_ELECT_METHODS, MolproParser
 from arc.reaction.reaction import ARCReaction
+from arc.species.converter import xyz_to_str
 from arc.species.species import (USER_OPTICAL_ISOMERS_CAUSE, ARCSpecies, ThermoData, TSGuess,
                                 adopt_arkane_statmech_value)
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
@@ -900,9 +901,12 @@ class TestDirectedRotorAndTwoStageOptValidate(SchemaAssertionMixin, unittest.Tes
         freq_log = os.path.join(calcs, 'freq.out')
         shutil.copy(OPT_LOG, opt_log)
         shutil.copy(FREQ_LOG, freq_log)
+        species = make_directed_rotor_species()
+        with open(os.path.join(calcs, 'input.gjf'), 'w') as f:
+            f.write(f'#P opt wb97xd/def2tzvp\n\nnBuOH\n\n0 1\n{xyz_to_str(species.final_xyz)}\n\n')
         cls.document = build_output_document(
             project_directory=cls.tmp_dir,
-            species_dict={'nBuOH': make_directed_rotor_species()},
+            species_dict={'nBuOH': species},
             output_dict={
                 'nBuOH': {'convergence': True,
                           'paths': {'geo': opt_log, 'geo_coarse': opt_log,
@@ -1317,11 +1321,15 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
         ``delocalised_marks`` and the causes of its harmonic-fallback torsions under ``fallback_causes``.
 
         ``cost_metrics``, which the earlier documents do not hold, is removed as well and must count no jobs.
+        ``opt_input_xyz`` and ``coarse_opt_input_xyz`` must be null: the fixtures hold no input files, and the earlier
+        documents state the species' initial geometry there.
         """
         expected = read_yaml_file(os.path.join(DOCUMENTS_WITHOUT_RING_AND_ROTOR_KEYS,
                                                f'without_ring_and_rotor_keys_{name}.yml'))
         self.assertEqual(document['schema_version'], '1.4')
         expected['schema_version'] = document['schema_version']
+        for record in expected['species'] + expected['transition_states']:
+            record['opt_input_xyz'] = record['coarse_opt_input_xyz'] = None
         self.assertEqual(document.pop('cost_metrics')['total_job_count'], 0)
         added = list()
         for record in document['species'] + document['transition_states']:

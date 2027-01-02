@@ -535,13 +535,14 @@ indexing. `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`,
 
 **Optimization geometry provenance.** ARC's two-stage convention is
 `initial_xyz → coarse opt → coarse output → fine opt → xyz`. When no coarse stage
-ran, the chain collapses to `initial_xyz → opt → xyz`.
+ran, the chain collapses to `initial_xyz → opt → xyz`. The input fields are read from each job's own
+input file, because ARC may start the fine optimization from another geometry, e.g. after troubleshooting.
 
 | Field | Type | Description |
 |---|---|---|
-| `coarse_opt_input_xyz` | `str?` | Geometry submitted to the coarse optimization; `null` unless a coarse stage ran and its output geometry parsed |
+| `coarse_opt_input_xyz` | `str?` | Geometry in the coarse optimization's own input file; `null` when that cannot be read, and unless a coarse stage ran and its output geometry parsed |
 | `coarse_opt_output_xyz` | `str?` | Geometry the coarse optimization produced; `null` under the same condition |
-| `opt_input_xyz` | `str?` | Geometry submitted to the fine optimization: the coarse output when a coarse stage ran and parsed, otherwise the species' initial geometry |
+| `opt_input_xyz` | `str?` | Geometry in the input file of the optimization `opt_log` names (of a composite run, of the composite job); `null` when no optimization ran or its input file cannot be read. Never taken from another job. Not read for CFOUR, xTB, Psi4 and `multi_species` jobs |
 | `coarse_opt_input_xyz_isotopes` | `list[int]?` | The isotopes of `coarse_opt_input_xyz`, stated by the coarse opt log (the job that read that geometry) and taken only from a log that states the masses it used (a Gaussian log that printed 'Atom N has atomic number Z and mass M' for every atom, as a freq or composite job does); `null` otherwise and whenever `coarse_opt_input_xyz` is `null`. |
 | `coarse_opt_output_xyz_isotopes` | `list[int]?` | The isotopes of `coarse_opt_output_xyz`, which is parsed from the coarse opt log: taken only from a log that states the masses it used (a Gaussian log that printed 'Atom N has atomic number Z and mass M' for every atom, as a freq or composite job does); `null` for every other program and for a log that states none (an opt-only Gaussian log does not) |
 | `opt_input_xyz_isotopes` | `list[int]?` | The isotopes of `opt_input_xyz`, stated by the opt log, the job that read that geometry, and taken only from a log that states the masses it used (a Gaussian log that printed 'Atom N has atomic number Z and mass M' for every atom, as a freq or composite job does); `null` otherwise and whenever `opt_input_xyz` is `null`. Most are `null`: an opt log rarely states its masses. |
