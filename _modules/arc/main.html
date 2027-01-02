@@ -110,6 +110,8 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">shutil</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Iterator</span>
+
 <span class="kn">from</span><span class="w"> </span><span class="nn">IPython.display</span><span class="w"> </span><span class="kn">import</span> <span class="n">display</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.checks.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_ts_validation_comment</span>
@@ -132,18 +134,19 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.imports</span><span class="w"> </span><span class="kn">import</span> <span class="n">settings</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.level</span><span class="w"> </span><span class="kn">import</span> <span class="n">Level</span><span class="p">,</span> <span class="n">assign_frequency_scale_factor</span><span class="p">,</span> <span class="n">get_freq_level_for_composite_method</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.adapter</span><span class="w"> </span><span class="kn">import</span> <span class="n">SolvationSupport</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.adapters.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">ts_adapters_used_by_the_map</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.adapters.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_available_ess</span><span class="p">,</span> <span class="n">ts_adapters_used_by_the_map</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.factory</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_registered_job_adapters</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.ssh</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_servers_known_hosts</span><span class="p">,</span> <span class="n">delete_check_files_on_servers</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.ssh_pool</span><span class="w"> </span><span class="kn">import</span> <span class="n">borrow_ssh_client</span><span class="p">,</span> <span class="n">reset_default_pool</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.output</span><span class="w"> </span><span class="kn">import</span> <span class="n">write_output_yml</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.output</span><span class="w"> </span><span class="kn">import</span> <span class="n">_match_arkane_correction_keys</span><span class="p">,</span> <span class="n">write_output_yml</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.processor</span><span class="w"> </span><span class="kn">import</span> <span class="n">process_arc_project</span><span class="p">,</span> <span class="n">resolve_neb_level</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.reaction</span><span class="w"> </span><span class="kn">import</span> <span class="n">ARCReaction</span><span class="p">,</span> <span class="n">check_unique_reaction_labels</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">get_level_name</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.converter</span><span class="w"> </span><span class="kn">import</span> <span class="n">str_to_xyz</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.species</span><span class="w"> </span><span class="kn">import</span> <span class="n">ARCSpecies</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.statmech.adapter</span><span class="w"> </span><span class="kn">import</span> <span class="n">StatmechEnum</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.statmech.arkane</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_arkane_aec</span><span class="p">,</span> <span class="n">check_arkane_bacs</span><span class="p">,</span> <span class="n">record_harmonic_fallback_warnings</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.statmech.arkane</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">_parse_lot_params</span><span class="p">,</span> <span class="n">check_arkane_aec</span><span class="p">,</span> <span class="n">check_arkane_bacs</span><span class="p">,</span>
+                                 <span class="n">record_harmonic_fallback_warnings</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.utils.scale</span><span class="w"> </span><span class="kn">import</span> <span class="n">determine_scaling_factors</span>
 
 
@@ -293,6 +296,8 @@
 <span class="sd">                                 not given by the user and could not be determined by Arkane. True to calculate, False</span>
 <span class="sd">                                 to use user input / Arkane's value / Arkane's default.</span>
 <span class="sd">        ess_settings (dict): A dictionary of available ESS (keys) and a corresponding server list (values).</span>
+<span class="sd">        available_ess (list[str] | None): The programs the run can use, from which the software of a level that does</span>
+<span class="sd">                                          not state one is chosen.</span>
 <span class="sd">        t0 (float): Initial time when the project was spawned.</span>
 <span class="sd">        n_confs (int): The number of lowest force field conformers to consider.</span>
 <span class="sd">        e_confs (float): The energy threshold in kJ/mol above the lowest energy conformer below which</span>
@@ -433,7 +438,6 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">rotor_scan_resolution</span> <span class="o">=</span> <span class="n">check_rotor_scan_resolution</span><span class="p">(</span><span class="n">rotor_scan_resolution</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">n_confs</span> <span class="o">=</span> <span class="n">n_confs</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">e_confs</span> <span class="o">=</span> <span class="n">e_confs</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">adaptive_levels</span> <span class="o">=</span> <span class="n">process_adaptive_levels</span><span class="p">(</span><span class="n">adaptive_levels</span><span class="p">)</span>
         <span class="n">initialize_log</span><span class="p">(</span><span class="n">log_file</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">project_directory</span><span class="p">,</span> <span class="s1">'arc.log'</span><span class="p">),</span> <span class="n">project</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">project</span><span class="p">,</span>
                        <span class="n">project_directory</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">project_directory</span><span class="p">,</span> <span class="n">verbose</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">verbose</span><span class="p">)</span>
         <span class="n">check_servers_known_hosts</span><span class="p">()</span>
@@ -441,7 +445,6 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">t0</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">time</span><span class="p">()</span>  <span class="c1"># init time</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">execution_time</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">bac_type</span> <span class="o">=</span> <span class="n">bac_type</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">arkane_level_of_theory</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">arkane_level_of_theory</span><span class="p">)</span> <span class="k">if</span> <span class="n">arkane_level_of_theory</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">freq_scale_factor</span> <span class="o">=</span> <span class="n">freq_scale_factor</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">ts_adapters</span> <span class="o">=</span> <span class="n">ts_adapters</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">report_e_elect</span> <span class="o">=</span> <span class="n">report_e_elect</span>
@@ -519,13 +522,17 @@
             <span class="n">arc_rxn</span><span class="o">.</span><span class="n">index</span> <span class="o">=</span> <span class="n">rxn_index</span>
         <span class="n">check_unique_reaction_labels</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">reactions</span><span class="p">)</span>
 
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">adaptive_levels</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Using the following adaptive levels of theory:</span><span class="se">\n</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">adaptive_levels</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">ess_settings</span> <span class="o">=</span> <span class="n">check_ess_settings</span><span class="p">(</span><span class="n">ess_settings</span> <span class="ow">or</span> <span class="n">global_ess_settings</span><span class="p">,</span>
                                                <span class="n">ts_adapters</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">ts_adapters</span><span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">ess_settings</span><span class="p">:</span>
             <span class="c1"># Use the "radar" feature if ess_settings are still unavailable.</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">determine_ess_settings</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span> <span class="o">=</span> <span class="n">get_available_ess</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ess_settings</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">adaptive_levels</span> <span class="o">=</span> <span class="n">process_adaptive_levels</span><span class="p">(</span><span class="n">adaptive_levels</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">arkane_level_of_theory</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_arkane_level</span><span class="p">(</span><span class="n">arkane_level_of_theory</span><span class="p">)</span> \
+            <span class="k">if</span> <span class="n">arkane_level_of_theory</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">adaptive_levels</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Using the following adaptive levels of theory:</span><span class="se">\n</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">adaptive_levels</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
 
         <span class="c1"># Determine if fine-only behavior is requested before determining chemistry for job types.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">fine_only</span> <span class="o">=</span> <span class="kc">False</span>
@@ -537,6 +544,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">check_solvation_of_levels</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">warn_on_gas_phase_ts_searches</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_warn_year_on_non_arkane_levels</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_warn_levels_without_an_available_ess</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">thermo_adapter</span> <span class="o">==</span> <span class="s1">'arkane'</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">check_arkane_level_of_theory</span><span class="p">()</span>
 
@@ -1254,11 +1262,11 @@
             <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">' (default)'</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">''</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">conformer_opt_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_opt_level</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">conformer_opt_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_opt_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
         <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Conformers opt:</span><span class="si">{</span><span class="n">default_flag</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_opt_level</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Conformers sp: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">reactions</span> <span class="ow">or</span> <span class="nb">any</span><span class="p">([</span><span class="n">spc</span><span class="o">.</span><span class="n">is_ts</span> <span class="k">for</span> <span class="n">spc</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">species</span><span class="p">]):</span>
@@ -1267,11 +1275,11 @@
                 <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">' (default)'</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">''</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">ts_guess_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">ts_guess_level</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">ts_guess_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">ts_guess_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'TS guesses:</span><span class="si">{</span><span class="n">default_flag</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">ts_guess_level</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span><span class="o">.</span><span class="n">method_type</span> <span class="o">!=</span> <span class="s2">"composite"</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The composite method </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span><span class="si">}</span><span class="s1"> was not recognized by ARC.'</span><span class="p">)</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Composite method: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
@@ -1293,7 +1301,7 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s1">'Not performing frequency calculation, since it was not requested by the user.'</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'rotors'</span><span class="p">]:</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="p">:</span>
@@ -1301,7 +1309,7 @@
                     <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">' (composite default)'</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">''</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Rotor scans:</span><span class="si">{</span><span class="n">default_flag</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"Not performing rotor scans, since it was not requested by the user. This might "</span>
@@ -1315,7 +1323,7 @@
                     <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">' (composite default)'</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">''</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'IRC:</span><span class="si">{</span><span class="n">default_flag</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
 
@@ -1325,7 +1333,7 @@
                     <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">' (composite default)'</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">default_flag</span> <span class="o">=</span> <span class="s1">''</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Orbitals:</span><span class="si">{</span><span class="n">default_flag</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
 
         <span class="k">else</span><span class="p">:</span>
@@ -1340,7 +1348,7 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"Not performing geometry optimization, since it was not requested by the user."</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'freq'</span><span class="p">]:</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">:</span>
@@ -1356,7 +1364,7 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"Not performing frequency calculation, since it was not requested by the user."</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'sp'</span><span class="p">]:</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">:</span>
@@ -1368,7 +1376,7 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"Not performing single point energy calculation, since it was not requested by the user."</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'rotors'</span><span class="p">]:</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="p">:</span>
@@ -1387,7 +1395,7 @@
                                <span class="s2">"Also, the calculated thermodynamic properties and rate coefficients "</span>
                                <span class="s2">"will be less accurate."</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scan_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'irc'</span><span class="p">]:</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">:</span>
@@ -1399,7 +1407,7 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"Not running IRC computations, since it was not requested by the user."</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'orbitals'</span><span class="p">]:</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span><span class="p">:</span>
@@ -1411,7 +1419,7 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="s2">"Not running molecular orbitals visualization, since it was not requested by the user."</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">orbitals_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'fine'</span><span class="p">]</span> <span class="ow">and</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span><span class="o">.</span><span class="n">method_type</span> <span class="o">==</span> <span class="s1">'dft'</span>
                                            <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
@@ -1449,10 +1457,10 @@
             <span class="k">if</span> <span class="s1">'//'</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span><span class="p">:</span>
                 <span class="n">sp</span><span class="p">,</span> <span class="n">opt</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">'//'</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
                 <span class="n">sp</span> <span class="o">=</span> <span class="n">opt</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span>
-            <span class="n">sp</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">sp</span><span class="p">)</span>
-            <span class="n">opt</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">opt</span><span class="p">)</span>
+            <span class="n">sp</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">sp</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
+            <span class="n">opt</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">opt</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">sp</span><span class="o">.</span><span class="n">method_type</span> <span class="o">==</span> <span class="s1">'composite'</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> <span class="o">=</span> <span class="n">sp</span>
             <span class="k">else</span><span class="p">:</span>
@@ -1466,22 +1474,19 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">level_of_theory</span> <span class="o">=</span> <span class="s1">''</span>  <span class="c1"># Reset the level_of_theory argument to avoid conflicts upon restarting ARC.</span></div>
 
 
-<div class="viewcode-block" id="ARC.check_solvation_of_levels">
-<a class="viewcode-back" href="../../api/main.html#arc.main.ARC.check_solvation_of_levels">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">check_solvation_of_levels</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_iterate_requested_levels</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Iterator</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Level</span><span class="p">,</span> <span class="nb">str</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]]:</span>
 <span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Refuse a level with a solvation model that its job adapter cannot apply, before any job is made.</span>
+<span class="sd">        Iterate over the levels that the jobs of this run may use, each with the software that runs its job type.</span>
 
-<span class="sd">        Each requested role is checked with its job type and, if its jobs may be of a TS, as a TS job. Conformer jobs</span>
+<span class="sd">        Each requested role is given with its job type and, if its jobs may be of a TS, as a TS job. Conformer jobs</span>
 <span class="sd">        at ``conformer_opt_level`` are never of a TS. With adaptive levels, the level that each atom range gives the</span>
-<span class="sd">        job type is checked, or the configured level if the range gives none.</span>
-<span class="sd">        The ``solvation_scheme_level`` is checked with the solvation model of the ``sp_level``, as it is run.</span>
+<span class="sd">        job type is given, or the configured level if the range gives none.</span>
+<span class="sd">        The ``solvation_scheme_level`` is given with the solvation model of the ``sp_level``, as it is run.</span>
+<span class="sd">        A level whose job type no supported ESS can run is left out.</span>
 
-<span class="sd">        Every job is also checked when it is made, see :meth:`JobAdapter.check_solvation_support`. A level with no</span>
-<span class="sd">        known software is left to that check.</span>
-
-<span class="sd">        Raises:</span>
-<span class="sd">            InputError: If the job adapter of a level cannot apply the solvation model of the level.</span>
+<span class="sd">        Yields:</span>
+<span class="sd">            tuple[str, Level, str, bool]: The name of the level, a copy of it, its job type, and whether it may be</span>
+<span class="sd">                                          used for a TS.</span>
 <span class="sd">        """</span>
         <span class="n">composite</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
         <span class="n">has_ts</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">reactions</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">any</span><span class="p">(</span><span class="n">spc</span><span class="o">.</span><span class="n">is_ts</span> <span class="k">for</span> <span class="n">spc</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">species</span><span class="p">)</span>
@@ -1512,14 +1517,54 @@
                         <span class="k">break</span>
                 <span class="n">used_level</span> <span class="o">=</span> <span class="n">used_level</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
                 <span class="k">try</span><span class="p">:</span>
-                    <span class="n">used_level</span><span class="o">.</span><span class="n">deduce_software</span><span class="p">(</span><span class="n">job_type</span><span class="o">=</span><span class="n">job_type</span><span class="p">)</span>
+                    <span class="n">used_level</span><span class="o">.</span><span class="n">deduce_software</span><span class="p">(</span><span class="n">job_type</span><span class="o">=</span><span class="n">job_type</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">)</span>
                 <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
                     <span class="k">continue</span>
-                <span class="n">adapter_class</span> <span class="o">=</span> <span class="n">get_registered_job_adapters</span><span class="p">()</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">used_level</span><span class="o">.</span><span class="n">software</span><span class="p">)</span>
-                <span class="n">refusal</span> <span class="o">=</span> <span class="n">adapter_class</span><span class="o">.</span><span class="n">get_solvation_refusal</span><span class="p">(</span><span class="n">used_level</span><span class="p">,</span> <span class="n">job_type</span><span class="o">=</span><span class="n">job_type</span><span class="p">,</span> <span class="n">is_ts</span><span class="o">=</span><span class="n">is_ts</span><span class="p">)</span> \
-                    <span class="k">if</span> <span class="n">adapter_class</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
-                <span class="k">if</span> <span class="n">refusal</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Cannot use the given </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s1">. </span><span class="si">{</span><span class="n">refusal</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span></div>
+                <span class="k">yield</span> <span class="n">name</span><span class="p">,</span> <span class="n">used_level</span><span class="p">,</span> <span class="n">job_type</span><span class="p">,</span> <span class="n">is_ts</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_warn_levels_without_an_available_ess</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Warn about each level of a requested job type whose jobs run in a program that the run does not have,</span>
+<span class="sd">        or for which ARC knows no program.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span>
+        <span class="n">messages</span> <span class="o">=</span> <span class="nb">list</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">level</span><span class="p">,</span> <span class="n">job_type</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iterate_requested_levels</span><span class="p">():</span>
+            <span class="k">if</span> <span class="n">level</span><span class="o">.</span><span class="n">software</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="k">if</span> <span class="n">level</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">message</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'ARC does not know which program can run the </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="n">level</span><span class="o">.</span><span class="n">simple</span><span class="p">()</span><span class="si">}</span><span class="s1">, and will try one in '</span> \
+                          <span class="sa">f</span><span class="s1">'the ess_settings of this run. State the software of this level.'</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">message</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'The </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="n">level</span><span class="o">.</span><span class="n">simple</span><span class="p">()</span><span class="si">}</span><span class="s1"> is set to run in </span><span class="si">{</span><span class="n">level</span><span class="o">.</span><span class="n">software</span><span class="si">}</span><span class="s1">, which is not in the '</span> \
+                          <span class="sa">f</span><span class="s1">'ess_settings of this run (</span><span class="si">{</span><span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ess_settings</span><span class="p">)</span><span class="si">}</span><span class="s1">). Its jobs cannot run. '</span>
+                <span class="n">message</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">'ARC runs </span><span class="si">{</span><span class="n">job_type</span><span class="si">}</span><span class="s1"> jobs only in </span><span class="si">{</span><span class="n">level</span><span class="o">.</span><span class="n">software</span><span class="si">}</span><span class="s1">.'</span> \
+                    <span class="k">if</span> <span class="n">job_type</span> <span class="ow">in</span> <span class="p">(</span><span class="s1">'composite'</span><span class="p">,</span> <span class="s1">'irc'</span><span class="p">,</span> <span class="s1">'orbitals'</span><span class="p">)</span> \
+                    <span class="k">else</span> <span class="s1">'Give a level that one of these programs can run, and state its software.'</span>
+            <span class="k">if</span> <span class="n">message</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">messages</span><span class="p">:</span>
+                <span class="n">messages</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">message</span><span class="p">)</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="n">message</span><span class="p">)</span>
+
+<div class="viewcode-block" id="ARC.check_solvation_of_levels">
+<a class="viewcode-back" href="../../api/main.html#arc.main.ARC.check_solvation_of_levels">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">check_solvation_of_levels</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Refuse a level with a solvation model that its job adapter cannot apply, before any job is made.</span>
+<span class="sd">        The levels that are checked are those of :meth:`_iterate_requested_levels`.</span>
+
+<span class="sd">        Every job is also checked when it is made, see :meth:`JobAdapter.check_solvation_support`. A level with no</span>
+<span class="sd">        known software is left to that check.</span>
+
+<span class="sd">        Raises:</span>
+<span class="sd">            InputError: If the job adapter of a level cannot apply the solvation model of the level.</span>
+<span class="sd">        """</span>
+        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">level</span><span class="p">,</span> <span class="n">job_type</span><span class="p">,</span> <span class="n">is_ts</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iterate_requested_levels</span><span class="p">():</span>
+            <span class="n">adapter_class</span> <span class="o">=</span> <span class="n">get_registered_job_adapters</span><span class="p">()</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">level</span><span class="o">.</span><span class="n">software</span><span class="p">)</span>
+            <span class="n">refusal</span> <span class="o">=</span> <span class="n">adapter_class</span><span class="o">.</span><span class="n">get_solvation_refusal</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="n">job_type</span><span class="o">=</span><span class="n">job_type</span><span class="p">,</span> <span class="n">is_ts</span><span class="o">=</span><span class="n">is_ts</span><span class="p">)</span> \
+                <span class="k">if</span> <span class="n">adapter_class</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="n">refusal</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Cannot use the given </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s1">. </span><span class="si">{</span><span class="n">refusal</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="ARC.warn_on_gas_phase_ts_searches">
@@ -1549,6 +1594,52 @@
             <span class="n">level</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attr_name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="n">Level</span><span class="p">):</span>
                 <span class="n">level</span><span class="o">.</span><span class="n">warn_if_year_set</span><span class="p">(</span><span class="n">attr_name</span><span class="p">)</span>
+
+<div class="viewcode-block" id="ARC.get_arkane_level">
+<a class="viewcode-back" href="../../api/main.html#arc.main.ARC.get_arkane_level">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">get_arkane_level</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">arkane_level</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="nb">dict</span> <span class="o">|</span> <span class="n">Level</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Level</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Get the ``Level`` of a given Arkane level of theory. No job runs at this level. If it states no software, it</span>
+<span class="sd">        gets a program of the run for which Arkane has the energy corrections. If there is none, its software is</span>
+<span class="sd">        chosen as if the programs of the run were not known, and a warning names the program whose corrections are used.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            arkane_level (str | dict | Level): The Arkane level of theory.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Level: The level of theory.</span>
+<span class="sd">        """</span>
+        <span class="n">programs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">available_ess</span> <span class="ow">or</span> <span class="nb">list</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">available_ess</span> <span class="ow">in</span> <span class="p">[</span><span class="n">programs</span><span class="p">]</span> <span class="o">+</span> <span class="p">[[</span><span class="n">ess</span><span class="p">]</span> <span class="k">for</span> <span class="n">ess</span> <span class="ow">in</span> <span class="n">programs</span><span class="p">]:</span>
+            <span class="n">level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">arkane_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="n">available_ess</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">level</span><span class="o">.</span><span class="n">software</span> <span class="ow">in</span> <span class="n">programs</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_arkane_corrections</span><span class="p">(</span><span class="n">level</span><span class="p">):</span>
+                <span class="k">return</span> <span class="n">level</span>
+        <span class="n">level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">arkane_level</span><span class="p">)</span>
+        <span class="n">is_stated</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">arkane_level</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'software'</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">arkane_level</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span>
+                         <span class="k">else</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">arkane_level</span><span class="p">,</span> <span class="s1">'software'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">programs</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">is_stated</span> <span class="ow">and</span> <span class="n">level</span><span class="o">.</span><span class="n">software</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">programs</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_arkane_corrections</span><span class="p">(</span><span class="n">level</span><span class="p">):</span>
+            <span class="n">aec_key</span> <span class="o">=</span> <span class="n">_match_arkane_correction_keys</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="kc">None</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+            <span class="n">program</span> <span class="o">=</span> <span class="n">level</span><span class="o">.</span><span class="n">software</span> <span class="ow">or</span> <span class="n">_parse_lot_params</span><span class="p">(</span><span class="n">aec_key</span><span class="p">)[</span><span class="s1">'software'</span><span class="p">]</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The ess_settings of this run have no program for which Arkane has energy corrections at '</span>
+                           <span class="sa">f</span><span class="s1">'the arkane_level_of_theory </span><span class="si">{</span><span class="n">level</span><span class="o">.</span><span class="n">simple</span><span class="p">()</span><span class="si">}</span><span class="s1">. Using the corrections '</span>
+                           <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="sa">f</span><span class="s2">"for </span><span class="si">{</span><span class="n">program</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="n">program</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="s2">"that Arkane has for this level"</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">level</span></div>
+
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_has_arkane_corrections</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">level</span><span class="p">:</span> <span class="n">Level</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Determine whether Arkane has the energy corrections that the run uses for a level of theory.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            level (Level): The level of theory.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            bool: Whether Arkane has atom energy corrections and, unless ``bac_type`` is ``None``, bond additivity</span>
+<span class="sd">                  corrections.</span>
+<span class="sd">        """</span>
+        <span class="n">bac_type</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">bac_type</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">bac_type</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="n">aec_key</span><span class="p">,</span> <span class="n">bac_key</span> <span class="o">=</span> <span class="n">_match_arkane_correction_keys</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="n">bac_type</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">aec_key</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="n">bac_type</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">bac_key</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
 
 <div class="viewcode-block" id="ARC.check_arkane_level_of_theory">
 <a class="viewcode-back" href="../../api/main.html#arc.main.ARC.check_arkane_level_of_theory">[docs]</a>
@@ -1679,7 +1770,9 @@
 
 <div class="viewcode-block" id="process_adaptive_levels">
 <a class="viewcode-back" href="../../api/main.html#arc.main.process_adaptive_levels">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">process_adaptive_levels</span><span class="p">(</span><span class="n">adaptive_levels</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">process_adaptive_levels</span><span class="p">(</span><span class="n">adaptive_levels</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+                            <span class="n">available_ess</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                            <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Process the ``adaptive_levels`` argument.</span>
 
@@ -1698,6 +1791,8 @@
 
 <span class="sd">    Args:</span>
 <span class="sd">        adaptive_levels (list): The adaptive levels specification (a list of entries).</span>
+<span class="sd">        available_ess (list[str], optional): The ESS the run has, from which the software of a level that does not</span>
+<span class="sd">                                             state one is chosen.</span>
 
 <span class="sd">    Returns: dict | None</span>
 <span class="sd">        The processed adaptive levels keyed by ``(min_heavy_atoms, max_heavy_atoms)`` tuples,</span>
@@ -1728,7 +1823,7 @@
         <span class="n">processed</span><span class="p">[</span><span class="n">atom_range</span><span class="p">]</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">()</span>
         <span class="k">for</span> <span class="n">job_types</span><span class="p">,</span> <span class="n">level</span> <span class="ow">in</span> <span class="n">levels</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
             <span class="n">job_type_tuple</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">job_types</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">','</span><span class="p">,</span> <span class="s1">' '</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">())</span>
-            <span class="n">processed</span><span class="p">[</span><span class="n">atom_range</span><span class="p">][</span><span class="n">job_type_tuple</span><span class="p">]</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">level</span><span class="p">)</span>
+            <span class="n">processed</span><span class="p">[</span><span class="n">atom_range</span><span class="p">][</span><span class="n">job_type_tuple</span><span class="p">]</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="n">available_ess</span><span class="p">)</span>
     <span class="n">atom_ranges</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">processed</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">x</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
     <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">atom_range</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">atom_ranges</span><span class="p">):</span>
         <span class="k">if</span> <span class="n">i</span> <span class="ow">and</span> <span class="n">atom_ranges</span><span class="p">[</span><span class="n">i</span><span class="o">-</span><span class="mi">1</span><span class="p">][</span><span class="mi">1</span><span class="p">]</span> <span class="o">+</span> <span class="mi">1</span> <span class="o">!=</span> <span class="n">atom_ranges</span><span class="p">[</span><span class="n">i</span><span class="p">][</span><span class="mi">0</span><span class="p">]:</span>

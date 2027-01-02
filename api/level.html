@@ -82,20 +82,28 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.level.Level"><code class="docutils literal notranslate"><span class="pre">Level</span></code></a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.as_dict"><code class="docutils literal notranslate"><span class="pre">Level.as_dict()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.build"><code class="docutils literal notranslate"><span class="pre">Level.build()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.choose_software_of_run"><code class="docutils literal notranslate"><span class="pre">Level.choose_software_of_run()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.copy"><code class="docutils literal notranslate"><span class="pre">Level.copy()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.deduce_method_type"><code class="docutils literal notranslate"><span class="pre">Level.deduce_method_type()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.deduce_software"><code class="docutils literal notranslate"><span class="pre">Level.deduce_software()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.determine_compatible_ess"><code class="docutils literal notranslate"><span class="pre">Level.determine_compatible_ess()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.get_args"><code class="docutils literal notranslate"><span class="pre">Level.get_args()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.get_preferred_ess"><code class="docutils literal notranslate"><span class="pre">Level.get_preferred_ess()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.lower"><code class="docutils literal notranslate"><span class="pre">Level.lower()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.match_levels_ess"><code class="docutils literal notranslate"><span class="pre">Level.match_levels_ess()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.simple"><code class="docutils literal notranslate"><span class="pre">Level.simple()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.string_representation"><code class="docutils literal notranslate"><span class="pre">Level.string_representation()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.level.Level.warn_if_year_set"><code class="docutils literal notranslate"><span class="pre">Level.warn_if_year_set()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.level.assign_frequency_scale_factor"><code class="docutils literal notranslate"><span class="pre">assign_frequency_scale_factor()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.level.find_freq_scale_factor_key"><code class="docutils literal notranslate"><span class="pre">find_freq_scale_factor_key()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.level.get_freq_level_for_composite_method"><code class="docutils literal notranslate"><span class="pre">get_freq_level_for_composite_method()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.level.get_freq_scale_factor_key"><code class="docutils literal notranslate"><span class="pre">get_freq_scale_factor_key()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.level.get_hyphen_variants"><code class="docutils literal notranslate"><span class="pre">get_hyphen_variants()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.level.normalize_freq_scale_factor_key"><code class="docutils literal notranslate"><span class="pre">normalize_freq_scale_factor_key()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.level.normalize_method"><code class="docutils literal notranslate"><span class="pre">normalize_method()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.level.read_ess_methods"><code class="docutils literal notranslate"><span class="pre">read_ess_methods()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="scale.html">arc.utils.scale</a></li>
@@ -142,7 +150,7 @@
 <p>A module for working with levels of theory.</p>
 <dl class="py class">
 <dt class="sig sig-object py" id="arc.level.Level">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">Level</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">repr</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">method</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">basis</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">auxiliary_basis</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dispersion</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cabs</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">method_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">software</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">software_version</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">compatible_ess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">solvation_method</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">solvent</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">solvation_scheme_level</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">args</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">year</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level" title="Link to this definition"></a></dt>
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">Level</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">repr</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">method</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">basis</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">auxiliary_basis</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dispersion</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cabs</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">method_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">software</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">software_version</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">compatible_ess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">solvation_method</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">solvent</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">solvation_scheme_level</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">args</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">year</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">available_ess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level" title="Link to this definition"></a></dt>
 <dd><p>Uniquely defines the settings used for a quantum calculation level of theory.
 Either <code class="docutils literal notranslate"><span class="pre">repr</span></code> or <code class="docutils literal notranslate"><span class="pre">method</span></code> must be specified.</p>
 <dl class="field-list simple">
@@ -168,6 +176,9 @@ solvation energy correction at. Not in <code class="docutils literal notranslate
 Different than the <code class="docutils literal notranslate"><span class="pre">args</span></code> in <code class="docutils literal notranslate"><span class="pre">LevelOfTheory</span></code>.</p></li>
 <li><p><strong>compatible_ess</strong> (<em>list</em><em>, </em><em>optional</em>) – Entries are names of compatible ESS. Not in <code class="docutils literal notranslate"><span class="pre">LevelOfTheory</span></code>.</p></li>
 <li><p><strong>year</strong> (<em>int</em><em>, </em><em>optional</em>) – Optional 4-digit year suffix for differentiating methods such as b97d3/b97d32023.</p></li>
+<li><p><strong>available_ess</strong> (<em>Iterable</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The ESS the run has. If <code class="docutils literal notranslate"><span class="pre">software</span></code> is not given, it is chosen from
+these if one of them can run the method, and otherwise from all
+supported ESS. Not stored on the object.</p></li>
 </ul>
 </dd>
 </dl>
@@ -180,9 +191,31 @@ Useful for ARC restart files.</p>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.level.Level.build">
-<span class="sig-name descname"><span class="pre">build</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.build"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.build" title="Link to this definition"></a></dt>
+<span class="sig-name descname"><span class="pre">build</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">available_ess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.build"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.build" title="Link to this definition"></a></dt>
 <dd><p>Assign object attributes from a dictionary representation of the object or a simple string (“method/basis”).
 Useful for ARC restart files.</p>
+<p>A level that no ESS was found for is saved without <code class="docutils literal notranslate"><span class="pre">software</span></code> and with an empty <code class="docutils literal notranslate"><span class="pre">compatible_ess</span></code> list.
+The empty list is kept, so the level stays without a software whichever ESS the run has.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>available_ess</strong> (<em>Iterable</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The ESS the run has, see <code class="docutils literal notranslate"><span class="pre">deduce_software()</span></code>.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.level.Level.choose_software_of_run">
+<span class="sig-name descname"><span class="pre">choose_software_of_run</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">available_ess</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.choose_software_of_run"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.choose_software_of_run" title="Link to this definition"></a></dt>
+<dd><p>Set the software to an ESS of the run that can run the method, and leave it as it is if there is none.
+An ESS that <code class="docutils literal notranslate"><span class="pre">levels_ess</span></code> assigns is preferred, then the ESS that list the method as written in
+<code class="docutils literal notranslate"><span class="pre">data/ess_methods.yml</span></code>, then those that list it with different hyphens. In the last case <code class="docutils literal notranslate"><span class="pre">method</span></code> is set
+to the spelling of the ESS (e.g., <code class="docutils literal notranslate"><span class="pre">'wb97xd3'</span></code> becomes <code class="docutils literal notranslate"><span class="pre">'wb97x-d3'</span></code> for ORCA).
+Only the ESS in <code class="docutils literal notranslate"><span class="pre">compatible_ess</span></code> are considered if it is given.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>available_ess</strong> (<em>Iterable</em><em>[</em><em>str</em><em>]</em>) – The ESS the run has.</p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py method">
@@ -208,12 +241,21 @@ DFT, wavefunction, force field, semi-empirical, or composite</p>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.level.Level.deduce_software">
-<span class="sig-name descname"><span class="pre">deduce_software</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.deduce_software"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.deduce_software" title="Link to this definition"></a></dt>
+<span class="sig-name descname"><span class="pre">deduce_software</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">available_ess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.deduce_software"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.deduce_software" title="Link to this definition"></a></dt>
 <dd><p>Deduce the ESS to be used for a given level of theory.
 Populates the .software attribute.</p>
+<p>A method or job type that only one ESS can run gets that ESS, whether or not it is in <code class="docutils literal notranslate"><span class="pre">available_ess</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>job_type</strong> (<em>str</em><em>, </em><em>optional</em>) – An ARC job type, assists in determining the software.</p>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>job_type</strong> (<em>str</em><em>, </em><em>optional</em>) – An ARC job type, assists in determining the software.</p></li>
+<li><p><strong>available_ess</strong> (<em>Iterable</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The ESS the run has. An ESS that can run the method is chosen from
+these, and only if there is none, from all supported ESS.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>ValueError</strong> – If the method or the job type needs a program that is not in <code class="docutils literal notranslate"><span class="pre">supported_ess</span></code>, or if only
+    programs without a place in the preference order of the method type have the method.</p>
 </dd>
 </dl>
 </dd></dl>
@@ -239,9 +281,43 @@ Populates the .software attribute.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.level.Level.get_preferred_ess">
+<span class="sig-name descname"><span class="pre">get_preferred_ess</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ess_list</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.get_preferred_ess"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.get_preferred_ess" title="Link to this definition"></a></dt>
+<dd><p>Get the preferred ESS for the method type.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>ess_list</strong> (<em>list</em><em>[</em><em>str</em><em>]</em>) – The ESS to choose from.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The preferred ESS, <code class="docutils literal notranslate"><span class="pre">None</span></code> if the preference order of the method type has none of them.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.level.Level.lower">
 <span class="sig-name descname"><span class="pre">lower</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.lower"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.lower" title="Link to this definition"></a></dt>
 <dd><p>Set arguments to lowercase.</p>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.level.Level.match_levels_ess">
+<span class="sig-name descname"><span class="pre">match_levels_ess</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">available_ess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#Level.match_levels_ess"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.Level.match_levels_ess" title="Link to this definition"></a></dt>
+<dd><p>Get the ESS that <code class="docutils literal notranslate"><span class="pre">levels_ess</span></code> in the settings assigns to a phrase of the method or basis.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>available_ess</strong> (<em>Iterable</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The only ESS to consider. <code class="docutils literal notranslate"><span class="pre">None</span></code> to consider all.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The ESS, <code class="docutils literal notranslate"><span class="pre">None</span></code> if no phrase matches.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str | None</p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py method">
@@ -293,7 +369,8 @@ database matching and is ignored on non-<code class="docutils literal notranslat
 <dl class="py function">
 <dt class="sig sig-object py" id="arc.level.assign_frequency_scale_factor">
 <span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">assign_frequency_scale_factor</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">level</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#assign_frequency_scale_factor"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.assign_frequency_scale_factor" title="Link to this definition"></a></dt>
-<dd><p>Assign a frequency scaling factor to a level of theory.</p>
+<dd><p>Assign a frequency scaling factor to a level of theory. Hyphens in the names are ignored,
+see <code class="docutils literal notranslate"><span class="pre">find_freq_scale_factor_key()</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>level</strong> (<em>str</em><em> | </em><a class="reference internal" href="#arc.level.Level" title="arc.level.Level"><em>Level</em></a>) – The level of theory.</p>
@@ -303,6 +380,29 @@ database matching and is ignored on non-<code class="docutils literal notranslat
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>float | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.level.find_freq_scale_factor_key">
+<span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">find_freq_scale_factor_key</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">level</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">freq_scale_factors</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#find_freq_scale_factor_key"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.find_freq_scale_factor_key" title="Link to this definition"></a></dt>
+<dd><p>Find the key of a level of theory in the <code class="docutils literal notranslate"><span class="pre">freq_scale_factors</span></code> of <code class="docutils literal notranslate"><span class="pre">data/freq_scale_factors.yml</span></code>.
+An exact key is preferred over one that differs only in hyphens, spaces, or letter case. Everything else in the
+key, e.g., the software, the solvation, and the year, has to be the same. Hyphens in the method count where
+the spellings may be different functionals in the software, see <code class="docutils literal notranslate"><span class="pre">normalize_method()</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>level</strong> (<em>str</em><em> | </em><em>dict</em><em> | </em><a class="reference internal" href="#arc.level.Level" title="arc.level.Level"><em>Level</em></a>) – The level of theory.</p></li>
+<li><p><strong>freq_scale_factors</strong> (<em>dict</em>) – The frequency scale factors, keys are level of theory string representations.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The matching key, <code class="docutils literal notranslate"><span class="pre">None</span></code> if there is none.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str | None</p>
 </dd>
 </dl>
 </dd></dl>
@@ -346,6 +446,84 @@ The key is the level of theory string representation without the software-specif
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.level.get_hyphen_variants">
+<span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">get_hyphen_variants</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">method</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ess_methods</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#get_hyphen_variants"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.get_hyphen_variants" title="Link to this definition"></a></dt>
+<dd><p>Get the spelling of a method in each ESS that lists it, regardless of hyphens.
+The names are compared by <code class="docutils literal notranslate"><span class="pre">normalize_method()</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>method</strong> (<em>str</em>) – The method name.</p></li>
+<li><p><strong>ess_methods</strong> (<em>dict</em><em>[</em><em>str</em><em>, </em><em>list</em><em>[</em><em>str</em><em>]</em><em>]</em>) – The methods of each ESS to consider, in lowercase.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Keys are ESS, values are their spellings of the method.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>dict[str, str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.level.normalize_freq_scale_factor_key">
+<span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">normalize_freq_scale_factor_key</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">level_key</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#normalize_freq_scale_factor_key"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.normalize_freq_scale_factor_key" title="Link to this definition"></a></dt>
+<dd><p>Normalize a key of <code class="docutils literal notranslate"><span class="pre">data/freq_scale_factors.yml</span></code> for comparing it with another key.
+The method is normalized by <code class="docutils literal notranslate"><span class="pre">normalize_method()</span></code> for the software of the key, and the rest by
+<code class="docutils literal notranslate"><span class="pre">normalize_name()</span></code>. A key with a <code class="docutils literal notranslate"><span class="pre">solvation_scheme_level</span></code> is returned as it is.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>level_key</strong> (<em>str</em>) – The string representation of a level of theory, without <code class="docutils literal notranslate"><span class="pre">args</span></code>.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The normalized key.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.level.normalize_method">
+<span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">normalize_method</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">method</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">software</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#normalize_method"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.normalize_method" title="Link to this definition"></a></dt>
+<dd><p>Normalize a method name for comparing it with another name in the same software.
+Hyphens, spaces, and letter case are ignored. Hyphens are kept for a method that <code class="docutils literal notranslate"><span class="pre">HYPHEN_SENSITIVE_METHODS</span></code>
+lists for the software, where the spellings may be different functionals. Gaussian and Q-Chem use different
+dispersion for B97-D3, and ARC runs wB97X-D and wB97X-D3 in TeraChem as wB97X with a dispersion correction.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>method</strong> (<em>str</em>) – The method name.</p></li>
+<li><p><strong>software</strong> (<em>str</em><em>, </em><em>optional</em>) – The software.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The normalized name.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.level.read_ess_methods">
+<span class="sig-prename descclassname"><span class="pre">arc.level.</span></span><span class="sig-name descname"><span class="pre">read_ess_methods</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/level.html#read_ess_methods"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.level.read_ess_methods" title="Link to this definition"></a></dt>
+<dd><p>Read the methods each ESS can run from <code class="docutils literal notranslate"><span class="pre">data/ess_methods.yml</span></code>. The methods under <code class="docutils literal notranslate"><span class="pre">'&lt;ess&gt;_in_run'</span></code> are those
+for which the ESS is chosen only if it is one of the ESS of the run.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Keys are ESS, values are their methods in lowercase.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>dict[str, list[str]]</p>
 </dd>
 </dl>
 </dd></dl>

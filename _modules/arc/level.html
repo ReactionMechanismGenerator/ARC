@@ -101,9 +101,11 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">copy</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Iterable</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">ARC_PATH</span><span class="p">,</span> <span class="n">get_logger</span><span class="p">,</span> <span class="n">get_ordered_intersection_of_two_lists</span><span class="p">,</span> <span class="n">read_yaml_file</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.common</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">ARC_PATH</span><span class="p">,</span> <span class="n">get_logger</span><span class="p">,</span> <span class="n">get_ordered_intersection_of_two_lists</span><span class="p">,</span> <span class="n">normalize_name</span><span class="p">,</span>
+                        <span class="n">read_yaml_file</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.imports</span><span class="w"> </span><span class="kn">import</span> <span class="n">settings</span>
 
 
@@ -116,6 +118,11 @@
 <span class="c1"># must not be lowercased along with the rest of a level's args. Consumed by the ASE job adapter when</span>
 <span class="c1"># running queue jobs (see ASEAdapter.determine_submit_config).</span>
 <span class="n">CASE_SENSITIVE_BLOCK_ARGS</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'python'</span><span class="p">,</span> <span class="s1">'env_setup'</span><span class="p">,</span> <span class="s1">'queue'</span><span class="p">,</span> <span class="s1">'gpu_resource'</span><span class="p">)</span>
+
+<span class="n">HYPHEN_SENSITIVE_METHODS</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'b97d3'</span><span class="p">:</span> <span class="p">(</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">),</span>
+                            <span class="s1">'wb97xd'</span><span class="p">:</span> <span class="p">(</span><span class="s1">'terachem'</span><span class="p">,),</span>
+                            <span class="s1">'wb97xd3'</span><span class="p">:</span> <span class="p">(</span><span class="s1">'terachem'</span><span class="p">,),</span>
+                            <span class="p">}</span>
 
 
 <div class="viewcode-block" id="Level">
@@ -146,6 +153,9 @@
 <span class="sd">                                               Different than the ``args`` in ``LevelOfTheory``.</span>
 <span class="sd">        compatible_ess (list, optional): Entries are names of compatible ESS. Not in ``LevelOfTheory``.</span>
 <span class="sd">        year (int, optional): Optional 4-digit year suffix for differentiating methods such as b97d3/b97d32023.</span>
+<span class="sd">        available_ess (Iterable[str], optional): The ESS the run has. If ``software`` is not given, it is chosen from</span>
+<span class="sd">                                                 these if one of them can run the method, and otherwise from all</span>
+<span class="sd">                                                 supported ESS. Not stored on the object.</span>
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
@@ -164,6 +174,7 @@
                  <span class="n">solvation_scheme_level</span><span class="p">:</span> <span class="n">Level</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="n">args</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="n">Iterable</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="n">year</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                 <span class="n">available_ess</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">repr</span> <span class="o">=</span> <span class="nb">repr</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="o">=</span> <span class="n">method</span>
@@ -184,7 +195,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">solvation_method</span> <span class="o">=</span> <span class="n">solvation_method</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">solvent</span> <span class="o">=</span> <span class="n">solvent</span>
         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">solvation_scheme_level</span><span class="p">,</span> <span class="p">(</span><span class="nb">dict</span><span class="p">,</span> <span class="nb">str</span><span class="p">)):</span>
-            <span class="n">solvation_scheme_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">solvation_scheme_level</span><span class="p">)</span>
+            <span class="n">solvation_scheme_level</span> <span class="o">=</span> <span class="n">Level</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="n">solvation_scheme_level</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="n">available_ess</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">solvation_scheme_level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> \
                 <span class="ow">and</span> <span class="p">(</span><span class="n">solvation_scheme_level</span><span class="o">.</span><span class="n">solvent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
                      <span class="ow">or</span> <span class="n">solvation_scheme_level</span><span class="o">.</span><span class="n">solvation_method</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
@@ -205,7 +216,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">args</span> <span class="o">=</span> <span class="n">args</span> <span class="ow">or</span> <span class="p">{</span><span class="s1">'keyword'</span><span class="p">:</span> <span class="nb">dict</span><span class="p">(),</span> <span class="s1">'block'</span><span class="p">:</span> <span class="nb">dict</span><span class="p">()}</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">repr</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">build</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">build</span><span class="p">(</span><span class="n">available_ess</span><span class="o">=</span><span class="n">available_ess</span><span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
 
@@ -216,7 +227,7 @@
                              <span class="sa">f</span><span class="s1">'for </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">method</span><span class="si">}</span><span class="s1"> which is a </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">method_type</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="c1"># it wasn't set by the user, try determining it</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">deduce_software</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">deduce_software</span><span class="p">(</span><span class="n">available_ess</span><span class="o">=</span><span class="n">available_ess</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__eq__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">:</span> <span class="n">Level</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""</span>
@@ -336,10 +347,16 @@
 
 <div class="viewcode-block" id="Level.build">
 <a class="viewcode-back" href="../../api/level.html#arc.level.Level.build">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">build</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">build</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">available_ess</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""</span>
 <span class="sd">        Assign object attributes from a dictionary representation of the object or a simple string ("method/basis").</span>
 <span class="sd">        Useful for ARC restart files.</span>
+
+<span class="sd">        A level that no ESS was found for is saved without ``software`` and with an empty ``compatible_ess`` list.</span>
+<span class="sd">        The empty list is kept, so the level stays without a software whichever ESS the run has.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            available_ess (Iterable[str], optional): The ESS the run has, see ``deduce_software()``.</span>
 <span class="sd">        """</span>
         <span class="n">level_dict</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'method'</span><span class="p">:</span> <span class="s1">''</span><span class="p">,</span>
                       <span class="s1">'basis'</span><span class="p">:</span> <span class="kc">None</span><span class="p">,</span>
@@ -383,7 +400,7 @@
             <span class="k">if</span> <span class="s1">'method'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">repr</span><span class="o">.</span><span class="n">keys</span><span class="p">():</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The repr dictionary argument must at least have a "method" key, got:</span><span class="se">\n</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">repr</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
             <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">repr</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-                <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">allowed_keys</span> <span class="ow">and</span> <span class="n">value</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">allowed_keys</span> <span class="ow">and</span> <span class="p">(</span><span class="n">value</span> <span class="ow">or</span> <span class="n">key</span> <span class="o">==</span> <span class="s1">'compatible_ess'</span> <span class="ow">and</span> <span class="n">value</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
                     <span class="n">level_dict</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">value</span>
                 <span class="k">elif</span> <span class="n">key</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">allowed_keys</span><span class="p">:</span>
                     <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Got an illegal key "</span><span class="si">{</span><span class="n">key</span><span class="si">}</span><span class="s1">" in level of theory dictionary representation'</span>
@@ -397,7 +414,7 @@
                              <span class="sa">f</span><span class="s1">'Got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">repr</span><span class="si">}</span><span class="s1"> which is a </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">repr</span><span class="p">)</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">repr</span> <span class="o">=</span> <span class="kc">None</span>  <span class="c1"># reset</span>
-        <span class="bp">self</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="o">**</span><span class="n">level_dict</span><span class="p">)</span></div>
+        <span class="bp">self</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="o">**</span><span class="n">level_dict</span><span class="p">,</span> <span class="n">available_ess</span><span class="o">=</span><span class="n">available_ess</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="Level.lower">
@@ -523,13 +540,23 @@
 <div class="viewcode-block" id="Level.deduce_software">
 <a class="viewcode-back" href="../../api/level.html#arc.level.Level.deduce_software">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">deduce_software</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
-                        <span class="n">job_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">):</span>
+                        <span class="n">job_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                        <span class="n">available_ess</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                        <span class="p">):</span>
 <span class="w">        </span><span class="sd">"""</span>
 <span class="sd">        Deduce the ESS to be used for a given level of theory.</span>
 <span class="sd">        Populates the .software attribute.</span>
 
+<span class="sd">        A method or job type that only one ESS can run gets that ESS, whether or not it is in ``available_ess``.</span>
+
 <span class="sd">        Args:</span>
 <span class="sd">            job_type (str, optional): An ARC job type, assists in determining the software.</span>
+<span class="sd">            available_ess (Iterable[str], optional): The ESS the run has. An ESS that can run the method is chosen from</span>
+<span class="sd">                                                     these, and only if there is none, from all supported ESS.</span>
+
+<span class="sd">        Raises:</span>
+<span class="sd">            ValueError: If the method or the job type needs a program that is not in ``supported_ess``, or if only</span>
+<span class="sd">                        programs without a place in the preference order of the method type have the method.</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">job_type</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span>
@@ -577,30 +604,97 @@
         <span class="k">if</span> <span class="s1">'xtb'</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'gfn'</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="s1">'xtb'</span>
 
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">available_ess</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">choose_software_of_run</span><span class="p">(</span><span class="n">available_ess</span><span class="p">)</span>
+
         <span class="c1"># User phrases from settings (levels_ess)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">for</span> <span class="n">ess</span><span class="p">,</span> <span class="n">phrase_list</span> <span class="ow">in</span> <span class="n">levels_ess</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-                <span class="k">for</span> <span class="n">phrase</span> <span class="ow">in</span> <span class="n">phrase_list</span><span class="p">:</span>
-                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> \
-                            <span class="p">(</span><span class="n">phrase</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">basis</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">phrase</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">basis</span><span class="p">):</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="n">ess</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">match_levels_ess</span><span class="p">()</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">,</span> <span class="s1">'molpro'</span><span class="p">,</span> <span class="s1">'terachem'</span><span class="p">,</span> <span class="s1">'cfour'</span><span class="p">]</span>
-
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'force_field'</span><span class="p">,</span> <span class="s1">'semiempirical'</span><span class="p">]:</span>
-                <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">,</span> <span class="s1">'molpro'</span><span class="p">,</span> <span class="s1">'terachem'</span><span class="p">]</span>
-            <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'wavefunction'</span><span class="p">]:</span>
-                <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'molpro'</span><span class="p">,</span> <span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">,</span> <span class="s1">'cfour'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">]</span>
-            <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'composite'</span><span class="p">]:</span>
-                <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">]</span>
-            <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'dft'</span><span class="p">]:</span>
-                <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">,</span> <span class="s1">'terachem'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">]</span>
-
             <span class="bp">self</span><span class="o">.</span><span class="n">determine_compatible_ess</span><span class="p">()</span>
             <span class="n">relevant_software</span> <span class="o">=</span> <span class="n">get_ordered_intersection_of_two_lists</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">compatible_ess</span><span class="p">,</span> <span class="n">supported_ess</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="n">get_ordered_intersection_of_two_lists</span><span class="p">(</span><span class="n">preferred_ess_order</span><span class="p">,</span> <span class="n">relevant_software</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span> \
-                <span class="k">if</span> <span class="n">relevant_software</span> <span class="k">else</span> <span class="kc">None</span></div>
+            <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_preferred_ess</span><span class="p">(</span><span class="n">relevant_software</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">relevant_software</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'ARC has no preferred program for the </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">method_type</span><span class="si">}</span><span class="s1"> method </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">method</span><span class="si">}</span><span class="s1">. '</span>
+                                 <span class="sa">f</span><span class="s1">'State the software of this level, one of </span><span class="si">{</span><span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">relevant_software</span><span class="p">)</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="Level.match_levels_ess">
+<a class="viewcode-back" href="../../api/level.html#arc.level.Level.match_levels_ess">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">match_levels_ess</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">available_ess</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Get the ESS that ``levels_ess`` in the settings assigns to a phrase of the method or basis.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            available_ess (Iterable[str], optional): The only ESS to consider. ``None`` to consider all.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            str | None: The ESS, ``None`` if no phrase matches.</span>
+<span class="sd">        """</span>
+        <span class="k">for</span> <span class="n">ess</span><span class="p">,</span> <span class="n">phrases</span> <span class="ow">in</span> <span class="n">levels_ess</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">available_ess</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">ess</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="ow">in</span> <span class="n">available_ess</span><span class="p">)</span> \
+                    <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span><span class="n">phrase</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">basis</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">phrase</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">basis</span>
+                            <span class="k">for</span> <span class="n">phrase</span> <span class="ow">in</span> <span class="n">phrases</span><span class="p">):</span>
+                <span class="k">return</span> <span class="n">ess</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="k">return</span> <span class="kc">None</span></div>
+
+
+<div class="viewcode-block" id="Level.get_preferred_ess">
+<a class="viewcode-back" href="../../api/level.html#arc.level.Level.get_preferred_ess">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">get_preferred_ess</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">ess_list</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Get the preferred ESS for the method type.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            ess_list (list[str]): The ESS to choose from.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            str | None: The preferred ESS, ``None`` if the preference order of the method type has none of them.</span>
+<span class="sd">        """</span>
+        <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">,</span> <span class="s1">'molpro'</span><span class="p">,</span> <span class="s1">'terachem'</span><span class="p">,</span> <span class="s1">'cfour'</span><span class="p">]</span>
+
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'force_field'</span><span class="p">,</span> <span class="s1">'semiempirical'</span><span class="p">]:</span>
+            <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">,</span> <span class="s1">'molpro'</span><span class="p">,</span> <span class="s1">'terachem'</span><span class="p">]</span>
+        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'wavefunction'</span><span class="p">]:</span>
+            <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'molpro'</span><span class="p">,</span> <span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">,</span> <span class="s1">'cfour'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">]</span>
+        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'composite'</span><span class="p">]:</span>
+            <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">]</span>
+        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_type</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'dft'</span><span class="p">]:</span>
+            <span class="n">preferred_ess_order</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'qchem'</span><span class="p">,</span> <span class="s1">'terachem'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">]</span>
+
+        <span class="k">return</span> <span class="nb">next</span><span class="p">(</span><span class="nb">iter</span><span class="p">(</span><span class="n">get_ordered_intersection_of_two_lists</span><span class="p">(</span><span class="n">preferred_ess_order</span><span class="p">,</span> <span class="n">ess_list</span><span class="p">)),</span> <span class="kc">None</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="Level.choose_software_of_run">
+<a class="viewcode-back" href="../../api/level.html#arc.level.Level.choose_software_of_run">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">choose_software_of_run</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">available_ess</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Set the software to an ESS of the run that can run the method, and leave it as it is if there is none.</span>
+<span class="sd">        An ESS that ``levels_ess`` assigns is preferred, then the ESS that list the method as written in</span>
+<span class="sd">        ``data/ess_methods.yml``, then those that list it with different hyphens. In the last case ``method`` is set</span>
+<span class="sd">        to the spelling of the ESS (e.g., ``'wb97xd3'`` becomes ``'wb97x-d3'`` for ORCA).</span>
+<span class="sd">        Only the ESS in ``compatible_ess`` are considered if it is given.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            available_ess (Iterable[str]): The ESS the run has.</span>
+<span class="sd">        """</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">match_levels_ess</span><span class="p">(</span><span class="n">available_ess</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span>
+        <span class="n">candidates</span> <span class="o">=</span> <span class="p">[</span><span class="n">ess</span> <span class="k">for</span> <span class="n">ess</span> <span class="ow">in</span> <span class="n">supported_ess</span> <span class="k">if</span> <span class="n">ess</span> <span class="ow">in</span> <span class="n">available_ess</span><span class="p">]</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">compatible_ess</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">compatible_candidates</span> <span class="o">=</span> <span class="p">[</span><span class="n">ess</span> <span class="k">for</span> <span class="n">ess</span> <span class="ow">in</span> <span class="n">candidates</span> <span class="k">if</span> <span class="n">ess</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">compatible_ess</span><span class="p">]</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_preferred_ess</span><span class="p">(</span><span class="n">compatible_candidates</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">next</span><span class="p">(</span><span class="nb">iter</span><span class="p">(</span><span class="n">compatible_candidates</span><span class="p">),</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">return</span>
+        <span class="n">ess_methods</span> <span class="o">=</span> <span class="n">read_ess_methods</span><span class="p">()</span>
+        <span class="n">listed</span> <span class="o">=</span> <span class="p">{</span><span class="n">ess</span><span class="p">:</span> <span class="n">ess_methods</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">ess</span><span class="p">,</span> <span class="nb">list</span><span class="p">())</span> <span class="o">+</span> <span class="n">ess_methods</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">ess</span><span class="si">}</span><span class="s1">_in_run'</span><span class="p">,</span> <span class="nb">list</span><span class="p">())</span> <span class="k">for</span> <span class="n">ess</span> <span class="ow">in</span> <span class="n">candidates</span><span class="p">}</span>
+        <span class="n">spellings</span> <span class="o">=</span> <span class="p">{</span><span class="n">ess</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="k">for</span> <span class="n">ess</span><span class="p">,</span> <span class="n">methods</span> <span class="ow">in</span> <span class="n">listed</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="ow">in</span> <span class="n">methods</span><span class="p">}</span> \
+            <span class="ow">or</span> <span class="n">get_hyphen_variants</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">method</span><span class="p">,</span> <span class="n">listed</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_preferred_ess</span><span class="p">(</span><span class="nb">list</span><span class="p">(</span><span class="n">spellings</span><span class="p">))</span> <span class="ow">or</span> <span class="nb">next</span><span class="p">(</span><span class="nb">iter</span><span class="p">(</span><span class="n">spellings</span><span class="p">),</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">software</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="o">=</span> <span class="n">spellings</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">software</span><span class="p">]</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">compatible_ess</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">spellings</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="Level.determine_compatible_ess">
@@ -612,12 +706,73 @@
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">compatible_ess</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="c1"># Don't append if the user already specified a restricted list.</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">compatible_ess</span> <span class="o">=</span> <span class="nb">list</span><span class="p">()</span>
-            <span class="n">ess_methods</span> <span class="o">=</span> <span class="n">read_yaml_file</span><span class="p">(</span><span class="n">path</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">ARC_PATH</span><span class="p">,</span> <span class="s1">'data'</span><span class="p">,</span> <span class="s1">'ess_methods.yml'</span><span class="p">))</span>
-            <span class="n">ess_methods</span> <span class="o">=</span> <span class="p">{</span><span class="n">ess</span><span class="p">:</span> <span class="p">[</span><span class="n">method</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">for</span> <span class="n">method</span> <span class="ow">in</span> <span class="n">methods</span><span class="p">]</span> <span class="k">for</span> <span class="n">ess</span><span class="p">,</span> <span class="n">methods</span> <span class="ow">in</span> <span class="n">ess_methods</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
+            <span class="n">ess_methods</span> <span class="o">=</span> <span class="n">read_ess_methods</span><span class="p">()</span>
             <span class="k">for</span> <span class="n">ess</span> <span class="ow">in</span> <span class="n">supported_ess</span><span class="p">:</span>
                 <span class="k">if</span> <span class="n">ess</span> <span class="ow">in</span> <span class="n">ess_methods</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="ow">in</span> <span class="n">ess_methods</span><span class="p">[</span><span class="n">ess</span><span class="p">]:</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">compatible_ess</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">ess</span><span class="p">)</span></div>
 </div>
+
+
+
+<div class="viewcode-block" id="read_ess_methods">
+<a class="viewcode-back" href="../../api/level.html#arc.level.read_ess_methods">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">read_ess_methods</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Read the methods each ESS can run from ``data/ess_methods.yml``. The methods under ``'&lt;ess&gt;_in_run'`` are those</span>
+<span class="sd">    for which the ESS is chosen only if it is one of the ESS of the run.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        dict[str, list[str]]: Keys are ESS, values are their methods in lowercase.</span>
+<span class="sd">    """</span>
+    <span class="n">ess_methods</span> <span class="o">=</span> <span class="n">read_yaml_file</span><span class="p">(</span><span class="n">path</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">ARC_PATH</span><span class="p">,</span> <span class="s1">'data'</span><span class="p">,</span> <span class="s1">'ess_methods.yml'</span><span class="p">))</span>
+    <span class="k">return</span> <span class="p">{</span><span class="n">ess</span><span class="p">:</span> <span class="p">[</span><span class="n">method</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">for</span> <span class="n">method</span> <span class="ow">in</span> <span class="n">methods</span><span class="p">]</span> <span class="k">for</span> <span class="n">ess</span><span class="p">,</span> <span class="n">methods</span> <span class="ow">in</span> <span class="n">ess_methods</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span></div>
+
+
+
+<div class="viewcode-block" id="normalize_method">
+<a class="viewcode-back" href="../../api/level.html#arc.level.normalize_method">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">normalize_method</span><span class="p">(</span><span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">software</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Normalize a method name for comparing it with another name in the same software.</span>
+<span class="sd">    Hyphens, spaces, and letter case are ignored. Hyphens are kept for a method that ``HYPHEN_SENSITIVE_METHODS``</span>
+<span class="sd">    lists for the software, where the spellings may be different functionals. Gaussian and Q-Chem use different</span>
+<span class="sd">    dispersion for B97-D3, and ARC runs wB97X-D and wB97X-D3 in TeraChem as wB97X with a dispersion correction.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        method (str): The method name.</span>
+<span class="sd">        software (str, optional): The software.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        str: The normalized name.</span>
+<span class="sd">    """</span>
+    <span class="n">normalized_method</span> <span class="o">=</span> <span class="n">normalize_name</span><span class="p">(</span><span class="n">method</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">method</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">if</span> <span class="n">software</span> <span class="ow">in</span> <span class="n">HYPHEN_SENSITIVE_METHODS</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">normalized_method</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">())</span> \
+        <span class="k">else</span> <span class="n">normalized_method</span></div>
+
+
+
+<div class="viewcode-block" id="get_hyphen_variants">
+<a class="viewcode-back" href="../../api/level.html#arc.level.get_hyphen_variants">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">get_hyphen_variants</span><span class="p">(</span><span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">ess_methods</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]])</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Get the spelling of a method in each ESS that lists it, regardless of hyphens.</span>
+<span class="sd">    The names are compared by ``normalize_method()``.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        method (str): The method name.</span>
+<span class="sd">        ess_methods (dict[str, list[str]]): The methods of each ESS to consider, in lowercase.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        dict[str, str]: Keys are ESS, values are their spellings of the method.</span>
+<span class="sd">    """</span>
+    <span class="n">variants</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">()</span>
+    <span class="k">for</span> <span class="n">ess</span><span class="p">,</span> <span class="n">methods</span> <span class="ow">in</span> <span class="n">ess_methods</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+        <span class="n">normalized_method</span> <span class="o">=</span> <span class="n">normalize_method</span><span class="p">(</span><span class="n">method</span><span class="p">,</span> <span class="n">ess</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">ess_method</span> <span class="ow">in</span> <span class="n">methods</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">normalize_method</span><span class="p">(</span><span class="n">ess_method</span><span class="p">,</span> <span class="n">ess</span><span class="p">)</span> <span class="o">==</span> <span class="n">normalized_method</span><span class="p">:</span>
+                <span class="n">variants</span><span class="p">[</span><span class="n">ess</span><span class="p">]</span> <span class="o">=</span> <span class="n">ess_method</span>
+                <span class="k">break</span>
+    <span class="k">return</span> <span class="n">variants</span></div>
 
 
 
@@ -689,11 +844,59 @@
 
 
 
+<div class="viewcode-block" id="normalize_freq_scale_factor_key">
+<a class="viewcode-back" href="../../api/level.html#arc.level.normalize_freq_scale_factor_key">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">normalize_freq_scale_factor_key</span><span class="p">(</span><span class="n">level_key</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Normalize a key of ``data/freq_scale_factors.yml`` for comparing it with another key.</span>
+<span class="sd">    The method is normalized by ``normalize_method()`` for the software of the key, and the rest by</span>
+<span class="sd">    ``normalize_name()``. A key with a ``solvation_scheme_level`` is returned as it is.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        level_key (str): The string representation of a level of theory, without ``args``.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        str: The normalized key.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="s1">'solvation_scheme_level'</span> <span class="ow">in</span> <span class="n">level_key</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">level_key</span>
+    <span class="n">method</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">'[/,]'</span><span class="p">,</span> <span class="n">level_key</span><span class="p">,</span> <span class="n">maxsplit</span><span class="o">=</span><span class="mi">1</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="n">software</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="sa">r</span><span class="s1">'software: *([^,]+)'</span><span class="p">,</span> <span class="n">level_key</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">normalize_method</span><span class="p">(</span><span class="n">method</span><span class="p">,</span> <span class="n">software</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">if</span> <span class="n">software</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span><span class="p">)</span> \
+        <span class="o">+</span> <span class="n">normalize_name</span><span class="p">(</span><span class="n">level_key</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">method</span><span class="p">):])</span></div>
+
+
+
+<div class="viewcode-block" id="find_freq_scale_factor_key">
+<a class="viewcode-back" href="../../api/level.html#arc.level.find_freq_scale_factor_key">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">find_freq_scale_factor_key</span><span class="p">(</span><span class="n">level</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="nb">dict</span> <span class="o">|</span> <span class="n">Level</span><span class="p">,</span> <span class="n">freq_scale_factors</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Find the key of a level of theory in the ``freq_scale_factors`` of ``data/freq_scale_factors.yml``.</span>
+<span class="sd">    An exact key is preferred over one that differs only in hyphens, spaces, or letter case. Everything else in the</span>
+<span class="sd">    key, e.g., the software, the solvation, and the year, has to be the same. Hyphens in the method count where</span>
+<span class="sd">    the spellings may be different functionals in the software, see ``normalize_method()``.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        level (str | dict | Level): The level of theory.</span>
+<span class="sd">        freq_scale_factors (dict): The frequency scale factors, keys are level of theory string representations.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        str | None: The matching key, ``None`` if there is none.</span>
+<span class="sd">    """</span>
+    <span class="n">level_key</span> <span class="o">=</span> <span class="n">get_freq_scale_factor_key</span><span class="p">(</span><span class="n">level</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">level_key</span> <span class="ow">in</span> <span class="n">freq_scale_factors</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">level_key</span>
+    <span class="n">normalized_key</span> <span class="o">=</span> <span class="n">normalize_freq_scale_factor_key</span><span class="p">(</span><span class="n">level_key</span><span class="p">)</span>
+    <span class="k">return</span> <span class="nb">next</span><span class="p">((</span><span class="n">key</span> <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">freq_scale_factors</span> <span class="k">if</span> <span class="n">normalize_freq_scale_factor_key</span><span class="p">(</span><span class="n">key</span><span class="p">)</span> <span class="o">==</span> <span class="n">normalized_key</span><span class="p">),</span> <span class="kc">None</span><span class="p">)</span></div>
+
+
+
 <div class="viewcode-block" id="assign_frequency_scale_factor">
 <a class="viewcode-back" href="../../api/level.html#arc.level.assign_frequency_scale_factor">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">assign_frequency_scale_factor</span><span class="p">(</span><span class="n">level</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">Level</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Assign a frequency scaling factor to a level of theory.</span>
+<span class="sd">    Assign a frequency scaling factor to a level of theory. Hyphens in the names are ignored,</span>
+<span class="sd">    see ``find_freq_scale_factor_key()``.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        level (str | Level): The level of theory.</span>
@@ -703,7 +906,7 @@
 <span class="sd">    """</span>
     <span class="n">freq_scale_factors</span> <span class="o">=</span> <span class="n">read_yaml_file</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">ARC_PATH</span><span class="p">,</span> <span class="s1">'data'</span><span class="p">,</span> <span class="s1">'freq_scale_factors.yml'</span><span class="p">))[</span><span class="s1">'freq_scale_factors'</span><span class="p">]</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
-        <span class="n">entry</span> <span class="o">=</span> <span class="n">freq_scale_factors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">level</span><span class="p">)</span>
+        <span class="n">entry</span> <span class="o">=</span> <span class="n">freq_scale_factors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">find_freq_scale_factor_key</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="n">freq_scale_factors</span><span class="p">))</span>
         <span class="k">if</span> <span class="n">entry</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span> <span class="n">entry</span><span class="p">[</span><span class="s1">'factor'</span><span class="p">]</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">entry</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="n">entry</span>
         <span class="k">try</span><span class="p">:</span>
@@ -711,7 +914,7 @@
         <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
             <span class="c1"># A string ARC cannot parse as a level has no scale factor on file.</span>
             <span class="k">return</span> <span class="kc">None</span>
-    <span class="n">entry</span> <span class="o">=</span> <span class="n">freq_scale_factors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">get_freq_scale_factor_key</span><span class="p">(</span><span class="n">level</span><span class="p">))</span>
+    <span class="n">entry</span> <span class="o">=</span> <span class="n">freq_scale_factors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">find_freq_scale_factor_key</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="n">freq_scale_factors</span><span class="p">))</span>
     <span class="k">if</span> <span class="n">entry</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">entry</span><span class="p">[</span><span class="s1">'factor'</span><span class="p">]</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">entry</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="n">entry</span>
     <span class="k">return</span> <span class="kc">None</span></div>

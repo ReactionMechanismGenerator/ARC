@@ -226,6 +226,30 @@
 
 
 
+<div class="viewcode-block" id="normalize_name">
+<a class="viewcode-back" href="../../api/common.html#arc.common.normalize_name">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">normalize_name</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Normalize a method or basis name for comparison:</span>
+<span class="sd">      - lowercase</span>
+<span class="sd">      - remove hyphens and spaces</span>
+
+<span class="sd">    Examples:</span>
+<span class="sd">        "DLPNO-CCSD(T)-F12" -&gt; "dlpnoccsd(t)f12"</span>
+<span class="sd">        "cc-pVTZ-F12"       -&gt; "ccpvtzf12"</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        name (str, optional): The name.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        str | None: The normalized name, ``None`` if no name was given.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="n">name</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'-'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">' '</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span></div>
+
+
+
 <div class="viewcode-block" id="check_ess_settings">
 <a class="viewcode-back" href="../../api/common.html#arc.common.check_ess_settings">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">check_ess_settings</span><span class="p">(</span><span class="n">ess_settings</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>

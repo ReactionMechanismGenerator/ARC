@@ -87,6 +87,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.freq_scale_factor"><code class="docutils literal notranslate"><span class="pre">ARC.freq_scale_factor</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.calc_freq_factor"><code class="docutils literal notranslate"><span class="pre">ARC.calc_freq_factor</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.ess_settings"><code class="docutils literal notranslate"><span class="pre">ARC.ess_settings</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.available_ess"><code class="docutils literal notranslate"><span class="pre">ARC.available_ess</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.t0"><code class="docutils literal notranslate"><span class="pre">ARC.t0</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.n_confs"><code class="docutils literal notranslate"><span class="pre">ARC.n_confs</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.e_confs"><code class="docutils literal notranslate"><span class="pre">ARC.e_confs</span></code></a></li>
@@ -129,6 +130,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.determine_ess_settings"><code class="docutils literal notranslate"><span class="pre">ARC.determine_ess_settings()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.determine_unique_species_labels"><code class="docutils literal notranslate"><span class="pre">ARC.determine_unique_species_labels()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.execute"><code class="docutils literal notranslate"><span class="pre">ARC.execute()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.get_arkane_level"><code class="docutils literal notranslate"><span class="pre">ARC.get_arkane_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.get_performed_opt_level"><code class="docutils literal notranslate"><span class="pre">ARC.get_performed_opt_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.process_level_of_theory"><code class="docutils literal notranslate"><span class="pre">ARC.process_level_of_theory()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.save_project_info_file"><code class="docutils literal notranslate"><span class="pre">ARC.save_project_info_file()</span></code></a></li>
@@ -580,6 +582,18 @@ to use user input / Arkane’s value / Arkane’s default.</p>
 </dd></dl>
 
 <dl class="py attribute">
+<dt class="sig sig-object py" id="arc.main.ARC.available_ess">
+<span class="sig-name descname"><span class="pre">available_ess</span></span><a class="headerlink" href="#arc.main.ARC.available_ess" title="Link to this definition"></a></dt>
+<dd><p>The programs the run can use, from which the software of a level that does
+not state one is chosen.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[str] | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
 <dt class="sig sig-object py" id="arc.main.ARC.t0">
 <span class="sig-name descname"><span class="pre">t0</span></span><a class="headerlink" href="#arc.main.ARC.t0" title="Link to this definition"></a></dt>
 <dd><p>Initial time when the project was spawned.</p>
@@ -956,11 +970,8 @@ otherwise, and if <code class="docutils literal notranslate"><span class="pre">c
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.main.ARC.check_solvation_of_levels">
 <span class="sig-name descname"><span class="pre">check_solvation_of_levels</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.check_solvation_of_levels"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.check_solvation_of_levels" title="Link to this definition"></a></dt>
-<dd><p>Refuse a level with a solvation model that its job adapter cannot apply, before any job is made.</p>
-<p>Each requested role is checked with its job type and, if its jobs may be of a TS, as a TS job. Conformer jobs
-at <code class="docutils literal notranslate"><span class="pre">conformer_opt_level</span></code> are never of a TS. With adaptive levels, the level that each atom range gives the
-job type is checked, or the configured level if the range gives none.
-The <code class="docutils literal notranslate"><span class="pre">solvation_scheme_level</span></code> is checked with the solvation model of the <code class="docutils literal notranslate"><span class="pre">sp_level</span></code>, as it is run.</p>
+<dd><p>Refuse a level with a solvation model that its job adapter cannot apply, before any job is made.
+The levels that are checked are those of <code class="xref py py-meth docutils literal notranslate"><span class="pre">_iterate_requested_levels()</span></code>.</p>
 <p>Every job is also checked when it is made, see <code class="xref py py-meth docutils literal notranslate"><span class="pre">JobAdapter.check_solvation_support()</span></code>. A level with no
 known software is left to that check.</p>
 <dl class="field-list simple">
@@ -1021,6 +1032,25 @@ is interrupted, and so a consumer that drives ARC in-process rather than through
 <code class="docutils literal notranslate"><span class="pre">ARC.py</span></code> – a library caller, a test, a pipe worker – releases them too.</p>
 <dl class="simple">
 <dt>Returns: dict</dt><dd><p>Status dictionary indicating which species converged successfully.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.main.ARC.get_arkane_level">
+<span class="sig-name descname"><span class="pre">get_arkane_level</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">arkane_level</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.get_arkane_level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.get_arkane_level" title="Link to this definition"></a></dt>
+<dd><p>Get the <code class="docutils literal notranslate"><span class="pre">Level</span></code> of a given Arkane level of theory. No job runs at this level. If it states no software, it
+gets a program of the run for which Arkane has the energy corrections. If there is none, its software is
+chosen as if the programs of the run were not known, and a warning names the program whose corrections are used.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>arkane_level</strong> (<em>str</em><em> | </em><em>dict</em><em> | </em><a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a>) – The Arkane level of theory.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The level of theory.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level">Level</a></p>
 </dd>
 </dl>
 </dd></dl>
@@ -1121,7 +1151,7 @@ or <code class="docutils literal notranslate"><span class="pre">None</span></cod
 
 <dl class="py function">
 <dt class="sig sig-object py" id="arc.main.process_adaptive_levels">
-<span class="sig-prename descclassname"><span class="pre">arc.main.</span></span><span class="sig-name descname"><span class="pre">process_adaptive_levels</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">adaptive_levels</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#process_adaptive_levels"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.process_adaptive_levels" title="Link to this definition"></a></dt>
+<span class="sig-prename descclassname"><span class="pre">arc.main.</span></span><span class="sig-name descname"><span class="pre">process_adaptive_levels</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">adaptive_levels</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">available_ess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#process_adaptive_levels"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.process_adaptive_levels" title="Link to this definition"></a></dt>
 <dd><p>Process the <code class="docutils literal notranslate"><span class="pre">adaptive_levels</span></code> argument.</p>
 <p>The user-facing form is a YAML-friendly list of entries, each a dictionary with an
 <code class="docutils literal notranslate"><span class="pre">atom_range</span></code> 2-list (the heavy-atom count range, the upper bound may be the string
@@ -1138,7 +1168,11 @@ Job types that share a level may be given as a single whitespace- or comma-separ
 </div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>adaptive_levels</strong> (<em>list</em>) – The adaptive levels specification (a list of entries).</p>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>adaptive_levels</strong> (<em>list</em>) – The adaptive levels specification (a list of entries).</p></li>
+<li><p><strong>available_ess</strong> (<em>list</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The ESS the run has, from which the software of a level that does not
+state one is chosen.</p></li>
+</ul>
 </dd>
 </dl>
 <dl class="simple">

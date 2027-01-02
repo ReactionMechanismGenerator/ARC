@@ -134,6 +134,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.log_header"><code class="docutils literal notranslate"><span class="pre">log_header()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.map_saved_species_paths"><code class="docutils literal notranslate"><span class="pre">map_saved_species_paths()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.map_strings"><code class="docutils literal notranslate"><span class="pre">map_strings()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.normalize_name"><code class="docutils literal notranslate"><span class="pre">normalize_name()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.read_element_dicts"><code class="docutils literal notranslate"><span class="pre">read_element_dicts()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.read_yaml_file"><code class="docutils literal notranslate"><span class="pre">read_yaml_file()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.rebase_restart_paths"><code class="docutils literal notranslate"><span class="pre">rebase_restart_paths()</span></code></a></li>
@@ -1307,6 +1308,32 @@ Does not check for value unicity.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Any</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.common.normalize_name">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">normalize_name</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">name</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#normalize_name"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.normalize_name" title="Link to this definition"></a></dt>
+<dd><dl class="simple">
+<dt>Normalize a method or basis name for comparison:</dt><dd><ul class="simple">
+<li><p>lowercase</p></li>
+<li><p>remove hyphens and spaces</p></li>
+</ul>
+</dd>
+</dl>
+<p class="rubric">Examples</p>
+<p>“DLPNO-CCSD(T)-F12” -&gt; “dlpnoccsd(t)f12”
+“cc-pVTZ-F12”       -&gt; “ccpvtzf12”</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>name</strong> (<em>str</em><em>, </em><em>optional</em>) – The name.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The normalized name, <code class="docutils literal notranslate"><span class="pre">None</span></code> if no name was given.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str | None</p>
 </dd>
 </dl>
 </dd></dl>

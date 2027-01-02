@@ -676,6 +676,22 @@ storage.</p>
 </div>
 <p>The order matters when a list is supplied; ARC tries the listed servers in
 priority order.</p>
+<p>A level of theory that does not state its <code class="docutils literal notranslate"><span class="pre">software</span></code> runs in one of the
+programs in <code class="docutils literal notranslate"><span class="pre">ess_settings</span></code>: the one <code class="docutils literal notranslate"><span class="pre">levels_ess</span></code> in settings assigns to its
+method or basis, or else the preferred one of those <code class="docutils literal notranslate"><span class="pre">data/ess_methods.yml</span></code> lists
+the method for. Names that differ only in hyphens are the same method, and ARC
+writes the method as the chosen program spells it, e.g., <code class="docutils literal notranslate"><span class="pre">wb97xd3</span></code> becomes
+<code class="docutils literal notranslate"><span class="pre">wb97x-d3</span></code> in ORCA. The atom energy and bond corrections and the frequency
+scale factor are those of the chosen program. If no program in <code class="docutils literal notranslate"><span class="pre">ess_settings</span></code>
+has the method, ARC assigns another program and logs a warning that the jobs
+cannot run. If ARC knows no program for the method, it logs a warning and tries
+one in <code class="docutils literal notranslate"><span class="pre">ess_settings</span></code>. A stated <code class="docutils literal notranslate"><span class="pre">software</span></code> is never changed, also when
+restarting a project. A <code class="docutils literal notranslate"><span class="pre">Level</span></code> object built in Python gets its software when it
+is built, which counts as stated.</p>
+<p>No job runs at <code class="docutils literal notranslate"><span class="pre">arkane_level_of_theory</span></code>. If it does not state its <code class="docutils literal notranslate"><span class="pre">software</span></code>, it
+gets a program of <code class="docutils literal notranslate"><span class="pre">ess_settings</span></code> only if Arkane has the energy corrections for it
+there. Otherwise ARC chooses the program regardless of <code class="docutils literal notranslate"><span class="pre">ess_settings</span></code>, and logs a
+warning that names it if its corrections are used.</p>
 <p>Current supported ESS keys include <code class="docutils literal notranslate"><span class="pre">cfour</span></code>, <code class="docutils literal notranslate"><span class="pre">gaussian</span></code>, <code class="docutils literal notranslate"><span class="pre">mockter</span></code>,
 <code class="docutils literal notranslate"><span class="pre">molpro</span></code>, <code class="docutils literal notranslate"><span class="pre">orca</span></code>, <code class="docutils literal notranslate"><span class="pre">qchem</span></code>, <code class="docutils literal notranslate"><span class="pre">terachem</span></code>, <code class="docutils literal notranslate"><span class="pre">onedmin</span></code>, <code class="docutils literal notranslate"><span class="pre">xtb</span></code>,
 <code class="docutils literal notranslate"><span class="pre">torchani</span></code>, and <code class="docutils literal notranslate"><span class="pre">openbabel</span></code>. Some additional adapters, such as TS-search
