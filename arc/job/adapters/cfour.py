@@ -16,7 +16,7 @@ from mako.template import Template
 
 from arc.common import get_logger
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import (_initialize_adapter,
                                      update_input_dict_with_args,
                                      which,
@@ -95,6 +95,8 @@ class CFourAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.models
 
     def __init__(self,
                  project: str,

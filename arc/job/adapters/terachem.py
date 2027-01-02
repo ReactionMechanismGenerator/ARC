@@ -13,7 +13,7 @@ from mako.template import Template
 
 from arc.common import get_logger, torsions_to_scans
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import (_initialize_adapter,
                                      is_restricted,
                                      update_input_dict_with_args,
@@ -108,6 +108,8 @@ class TeraChemAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.models
 
     check_file_name = 'teracheck.chk'
     guess_file_name = 'teracheck.chk'
@@ -232,13 +234,10 @@ class TeraChemAdapter(JobAdapter):
         # TeraChem does not accept "wb97xd3", it expects to get "wb97x" as the method and "d3" as the dispersion
         if self.level.method[-2:] == 'd2':
             input_dict['dispersion'] = 'd2'
-            self.level.method = self.level.method[:-2]
         elif self.level.method[-2:] == 'd3':
             input_dict['dispersion'] = 'd3'
-            self.level.method = self.level.method[:-2]
         elif self.level.method[-1:] == 'd':
             input_dict['dispersion'] = 'yes'
-            self.level.method = self.level.method[:-2]
         else:
             input_dict['dispersion'] = 'no'
 

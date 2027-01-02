@@ -23,13 +23,14 @@ from mako.template import Template
 from arc.common import ARC_PATH, get_logger, safe_copy_file
 from arc.exceptions import DependencyError
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, missing_engine_file_reason
 from arc.job.factory import register_job_adapter
 from arc.job.local import change_mode, execute_command
 from arc.level import Level
 from arc.parser.parser import parse_trajectory
 from arc.species import TSGuess
+from arc.species.species import colliding_atoms
 from arc.species.converter import xyz_to_xyz_file_format
 
 if TYPE_CHECKING:
@@ -156,6 +157,8 @@ class xTBGSMAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.warn
 
     def __init__(self,
                  project: str,
@@ -504,8 +507,10 @@ class xTBGSMAdapter(JobAdapter):
             traj = parse_trajectory(self.stringfile_path)
             tsg.initial_xyz = traj[int((len(traj) - 1) / 2) + 1]
             tsg.execution_time = self.final_time - self.initial_time
-            tsg.success = True
+            tsg.success = not colliding_atoms(tsg.initial_xyz)
             tsg.log_path = self.stringfile_path
+            if not tsg.success:
+                logger.info(f'Discarding the xTB-GSM TS guess of {self.reactions[0].label}: atoms collide.')
         self.reactions[0].ts_species.append_ts_guess(tsg)
 
     def cleanup_files(self):

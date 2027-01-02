@@ -21,13 +21,13 @@ Implementation notes
 * The heavy ML stack (torch + torch-geometric + lightning + torchdiffeq)
   lives in its own conda env (``goflow_env``). This adapter never imports
   it directly — it shells out to ``arc/job/adapters/scripts/goflow_script.py``
-  via ``subprocess.run``, which loads the pretrained checkpoint and runs
+  via ``run_with_timeout``, which loads the pretrained checkpoint and runs
   the flow-matching ODE sampler.
 * GoFlow's input is **atom-mapped reactant + product SMILES** (every H must
   be an explicit, mapped atom). ARC builds them in :func:`build_atom_mapped_smiles`
   from each ARCSpecies' RDKit Mol, using ``rxn.atom_map`` to keep
   reactant→product correspondences consistent.
-* GoFlow was trained on RDB7 (small organic; H/C/N/O/F). Reactions outside
+* GoFlow was trained on RDB7 (small organic; H/C/N/O). Reactions outside
   this domain are skipped cleanly with a one-line warning by
   :func:`_within_goflow_supported_domain`.
 * Like the Linear adapter, GoFlow is scoped to unimolecular reactions — one
@@ -47,7 +47,6 @@ Implementation notes
 
 import datetime
 import os
-import subprocess
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
@@ -56,9 +55,10 @@ from rdkit import Chem
 from arc.common import ARC_PATH, get_logger, save_yaml_file, read_yaml_file
 from arc.exceptions import DependencyError
 from arc.imports import settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, engine_path, missing_engine_file_reason
 from arc.job.factory import register_job_adapter
+from arc.job.local import run_with_timeout
 from arc.plotter import save_geo
 from arc.species.converter import str_to_xyz, to_rdkit_mol, xyz_to_dmat, xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess, colliding_atoms
@@ -77,8 +77,8 @@ GOFLOW_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'job', 'adapters', 'scripts',
 DEFAULT_N_SAMPLES = 10
 DEFAULT_NUM_STEPS = 25
 
-# Domain guard — GoFlow was trained on RDB7 (small organic).
-SUPPORTED_GOFLOW_ELEMENTS = frozenset({'H', 'C', 'N', 'O', 'F'})
+# Domain guard — GoFlow was trained on RDB7 (small organic; H/C/N/O only).
+SUPPORTED_GOFLOW_ELEMENTS = frozenset({'H', 'C', 'N', 'O'})
 MAX_GOFLOW_ATOMS = 100
 GOFLOW_DEDUP_DMAT_RMSD = 0.15
 
@@ -133,6 +133,8 @@ class GoFlowAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use.
     """
+
+    solvation_support = SolvationSupport.exempt
 
     def __init__(self,
                  project: str,
@@ -378,8 +380,8 @@ class GoFlowAdapter(JobAdapter):
 
             cmd = [GOFLOW_PYTHON, GOFLOW_SCRIPT_PATH, '--yml_in_path', self.yml_in_path]
             try:
-                result = subprocess.run(cmd, check=False, timeout=timeout_s)
-            except subprocess.TimeoutExpired:
+                result = run_with_timeout(cmd, shell=False, executable=None, timeout=timeout_s, capture=False)
+            except TimeoutError:
                 logger.warning(f'GoFlow subprocess timed out after {timeout_s}s for {rxn.label}; '
                                f'skipping. Increase adapter.goflow_subprocess_timeout to extend.')
                 continue
@@ -642,7 +644,7 @@ def process_goflow_tsg(tsg_dict: dict,
 def _within_goflow_supported_domain(rxn: 'ARCReaction') -> Tuple[bool, str]:
     """
     Check that ``rxn`` falls within GoFlow's validated training domain
-    (RDB7-like: H/C/N/O/F, modest atom count).
+    (RDB7-like: H/C/N/O, modest atom count).
 
     Returns:
         (True, '') if the reaction is supported; (False, reason) otherwise.

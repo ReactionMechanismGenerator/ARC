@@ -48,7 +48,7 @@ import yaml
 from arc.common import calc_rmsd, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import ConverterError, DependencyError, InputError, JobError, VectorsError
 from arc.imports import settings, submit_scripts
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, ts_adapters_by_rmg_family
 from arc.job.adapters.ts.heuristics import DIHEDRAL_INCREMENT
 from arc.job.adapters.ts.seed_hub import get_backup_ts_seeds, get_ts_seeds, get_wrapper_constraints
@@ -136,19 +136,16 @@ def resolve_crest_paths() -> Tuple[Optional[str], Optional[str]]:
     return get_crest_paths(standalone_dir=CREST_STANDALONE_DIR)
 
 
-def engine_unavailable_reason() -> Optional[str]:
+def setting_unavailable_reason() -> Optional[str]:
     """
-    Return why CREST cannot be used, or ``None`` if it can.
+    Return which server setting keeps CREST from being used, or ``None`` if the settings allow it.
 
     CREST needs a ``'local'`` server whose ``cluster_soft`` has an entry in ``settings['submit_filenames']`` and
     either a built-in submit script (``SUPPORTED_CLUSTER_SOFTWARE``) or a site ``submit_scripts['local']['crest']``
-    template, and an executable path or an environment activation line from :func:`resolve_crest_paths`. A crest
-    executable that is run without an environment activation line also needs an xtb executable, next to it or on
-    ``PATH``, see :func:`arc.settings.crest.find_xtb_executable`. When both ``CREST_PATH`` and ``CREST_ENV_PATH`` are
-    set, that ``CREST_ENV_PATH`` is used is logged.
+    template. Installing CREST does not repair any of these.
 
     Returns:
-        Optional[str]: The reason CREST is not usable, ``None`` if it is usable.
+        Optional[str]: The reason the settings rule CREST out, ``None`` if they do not.
     """
     local_server = SERVERS.get("local")
     if not local_server:
@@ -162,6 +159,25 @@ def engine_unavailable_reason() -> Optional[str]:
         return (f"the cluster_soft of the local server is {cluster_soft!r}, and CREST needs it to have an entry in "
                 f"settings['submit_filenames'] and either to be one of {SUPPORTED_CLUSTER_SOFTWARE} or to have a "
                 f"submit_scripts['local']['crest'] template")
+    return None
+
+
+def engine_unavailable_reason() -> Optional[str]:
+    """
+    Return why CREST cannot be used, or ``None`` if it can.
+
+    CREST needs server settings that allow it, see :func:`setting_unavailable_reason`, and an executable path or an
+    environment activation line from :func:`resolve_crest_paths`. A crest executable that is run without an
+    environment activation line also needs an xtb executable, next to it or on ``PATH``, see
+    :func:`arc.settings.crest.find_xtb_executable`. When both ``CREST_PATH`` and ``CREST_ENV_PATH`` are set, that
+    ``CREST_ENV_PATH`` is used is logged.
+
+    Returns:
+        Optional[str]: The reason CREST is not usable, ``None`` if it is usable.
+    """
+    setting_reason = setting_unavailable_reason()
+    if setting_reason is not None:
+        return setting_reason
     crest_path, crest_env_path = resolve_crest_paths()
     if not crest_path and not crest_env_path:
         return "no CREST executable was found: set CREST_PATH or CREST_ENV_PATH, or install CREST"
@@ -177,6 +193,8 @@ class CrestAdapter(JobAdapter):
     """
     A class for executing CREST TS conformer searches based on heuristics-generated guesses.
     """
+
+    solvation_support = SolvationSupport.warn
 
     def __init__(self,
                  project: str,

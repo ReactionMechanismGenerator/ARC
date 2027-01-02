@@ -8,7 +8,7 @@ import subprocess
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 from arc.common import get_logger, read_yaml_file, save_yaml_file, torsions_to_scans
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.factory import register_job_adapter
 from arc.imports import ase_submit, settings
@@ -42,11 +42,16 @@ UMA_METHODS = ('uma', 'uma-s-1', 'uma-s-1p1', 'uma-s-1p2', 'uma-m-1p1')
 # name a file that the submission then fails to invoke.
 QUEUE_CLUSTER_SOFT = ('PBS', 'Slurm')
 
+
 class ASEAdapter(JobAdapter):
     """
     A generic adapter for ASE (Atomic Simulation Environment) jobs.
     Supports multiple calculators and environments.
     """
+
+    solvation_support = SolvationSupport.models
+    solvation_models = ()
+
     def __init__(self,
                  project: str,
                  project_directory: str,

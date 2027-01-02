@@ -33,7 +33,8 @@ Top-Level Keys
 Project and execution:
 
 * ``project`` - project name. Required for new projects.
-* ``project_directory`` - local directory for project output.
+* ``project_directory`` - local directory for project output. A relative path is counted from the folder of the
+  input file, and ``~`` is the home folder.
 * ``verbose`` - logging level.
 * ``running_jobs`` - restart state for submitted jobs.
 * ``output`` - restart/status state for species.
@@ -76,6 +77,13 @@ Job selection and resources:
 * ``trsh_rotors`` - troubleshoot failed rotor scans. Default: ``true``.
 * ``skip_nmd`` - skip normal-mode-displacement checks.
 * ``report_e_elect`` - report electronic energy.
+* ``keep_failed_irc_rates`` - write a rate whose TS failed its IRC check to the RMG kinetics library,
+  marked as invalid. Default: ``false``: such a rate is left out of the library, stays in
+  ``output.yml``, is named in ``output/unconverged_species.log``, and its reaction is reported as failed
+  in ``<project>_info.yml``. The option acts
+  on the export only: ARC computes no rate for a TS that did not converge, with or without it. It
+  matters when a project of an older ARC version is restarted: that version could keep a TS that had
+  failed its IRC check, and a restart does not run a converged TS again.
 
 Software and statmech:
 
@@ -130,8 +138,23 @@ Identity and structure:
 
 Charge, spin, and TS metadata:
 
-* ``charge`` - integer charge.
-* ``multiplicity`` - spin multiplicity.
+* ``charge`` - integer charge. A TS of a reaction takes the reaction's charge if it is not given, and a
+  charge that differs from the reaction's stops ARC. A species that is not a TS takes the net charge of its
+  ``smiles``, ``inchi`` or ``adjlist`` if it is not given; with coordinates only, or beside a ``mol``, it is
+  then 0.
+* ``multiplicity`` - spin multiplicity. A TS of a reaction takes the reaction's multiplicity if it is not
+  given, and one that differs from the reaction's is used with a warning. A TS that serves two reactions of a
+  different charge or multiplicity, and that does not state the value, stops ARC.
+  ARC also stops, before any job, if a TS has coordinates, here or as the ``ts_xyz_guess`` of its reaction, and
+  its multiplicity is neither given nor known from one of its reactions.
+  A ``smiles`` or ``inchi`` with a multiplicity gives the structure of that state if its radicals sit on one
+  atom. For another singlet, for example singlet O2, the structure stays that of the triplet.
+  The rules of ``charge`` and ``multiplicity`` do not touch a TS with a ``yml_path``. The search for a TS guess
+  runs at the charge and multiplicity of the reaction, and the TS's own jobs run at the given ones.
+* ``deduced_state`` - written by ARC for a TS, not set by the user: the ``charge`` and the ``multiplicity`` that
+  ARC took itself, with their values. A value that is edited in the restart file counts as given.
+  A TS with results keeps its state: ARC stops if the reaction would change it, or if a value was edited after
+  jobs had finished. In a restart file of an older ARC, which holds no values here, ARC cannot see such an edit.
 * ``number_of_radicals`` - radical count override.
 * ``is_ts`` - whether this species is a transition state.
 * ``ts_number`` - TS index.
@@ -145,7 +168,7 @@ Thermo and output behavior:
 * ``include_in_thermo_lib`` - include species in output thermo library.
 * ``e0_only`` - compute/store only E0 where applicable.
 * ``bond_corrections`` - custom bond correction data.
-* ``bdes`` - bond dissociation energy atom-pair list.
+* ``bdes`` - bond dissociation energy atom-pair list; ``all_h`` (alone or as a list entry) adds every X-H bond.
 * ``checkfile`` - ESS checkfile path.
 * ``run_time`` - restart/runtime metadata.
 
@@ -221,7 +244,9 @@ Accepted level dictionary keys are:
 * ``compatible_ess``
 * ``solvation_method``
 * ``solvent``
-* ``solvation_scheme_level``
+* ``solvation_scheme_level``: ARC computes single-point energies at this level with and without
+  solvation, but does not yet apply them to thermo or kinetics. The program of the ``sp_level`` and
+  the one of this level must both support the ``solvation_method``, or ARC refuses the input.
 * ``args``
 * ``year``
 

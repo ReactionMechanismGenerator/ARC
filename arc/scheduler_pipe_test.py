@@ -10,8 +10,10 @@ import shutil
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.pipe.pipe_state import (
     PipeRunState,
@@ -95,13 +97,18 @@ _pipe_patches = []
 
 
 def setUpModule():
-    """Enable pipe mode for all tests in this module."""
+    """Enable pipe mode for all tests in this module, and replace the submission of a pipe run and of a job."""
     global _pipe_patches
     pipe_vals = {'enabled': True, 'min_tasks': 10, 'max_workers': 100,
                  'max_attempts': 3, 'lease_duration_hrs': 24}
     for target in ('arc.job.pipe.pipe_coordinator.pipe_settings',
                     'arc.job.pipe.pipe_planner.pipe_settings'):
         p = patch.dict(target, pipe_vals)
+        p.start()
+        _pipe_patches.append(p)
+    for target, answer in (('arc.job.pipe.pipe_run.PipeRun.submit_to_scheduler', ('errored', None)),
+                           ('arc.job.adapter.submit_job', (None, None))):
+        p = patch(target, return_value=answer)
         p.start()
         _pipe_patches.append(p)
 
@@ -172,6 +179,14 @@ class TestSubmitPipeRun(unittest.TestCase):
         tasks = [_make_task_spec('task_0')]
         pipe = self.sched.pipe_coordinator.submit_pipe_run('run_pbs', tasks, cluster_software='pbs')
         self.assertEqual(pipe.cluster_software, 'pbs')
+
+    def test_submit_does_not_reach_the_submit_command(self):
+        """The module replaces the submission, also on a machine that has the command."""
+        with patch('arc.job.local.submit_job', return_value=(None, None)) as submit_job, \
+                patch('shutil.which', return_value='/bin/true'):
+            self.sched.pipe_coordinator.submit_pipe_run('run_replaced', [_make_task_spec('task_0')],
+                                                        cluster_software='pbs')
+        submit_job.assert_not_called()
 
     def test_submit_default_cluster_software(self):
         tasks = [_make_task_spec('task_0')]
@@ -434,6 +449,16 @@ class TestIngestPipeResults(unittest.TestCase):
                 self.sched.pipe_coordinator.ingest_pipe_results(pipe)
             warning_calls = [str(c) for c in mock_logger.warning.call_args_list]
             self.assertTrue(any('cancelled' in c.lower() for c in warning_calls))
+
+    def test_a_task_that_is_sent_again_does_not_reach_the_submit_command(self):
+        """A cancelled conformer is run again as a single job, whose submission the module replaces."""
+        task = _make_task_spec('task_again', species_label='H2O', conformer_index=0)
+        pipe = PipeRun(project_directory=self.tmpdir, run_id='again_test', tasks=[task], cluster_software='slurm')
+        pipe.stage()
+        update_task_state(pipe.pipe_root, 'task_again', new_status=TaskState.CANCELLED, ended_at=time.time())
+        with patch('arc.job.local.execute_command', return_value=(['Submitted batch job 1'], [])) as execute_command:
+            self.sched.pipe_coordinator.ingest_pipe_results(pipe)
+        execute_command.assert_not_called()
 
     def test_ingest_skips_unknown_species(self):
         pipe, _ = self._make_pipe_with_completed_task(
@@ -1335,11 +1360,17 @@ class TestFlushPendingPipeSp(unittest.TestCase):
         fallback_labels = sorted([c.args[0] for c in mock_sp.call_args_list])
         self.assertEqual(fallback_labels, ['spc_A', 'spc_C'])
 
-    def test_flush_skips_pipe_for_species_whose_sp_level_equals_opt_level(self):
-        """Species whose sp energy comes from the opt output are not batched, other species are."""
+    def add_opt_job(self, label):
+        """Give a species an opt job of this session at the opt level, whose output is its geometry path."""
+        self.sched.job_dict[label] = {'opt': {'opt_a1': SimpleNamespace(
+            level=self.sched.opt_level, local_path_to_output_file=self.sched.output[label]['paths']['geo'])}}
+
+    def test_flush_skips_pipe_only_for_species_with_an_opt_job_at_the_sp_level(self):
+        """A species whose opt job supplies the sp energy is not batched, one with only a geometry path is."""
         self.sched._pending_pipe_sp = {'spc_A', 'spc_B'}
         self.sched.output['spc_A'] = {'paths': {'geo': '/path/to/spc_A_opt.log'}}
-        self.sched.output['spc_B'] = {'paths': {'geo': ''}}
+        self.sched.output['spc_B'] = {'paths': {'geo': '/path/to/spc_B_opt.log'}}
+        self.add_opt_job('spc_A')
         self.sched.sp_level = self.sched.opt_level
         with patch.object(self.sched.pipe_planner, 'try_pipe_species_sp', return_value={'spc_B'}) as mock_planner, \
              patch.object(self.sched, 'run_sp_job') as mock_sp:
@@ -1347,9 +1378,54 @@ class TestFlushPendingPipeSp(unittest.TestCase):
         mock_planner.assert_called_once_with(['spc_B'])
         mock_sp.assert_called_once_with('spc_A')
 
+    def test_flush_does_not_pipe_multireference_sp(self):
+        """An MRCI or RS2 sp is never batched, with or without an active space, since run_sp_job runs CCSD first."""
+        labels = [f'spc_{i:02d}' for i in range(10)]
+        for label in labels:
+            self.sched.species_dict[label] = ARCSpecies(label=label, smiles='O')
+            self.sched.output[label] = {'paths': {'geo': ''}}
+        self.sched.species_dict['spc_00'].active = {'e_o': (8, 6)}
+        for method, software in (('mp2_casscf_mrci', 'orca'), ('rs2c', 'molpro')):
+            with self.subTest(method=method):
+                self.sched.sp_level = Level(method=method, basis='aug-cc-pvtz', software=software)
+                self.sched._pending_pipe_sp = set(labels)
+                with patch.object(self.sched.pipe_planner, 'try_pipe_species_sp', side_effect=set) as mock_planner, \
+                     patch.object(self.sched, 'run_sp_job') as mock_sp:
+                    self.sched._flush_pending_pipe_sp()
+                self.assertEqual([label for c in mock_planner.call_args_list for label in c.args[0]], [])
+                self.assertEqual([c.args[0] for c in mock_sp.call_args_list], labels)
+
+    def test_flush_runs_adaptive_level_sp_at_its_own_level(self):
+        """A species with another adaptive sp level runs on its own at that level, and the others are piped."""
+        _patch_successful_submission(self)
+        small = [f'small_{i:02d}' for i in range(10)]
+        for label, smiles in [(label, 'O') for label in small] + [('large', 'CCO')]:
+            self.sched.species_dict[label] = ARCSpecies(label=label, smiles=smiles)
+            self.sched.species_dict[label].final_xyz = self.sched.species_dict[label].get_xyz()
+            self.sched.output[label] = {'paths': {'geo': '', 'sp': ''}, 'errors': ''}
+            self.sched.job_dict[label] = dict()
+        adaptive_level = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        self.sched.adaptive_levels = {(1, 2): {('sp',): self.sched.sp_level}, (3, 'inf'): {('sp',): adaptive_level}}
+        self.assertNotEqual(adaptive_level, self.sched.sp_level)
+        self.sched.job_types['conf_sp'] = False
+        self.sched._pending_pipe_sp = set(small + ['large'])
+
+        with patch('arc.job.adapter.JobAdapter.execute', autospec=True) as mock_execute, \
+             patch.object(self.sched, 'save_restart_dict'):
+            self.sched._flush_pending_pipe_sp()
+
+        tasks = [task for pipe in self.sched.active_pipes.values() for task in pipe.tasks]
+        self.assertEqual(sorted(task.owner_key for task in tasks), small)
+        for task in tasks:
+            self.assertEqual(Level(repr=task.level), self.sched.sp_level)
+        jobs = [c.args[0] for c in mock_execute.call_args_list]
+        self.assertEqual([(job.species[0].label, job.job_type, job.level) for job in jobs],
+                         [('large', 'sp', adaptive_level)])
+
     def test_sp_reuses_opt_output(self):
-        """The sp job is skipped only for an identical, non-composite level with a known opt geometry path."""
+        """The sp job is skipped only for an identical, non-composite level with an opt job that made the geometry."""
         self.sched.output['spc_A'] = {'paths': {'geo': '/path/to/spc_A_opt.log'}}
+        self.add_opt_job('spc_A')
         self.sched.sp_level = self.sched.opt_level
         self.assertTrue(self.sched.sp_reuses_opt_output('spc_A'))
         self.sched.output['spc_A']['paths']['geo'] = ''
@@ -1460,6 +1536,125 @@ class TestFlushPendingPipeConfSp(unittest.TestCase):
             with patch.object(self.sched, 'run_sp_job') as mock_sp:
                 self.sched._flush_pending_pipe_conf_sp()
         mock_sp.assert_not_called()  # {3,4} - {3,4,99} = empty
+
+
+class TestPipeBatchesWithAdaptiveLevels(unittest.TestCase):
+    """With adaptive levels, a job in a pipe batch runs at the level that the job alone has."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_adaptive_')
+        self.sched = _make_scheduler(self.tmpdir)
+        self.sched.irc_level = Level(repr=default_levels_of_theory['irc'])
+        self.own = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        self.smd = Level(method='ccsd(t)', basis='cc-pvtz', software='molpro', solvation_method='smd', solvent='water')
+        self.small = [f'small_{i:02d}' for i in range(10)]
+        _patch_successful_submission(self)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _set_adaptive_level(self, kinds: tuple, level: Level):
+        """Give the job types ``kinds`` of a species with three heavy atoms or more the level ``level``."""
+        self.sched.adaptive_levels = {(1, 2): {('sp',): self.sched.sp_level}, (3, 'inf'): {kinds: level}}
+
+    def _add_species(self, label: str, smiles: str, is_ts: bool = False) -> ARCSpecies:
+        """Add a species, or a TS with the geometry of that species, to the Scheduler."""
+        xyz = ARCSpecies(label=label, smiles=smiles).get_xyz()
+        spc = ARCSpecies(label=label, is_ts=True, xyz=xyz) if is_ts else ARCSpecies(label=label, smiles=smiles, xyz=xyz)
+        spc.final_xyz = xyz
+        self.sched.species_dict[label] = spc
+        self.sched.output[label] = {'paths': {'geo': '', 'freq': ''}, 'errors': ''}
+        self.sched.job_dict[label] = dict()
+        return spc
+
+    def _add_small_and_large(self, is_ts: bool = False):
+        """Add ten species with one heavy atom and one with three."""
+        for label in self.small:
+            self._add_species(label, 'O', is_ts=is_ts)
+        self._add_species('large', 'CCO', is_ts=is_ts)
+
+    def _get_tasks(self) -> list[TaskSpec]:
+        """Get the tasks of all active pipe runs."""
+        return [task for pipe in self.sched.active_pipes.values() for task in pipe.tasks]
+
+    def _flush(self, flush) -> tuple[list, set, list]:
+        """
+        Call a flush method with the execution of a job replaced.
+
+        Returns:
+            tuple[list, set, list]: The piped labels, the levels in the batch, and the label, type and level
+                                    of each job that is sent alone.
+        """
+        with patch('arc.job.adapter.JobAdapter.execute', autospec=True) as mock_execute, \
+                patch.object(self.sched, 'save_restart_dict'):
+            flush()
+        tasks, jobs = self._get_tasks(), [c.args[0] for c in mock_execute.call_args_list]
+        return sorted(task.owner_key for task in tasks), {Level(repr=task.level).simple() for task in tasks}, \
+            [(job.species[0].label, job.job_type, job.level.simple()) for job in jobs]
+
+    def _pipe_scans(self) -> set[int]:
+        """Pipe 12 rotors of the large species."""
+        self._add_species('large', 'CCO').rotors_dict = {i: {'torsion': [0, 1, 2, 3], 'success': None}
+                                                         for i in range(12)}
+        return self.sched.pipe_planner.try_pipe_rotor_scans_1d('large', list(range(12)))
+
+    def _assert_piped_at_own_level(self, handled: set[int]):
+        """Assert that 12 tasks are piped, all at the adaptive level of the large species."""
+        self.assertEqual(handled, set(range(12)))
+        self.assertEqual([str(Level(repr=task.level)) for task in self._get_tasks()], [str(self.own)] * 12)
+
+    def test_freq(self):
+        """A frequency runs at the adaptive level that the optimization of the species has."""
+        self._set_adaptive_level(('opt', 'freq'), self.own)
+        self._add_small_and_large()
+        self.sched._pending_pipe_freq = set(self.small + ['large'])
+        self.assertNotEqual(self.own, self.sched.freq_level)
+        self.assertEqual(self._flush(self.sched._flush_pending_pipe_freq),
+                         (self.small, {'wb97xd/def2tzvp'}, [('large', 'freq', 'b3lyp/6-31g(d)')]))
+        self.assertEqual(self.sched.freq_level.simple(), 'wb97xd/def2tzvp')
+        self.assertEqual(self.sched.get_job_level('large', self.sched.opt_level, 'opt'), self.own)
+
+    def test_irc(self):
+        """An IRC of a TS with another adaptive level runs alone, and the others are piped."""
+        self._set_adaptive_level(('irc',), self.own)
+        self._add_small_and_large(is_ts=True)
+        self.sched._pending_pipe_irc = {(label, 'forward') for label in self.small + ['large']}
+        self.assertEqual(self._flush(self.sched._flush_pending_pipe_irc),
+                         (self.small, {'wb97xd/def2tzvp'}, [('large', 'irc', 'b3lyp/6-31g(d)')]))
+
+    def test_conformers(self):
+        """The conformers of a species are optimized at its adaptive level."""
+        self._set_adaptive_level(('conf_opt',), self.own)
+        spc = self._add_species('large', 'CCO')
+        spc.conformers, spc.conformer_energies = [spc.get_xyz()] * 12, [None] * 12
+        self._assert_piped_at_own_level(self.sched.pipe_planner.try_pipe_conformers('large'))
+
+    def test_ts_guesses(self):
+        """The guesses of a TS are optimized at its adaptive level for conformers."""
+        self._set_adaptive_level(('conf_opt',), self.own)
+        xyzs = [self._add_species('large', 'CCO', is_ts=True).get_xyz()] * 12
+        self._assert_piped_at_own_level(
+            self.sched.pipe_planner.try_pipe_ts_opt('large', xyzs, self.sched.ts_guess_level))
+
+    def test_scans(self):
+        """The rotors of a species are scanned at its adaptive level."""
+        self._set_adaptive_level(('scan',), self.own)
+        self._assert_piped_at_own_level(self._pipe_scans())
+
+    def test_the_solvation_of_a_level_that_does_not_run_is_not_refused(self):
+        """A solvation model of the configured level does not matter to a species with another level."""
+        self._set_adaptive_level(('scan',), self.own)
+        self.sched.scan_level = self.smd
+        self._assert_piped_at_own_level(self._pipe_scans())
+
+    def test_the_solvation_of_the_level_that_runs_is_refused(self):
+        """A solvation model of the adaptive level that the program cannot apply is refused."""
+        self._set_adaptive_level(('scan',), self.smd)
+        with self.assertRaisesRegex(InputError, 'MolproAdapter'):
+            self._pipe_scans()
+        self.assertEqual(self.sched.active_pipes, dict())
 
 
 class TestDeterministicEssError(unittest.TestCase):

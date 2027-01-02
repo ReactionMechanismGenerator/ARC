@@ -5,11 +5,13 @@
 This module contains unit tests for the arc.main module related to the restart feature of ARC
 """
 
+import copy
 import os
 import shutil
 import tempfile
 import unittest
 import warnings
+from unittest.mock import patch
 
 from arc.molecule.molecule import Molecule
 
@@ -31,7 +33,13 @@ class TestRestart(unittest.TestCase):
         warnings.filterwarnings(action='ignore', module='.*matplotlib.*')
 
     def setUp(self):
-        """Run each test from a scratch working directory so that ESS helper programs do not write into the repo."""
+        """
+        Run each test from a scratch working directory so that ESS helper programs do not write into the repo,
+        and replace the submission of a job, so that no job is sent to a queue.
+        """
+        submit_patch = patch('arc.job.adapter.submit_job', return_value=(None, None))
+        self.submit_job = submit_patch.start()
+        self.addCleanup(submit_patch.stop)
         working_directory = tempfile.mkdtemp(prefix='arc_test_restart_cwd_')
         original_directory = os.getcwd()
         os.chdir(working_directory)
@@ -188,6 +196,7 @@ class TestRestart(unittest.TestCase):
         input_dict['project'], input_dict['project_directory'] = project, project_directory
         arc1 = ARC(**input_dict)
         arc1.execute()
+        self.assertEqual(self.submit_job.call_count, 2)
 
         kinetics_library_path = os.path.join(project_directory, 'output', 'RMG libraries', 'kinetics', 'reactions.py')
 
@@ -225,11 +234,8 @@ class TestRestart(unittest.TestCase):
         self.addCleanup(shutil.rmtree, os.path.dirname(project_directory), ignore_errors=True)
         shutil.copytree(fixture_dir, project_directory)
         restart_path = os.path.join(project_directory, 'restart_paths.yml')
-        input_dict = read_yaml_file(path=restart_path, project_directory=project_directory)
-        input_dict['project_directory'] = project_directory
-        ARC(**input_dict)
-        globalized_restart_path = os.path.join(project_directory, 'restart_paths_globalized.yml')
-        content = read_yaml_file(globalized_restart_path)  # not giving a project directory, this is tested in common
+        content = read_yaml_file(path=restart_path, project_directory=project_directory)
+        ARC(**copy.deepcopy(content), project_directory=project_directory)
         self.assertEqual(content['output']['restart'], 'Restarted ARC at 2020-02-28 12:51:14.446086; ')
         self.assertIn(os.path.join(project_directory, 'calcs', 'Species', 'HCN', 'freq_a38229', 'output.out'),
                       content['output']['spc']['paths']['freq'])

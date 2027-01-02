@@ -7,6 +7,7 @@ This module contains unit tests for the arc.main module
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,14 +15,17 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger, read_yaml_file
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger, read_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import ts_adapters_by_rmg_family
 from arc.job.adapters.gaussian import GaussianAdapter
+from arc.job.factory import job_factory
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.parser.parser import parse_geometry
+from arc.plotter import save_thermo_lib
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
@@ -148,6 +152,7 @@ class TestARC(unittest.TestCase):
                                               'multiplicity': 1,
                                               'props': {}},
                                       'multiplicity': 1,
+                                      'charge': 0,
                                       'number_of_rotors': 0}],
                          'ts_adapters': ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']}
         # import pprint  # left intentionally for debugging
@@ -785,6 +790,305 @@ class TestARC(unittest.TestCase):
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
 
+    def test_the_info_file_agrees_with_the_kinetics_library_on_a_failed_irc(self):
+        """Test that a reaction whose rate the kinetics library leaves out is not reported as a success"""
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test_failed_irc'),
+                   job_types=self.job_types1,
+                   species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   )
+        arc0.species = list()
+        info_path = os.path.join(arc0.project_directory, 'arc_test_info.yml')
+        for irc, keep, converged, success in [(False, False, True, False),
+                                              (False, 'false', True, False),
+                                              (False, True, True, True),
+                                              (None, False, True, True),
+                                              (None, True, True, True),
+                                              (True, False, True, True),
+                                              (False, True, False, False)]:
+            with self.subTest(irc=irc, keep_failed_irc_rates=keep, converged=converged):
+                ts_species = SimpleNamespace(label='TS0', ts_checks={'IRC': irc})
+                arc0.reactions = [SimpleNamespace(label='A <=> B', ts_species=ts_species)]
+                arc0.output = {'TS0': {'convergence': converged}}
+                arc0.keep_failed_irc_rates = keep
+                arc0.save_project_info_file()
+                self.assertIs(read_yaml_file(info_path)['reactions'][0]['success'], success)
+
+    def test_keep_failed_irc_rates_refuses_a_value_that_is_no_boolean(self):
+        """Test that ARC() raises an InputError that names the option, the value and its type"""
+        accepted = list()
+        for value in ('false', 'True', 'yes', 1, 0):
+            try:
+                ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'keep_refused'),
+                    keep_failed_irc_rates=value)
+            except InputError as e:
+                self.assertIn('keep_failed_irc_rates must be True or False, got ', str(e))
+                self.assertIn(repr(value), str(e))
+                self.assertIn(type(value).__name__, str(e))
+            else:
+                accepted.append(value)
+        self.assertEqual(accepted, [])
+
+    def test_keep_failed_irc_rates_takes_a_boolean_or_none(self):
+        """Test that None is kept as False, and that only True is written to the restart file"""
+        for value, kept in [(True, True), (False, False), (None, False)]:
+            with self.subTest(keep_failed_irc_rates=value):
+                arc0 = ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'keep_taken'),
+                           keep_failed_irc_rates=value)
+                self.assertEqual('keep_failed_irc_rates' in arc0.as_dict(), kept)
+                self.assertIs(arc0.keep_failed_irc_rates, kept)
+
+    def test_a_run_hands_keep_failed_irc_rates_to_the_processor(self):
+        """Test that execute() calls process_arc_project() with the value that ARC() was given"""
+        for keep in (True, False):
+            with self.subTest(keep_failed_irc_rates=keep):
+                arc0 = ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'keep_handed'),
+                           species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                           keep_failed_irc_rates=keep)
+                scheduler = SchedulerStub(remote_project_paths=dict())
+                scheduler.output = {'spc1': {'convergence': True, 'job_types': {}}}
+                scheduler.ts_adapters, scheduler.ts_adapters_source = list(), None
+                with patch('arc.main.Scheduler', return_value=scheduler), \
+                        patch('arc.main.process_arc_project') as process, patch('arc.main.write_output_yml'):
+                    arc0.execute()
+                process.assert_called_once()
+                self.assertIs(process.call_args.kwargs.get('keep_failed_irc_rates'), keep)
+
+    def _summarize_a_converged_ts(self, irc, keep, of_a_reaction=True):
+        """Get the status and the log text that summary() gives for a converged TS with this IRC verdict"""
+        arc0 = ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'summary_failed_irc'),
+                   keep_failed_irc_rates=keep)
+        ts_species = SimpleNamespace(label='TS0', ts_checks={'IRC': irc})
+        arc0.reactions = [SimpleNamespace(label='A <=> B', ts_species=ts_species if of_a_reaction else None)]
+        arc0.species = list() if of_a_reaction else [ts_species]
+        arc0.output = {'TS0': {'convergence': True}}
+        with self.assertLogs(logger=get_logger(), level=logging.INFO) as captured:
+            status_dict = arc0.summary()
+        return status_dict['TS0'], '\n'.join(captured.output)
+
+    def test_summary_reports_a_converged_ts_that_failed_its_irc_as_failed(self):
+        """Test the status and the line of such a TS, be it known from a reaction or from the species"""
+        for of_a_reaction in (True, False):
+            status, text = self._summarize_a_converged_ts(irc=False, keep=False, of_a_reaction=of_a_reaction)
+            self.assertIn('Species TS0 converged, but it failed its IRC check: it is not a TS of its reaction', text)
+            self.assertNotIn('converged successfully', text)
+            self.assertIs(status, False)
+
+    def test_summary_names_the_failed_irc_of_a_ts_whose_rate_is_kept(self):
+        """Test that keep_failed_irc_rates changes the status of such a TS and not its line"""
+        status, text = self._summarize_a_converged_ts(irc=False, keep=True)
+        self.assertIn('Species TS0 converged, but it failed its IRC check: it is not a TS of its reaction', text)
+        self.assertNotIn('converged successfully', text)
+        self.assertIs(status, True)
+
+    def test_summary_reports_a_converged_ts_with_no_failed_irc_as_a_success(self):
+        """Test that a TS that passed its IRC check, or had none, converged successfully"""
+        for irc in (True, None):
+            with self.subTest(irc=irc):
+                status, text = self._summarize_a_converged_ts(irc=irc, keep=False)
+                self.assertIn('Species TS0 converged successfully', text)
+                self.assertIs(status, True)
+
+
+    def test_two_spin_states_of_the_input_file_have_their_own_thermo_entries(self):
+        """Test that the thermo library holds singlet and triplet CH2, each with its own structure"""
+        project_directory = os.path.join(self.scratch_dir, 'arc_test_ch2')
+        arc0 = ARC(project='arc_test_ch2', project_directory=project_directory, calc_freq_factor=False,
+                   species=[{'label': 'CH2_S', 'smiles': '[CH2]', 'multiplicity': 1},
+                            {'label': 'CH2_T', 'smiles': '[CH2]', 'multiplicity': 3}])
+        for spc in arc0.species:
+            spc.final_xyz = {'symbols': ('C', 'H', 'H'), 'isotopes': (12, 1, 1),
+                             'coords': ((0.0, 0.0, 0.173), (0.0, 0.862, -0.518), (0.0, -0.862, -0.518))}
+            spc.thermo = SimpleNamespace(data=f'"{spc.label}"', comment='')
+        save_thermo_lib(arc0.species, path=project_directory, name='ch2', lib_long_desc='')
+        with open(os.path.join(project_directory, 'thermo', 'species_dictionary.txt')) as f:
+            entries = re.findall(r'(CH2_[ST])\n(?:multiplicity \d\n)?1 +C (u\d p\d)', f.read())
+        self.assertEqual(entries, [('CH2_S', 'u0 p1'), ('CH2_T', 'u2 p0')])
+
+class TestSolvationOfLevels(unittest.TestCase):
+    """The configured levels are checked for an impossible solvation model when the input is read."""
+
+    SMD = {'solvation_method': 'smd', 'solvent': 'water'}
+    MOLPRO_SMD = {'method': 'ccsd(t)-f12', 'basis': 'cc-pvtz-f12', **SMD}
+    QCHEM_SMD = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'qchem', **SMD}
+    GAUSSIAN_SMD = {'method': 'wb97xd', 'basis': 'def2tzvp', 'software': 'gaussian', **SMD}
+    ORCA_SMD = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'orca', **SMD}
+    XTB_ALPB = {'method': 'gfn2', 'solvation_method': 'alpb', 'solvent': 'water'}
+
+    @classmethod
+    def setUpClass(cls):
+        """Make a scratch project directory."""
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_solvation_of_levels_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
+
+    def _arc(self, **kwargs) -> ARC:
+        """
+        Build an ARC object, with gas-phase levels wherever none is given.
+
+        Returns:
+            ARC: The ARC object.
+        """
+        kwargs = {'species': [ARCSpecies(label='OH', smiles='[OH]')], 'opt_level': 'wb97xd/def2tzvp',
+                  'sp_level': 'wb97xd/def2tzvp', **kwargs}
+        return ARC(project='test_solvation', project_directory=os.path.join(self.scratch_dir, 'test_solvation'),
+                   freq_scale_factor=1, compute_thermo=False, compute_rates=False, **kwargs)
+
+    @staticmethod
+    def _ts() -> ARCSpecies:
+        """
+        Make a TS species.
+
+        Returns:
+            ARCSpecies: The TS.
+        """
+        return ARCSpecies(label='TS', is_ts=True, xyz='O 0 0 0\nH 0 0 1')
+
+    def _assert_refused(self, role: str, adapter: str, model: str = 'smd', **kwargs) -> str:
+        """
+        Assert that an input is refused with an error that names the level's role, the adapter and the model.
+
+        Returns:
+            str: The error message.
+        """
+        with self.assertRaises(InputError) as raised:
+            self._arc(**kwargs)
+        for text in (role, adapter, f'"{model}"'):
+            self.assertIn(text, str(raised.exception))
+        return str(raised.exception)
+
+    def _gas_phase_warnings(self, **kwargs) -> list[str]:
+        """
+        Build an ARC object and collect the warnings on a search in the gas phase.
+
+        Returns:
+            list[str]: The messages.
+        """
+        with patch('arc.main.initialize_log'), self.assertLogs(logger=get_logger(), level=logging.INFO) as captured:
+            self._arc(**kwargs)
+        return [record.getMessage() for record in captured.records
+                if record.levelno == logging.WARNING and 'gas phase' in record.getMessage()]
+
+    def test_a_solvated_molpro_sp_level_is_refused(self):
+        """Molpro applies no solvation model."""
+        self._assert_refused('sp_level', 'MolproAdapter', sp_level=self.MOLPRO_SMD)
+
+    def test_a_solvated_qchem_opt_level_is_refused(self):
+        """The Q-Chem adapter applies no solvation model."""
+        self._assert_refused('opt_level', 'QChemAdapter', opt_level=self.QCHEM_SMD, freq_level='wb97xd/def2tzvp',
+                             scan_level='wb97xd/def2tzvp')
+
+    def test_the_adapter_follows_from_the_job_type(self):
+        """An orbitals job always runs in Q-Chem, whatever software its level names."""
+        self._assert_refused('orbitals_level', 'QChemAdapter', orbitals_level=self.GAUSSIAN_SMD,
+                             job_types={'orbitals': True})
+
+    def test_the_check_does_not_change_the_level(self):
+        """An IRC job always runs in Gaussian, and the level keeps the software it was given."""
+        arc0 = self._arc(irc_level=self.QCHEM_SMD, species=[ARCSpecies(label='TS', is_ts=True, xyz='O 0 0 0\nH 0 0 1')])
+        self.assertEqual(arc0.irc_level.software, 'qchem')
+
+    def test_a_level_with_no_known_software_is_left_to_the_check_at_the_job(self):
+        """The input is accepted, and the job of the same level is refused."""
+        ess_settings = {'qchem': ['local']}
+        arc0 = self._arc(sp_level={'method': 'newdft', 'basis': 'def2tzvp', **self.SMD}, ess_settings=ess_settings)
+        self.assertIsNone(arc0.sp_level.software)
+        level = arc0.sp_level.copy()
+        job_adapter = Scheduler.deduce_job_adapter(SimpleNamespace(ess_settings=ess_settings), level=level,
+                                                   job_type='sp')
+        with self.assertRaises(InputError) as raised:
+            job_factory(job_adapter=job_adapter, project='test_solvation', project_directory=self.scratch_dir,
+                        job_type='sp', level=level, species=arc0.species, ess_settings=ess_settings, testing=True)
+        self.assertIn('The QChemAdapter job adapter cannot apply the solvation method "smd"', str(raised.exception))
+
+    def test_levels_that_are_accepted(self):
+        """A supported model, no model, and a level no job uses do not raise."""
+        scheme_level = {'method': 'b3lyp', 'basis': 'def2svp', 'software': 'gaussian'}
+        for name, kwargs in {'gaussian': {'opt_level': self.GAUSSIAN_SMD, 'sp_level': self.GAUSSIAN_SMD},
+                             'orca': {'opt_level': self.ORCA_SMD, 'sp_level': self.ORCA_SMD},
+                             'gas phase': {'sp_level': 'ccsd(t)-f12/cc-pvtz-f12'},
+                             'sp is off': {'sp_level': self.MOLPRO_SMD, 'job_types': {'sp': False}},
+                             'xtb opt, no TS': {'opt_level': self.XTB_ALPB},
+                             'xtb freq of a TS': {'freq_level': self.XTB_ALPB, 'species': [self._ts()]},
+                             'xtb conformers beside a TS': {'conformer_opt_level': self.XTB_ALPB,
+                                                            'species': [self._ts()]},
+                             'scheme': {'sp_level': {**self.GAUSSIAN_SMD, 'solvation_scheme_level': scheme_level}},
+                             }.items():
+            with self.subTest(name=name):
+                self.assertIsInstance(self._arc(**kwargs).opt_level, Level)
+
+    def test_a_configured_level_with_adaptive_levels(self):
+        """A configured level is refused only if the adaptive levels do not replace it."""
+        def adaptive_levels(job_type: str) -> list:
+            return [{'atom_range': [1, 5], 'levels': {job_type: 'wb97xd/def2tzvp'}},
+                    {'atom_range': [6, 'inf'], 'levels': {job_type: 'b3lyp/6-31g(d,p)'}}]
+        arc0 = self._arc(sp_level=self.MOLPRO_SMD, adaptive_levels=adaptive_levels('sp'))
+        self.assertEqual(arc0.sp_level.software, 'molpro')
+        self._assert_refused('sp_level', 'MolproAdapter', sp_level=self.MOLPRO_SMD,
+                             adaptive_levels=adaptive_levels('opt freq'))
+
+    def test_a_configured_level_that_one_range_does_not_replace_is_refused(self):
+        """The species of the other range run at the configured level."""
+        self._assert_refused('sp_level', 'MolproAdapter', sp_level=self.MOLPRO_SMD,
+                             adaptive_levels=[{'atom_range': [1, 5], 'levels': {'sp': 'wb97xd/def2tzvp'}},
+                                              {'atom_range': [6, 'inf'], 'levels': {'opt freq': 'b3lyp/6-31g(d,p)'}}])
+
+    def test_a_solvated_level_of_an_adaptive_range_is_refused(self):
+        """The error names the job type and the range."""
+        self._assert_refused("sp level of the adaptive_levels for (6, 'inf')", 'MolproAdapter',
+                             adaptive_levels=[{'atom_range': [1, 5], 'levels': {'sp': 'wb97xd/def2tzvp'}},
+                                              {'atom_range': [6, 'inf'], 'levels': {'sp': self.MOLPRO_SMD}}])
+
+    def test_a_solvated_xtb_ts_optimization_is_refused(self):
+        """xTB optimizes a TS, and a TS guess, in the gas phase."""
+        for role in ['opt_level', 'ts_guess_level']:
+            with self.subTest(role=role):
+                self._assert_refused(role, 'xTBAdapter', model='alpb', species=[self._ts()], **{role: self.XTB_ALPB})
+
+    def test_the_ts_guess_level_is_checked_with_conf_opt_off(self):
+        """The TS guesses are optimized at this level whether or not conformers are."""
+        self._assert_refused('ts_guess_level', 'QChemAdapter', species=[self._ts()], ts_guess_level=self.QCHEM_SMD,
+                             job_types={'conf_opt': False})
+
+    def test_a_solvation_scheme_level_is_refused(self):
+        """The scheme level runs with the solvation model of the sp level."""
+        self._assert_refused('solvation_scheme_level', 'MolproAdapter',
+                             sp_level={**self.GAUSSIAN_SMD, 'solvation_scheme_level': 'ccsd(t)-f12/cc-pvdz-f12'})
+
+    def test_pcm_is_refused_on_orca(self):
+        """The error names the models that ORCA applies."""
+        message = self._assert_refused('sp_level', 'OrcaAdapter', model='pcm',
+                                       sp_level={'method': 'b3lyp', 'basis': 'def2-svp', 'software': 'orca',
+                                                 'solvation_method': 'pcm', 'solvent': 'water'})
+        self.assertIn('smd, cpcm', message)
+
+    def test_a_program_that_only_runs_in_the_gas_phase_is_refused(self):
+        """Machine-learned potentials and force fields get no solvent."""
+        for role, adapter, level in [('sp_level', 'ASEAdapter', {'method': 'uma'}),
+                                     ('sp_level', 'TorchANIAdapter', {'method': 'torchani'}),
+                                     ('conformer_opt_level', 'OpenbabelAdapter',
+                                      {'method': 'mmff94s', 'software': 'openbabel'})]:
+            with self.subTest(adapter=adapter):
+                self._assert_refused(role, adapter, **{role: {**level, **self.SMD}})
+
+    def test_a_warning_on_ts_guesses_that_are_searched_in_the_gas_phase(self):
+        """One warning names the adapters and the solvated levels, only if a reaction gets such a search."""
+        def project(**kwargs) -> dict:
+            species = [ARCSpecies(label='nC3H7', smiles='[CH2]CC'), ARCSpecies(label='iC3H7', smiles='C[CH]C')]
+            return {'species': species, 'sp_level': self.GAUSSIAN_SMD, 'ts_adapters': ['heuristics', 'crest'],
+                    'reactions': [ARCReaction(r_species=[species[0]], p_species=[species[1]])], **kwargs}
+        warnings = self._gas_phase_warnings(**project())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('crest', warnings[0])
+        self.assertIn('sp_level', warnings[0])
+        self.assertNotIn('heuristics', warnings[0])
+        for name, kwargs in {'gas phase sp': {'sp_level': 'wb97xd/def2tzvp'},
+                             'no such adapter': {'ts_adapters': ['heuristics']},
+                             'no reaction': {'species': [self._ts()], 'reactions': None}}.items():
+            with self.subTest(name=name):
+                self.assertEqual(self._gas_phase_warnings(**project(**kwargs)), [])
+
+
 class TestExecuteReleasesPooledConnections(unittest.TestCase):
     """The SSH connections a run holds open must be released by the run, not by interpreter exit."""
 
@@ -1101,6 +1405,173 @@ class TestCheckFileCleanup(unittest.TestCase):
                 arc_logger.removeHandler(handler)
         shutil.rmtree(self.remote_root, ignore_errors=True)
         shutil.rmtree(os.path.dirname(self.project_directory), ignore_errors=True)
+
+
+class TestSpOnlyProject(unittest.TestCase):
+    """A project that asks only for an sp takes no energy from the optimization of an earlier run."""
+
+    label = 'iC3H7'
+    opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+    energy = -307146.9602811004
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. The run neither processes results nor reads the known hosts.
+        """
+        self.folder = tempfile.mkdtemp(prefix='sp_only_')
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.addCleanup(self.close_log_file)
+        for name in ('process_arc_project', 'write_output_yml', 'check_servers_known_hosts'):
+            patcher = patch(f'arc.main.{name}')
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def close_log_file():
+        """Detach ARC's log file handler before the directory it writes into is removed."""
+        arc_logger = get_logger()
+        for handler in arc_logger.handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                arc_logger.removeHandler(handler)
+
+    def execute_sp_only_project(self, level, active=None, opt_level=None):
+        """
+        Execute a project that asks only for the sp of a species that an earlier run optimized. No job is submitted.
+
+        Args:
+            level (str): The level of theory.
+            active (dict, optional): The active space of the species.
+            opt_level (str, optional): The recorded level of the optimization of the species.
+
+        Returns:
+            tuple[ARC, list]: The project, and the label, type and method of each job it asked for.
+        """
+        output = {'paths': {'geo': self.opt_log, 'freq': '', 'sp': '', 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': False, 'sp': False, 'composite': False},
+                  'convergence': None, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        arc0 = ARC(project='sp_only',
+                   project_directory=tempfile.mkdtemp(dir=self.folder),
+                   species=[ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log),
+                                       active=active)],
+                   output={self.label: output},
+                   ess_settings={'molpro': ['local']},
+                   level_of_theory=level,
+                   specific_job_type='sp',
+                   compute_thermo=False,
+                   compute_rates=False)
+        arc0.species[0].opt_level = opt_level
+        with patch.object(Scheduler, 'run_job') as run_job:
+            arc0.execute()
+        return arc0, [(call.kwargs['label'], call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).method)
+                      for call in run_job.call_args_list]
+
+    def test_an_sp_only_project_asks_for_the_sp_job(self):
+        """Test that the sp is asked for, after a CCSD job for MRCI, and that the energy of the old log is not stored"""
+        for level, active, method in (('ccsd(t)/cc-pvtz', None, 'ccsd(t)'),
+                                      ('mrci/cc-pvtz', {'e_o': (7, 4), 'occ': [13], 'closed': [9]}, 'ccsd')):
+            with self.subTest(level=level):
+                arc0, jobs = self.execute_sp_only_project(level=level, active=active)
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertEqual(jobs, [(self.label, 'sp', method)])
+                self.assertEqual(arc0.output[self.label]['paths']['sp'], '')
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_output_yml_names_the_level_at_which_the_optimization_ran(self):
+        """Test that the opt level given to output.yml is the configured one only if the optimizations are at it"""
+        configured, other = 'ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)'
+        for ran in (other, None):
+            with self.subTest(opt=False, ran=ran), patch('arc.main.write_output_yml') as write_output_yml:
+                arc0, _ = self.execute_sp_only_project(level=configured, opt_level=ran)
+                written = write_output_yml.call_args.kwargs['opt_level']
+                self.assertIsNone(written, str(written))
+        for opt, ran, composite, is_named in ((False, [configured], None, True),
+                                              (True, [None], None, True),
+                                              (True, [configured, other], None, False),
+                                              (True, [None], Level(repr='cbs-qb3'), False)):
+            with self.subTest(opt=opt, ran=ran, composite=str(composite)):
+                arc0.job_types['opt'], arc0.composite_method = opt, composite
+                arc0.scheduler = SimpleNamespace(
+                    species_dict={f'species_{i}': SimpleNamespace(opt_level=level) for i, level in enumerate(ran)})
+                self.assertIs(arc0.get_performed_opt_level(), arc0.opt_level if is_named else None)
+
+    def test_performed_opt_level_is_compared_by_what_decides_the_energy(self):
+        """Test that the name of a basis may differ in its spelling, and that other levels that ran are named"""
+        for configured, ran, is_named in (('wb97xd/def2-TZVP', 'wb97xd/def2tzvp', True),
+                                          ('ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)', False)):
+            with self.subTest(ran=ran):
+                arc0 = SimpleNamespace(opt_level=Level(repr=configured), composite_method=None, job_types={'opt': True},
+                                       scheduler=SimpleNamespace(species_dict={'X': SimpleNamespace(opt_level=ran)}))
+                with self.assertLogs('arc', level='WARNING') as captured:
+                    get_logger().warning('Start')
+                    self.assertIs(ARC.get_performed_opt_level(arc0), arc0.opt_level if is_named else None)
+                self.assertEqual([ran in record.getMessage() for record in captured.records],
+                                 [False] if is_named else [False, True])
+
+    def restart_finished_project(self, sp_path=None, has_sp=True, **kwargs):
+        """
+        Execute a project whose species has all its results from an earlier run. No job is submitted.
+        Get the project, the type and level of each job it asked for, and its warnings on an sp energy.
+        """
+        species = ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log))
+        species.final_xyz, species.e_elect, species.opt_level = species.get_xyz(), self.energy, 'b3lyp/6-31g(d)'
+        output = {'paths': {'geo': self.opt_log, 'freq': self.opt_log, 'sp': sp_path or self.opt_log, 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': True, 'sp': True, 'composite': False},
+                  'convergence': True, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        if not has_sp:
+            output['paths']['sp'], output['job_types']['sp'] = '', False
+        arc0 = ARC(project='sp_restart',project_directory=tempfile.mkdtemp(dir=self.folder), species=[species],
+                   output={self.label: output}, ess_settings={'molpro': ['local'], 'gaussian': ['local']},
+                   freq_scale_factor=1.0, compute_thermo=False, compute_rates=False, **kwargs)
+        with patch.object(Scheduler, 'run_job') as run_job, self.assertLogs('arc', level='INFO') as captured:
+            arc0.execute()
+        return arc0, [(call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).simple())
+                      for call in run_job.call_args_list], \
+            [record.getMessage() for record in captured.records
+             if record.levelno == logging.WARNING
+             and any(text in record.getMessage() for text in ('stored sp energy', 'No sp ran', 'with no sp'))]
+
+    def test_a_finished_project_runs_the_sp_at_another_level(self):
+        """Test that only the sp runs, whether the restart asks for the sp alone or for the full project"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        for row, kwargs in (('sp only', {'level_of_theory': cc, 'specific_job_type': 'sp'}),
+                            ('full project', {'opt_level': dft, 'freq_level': dft, 'scan_level': dft,
+                                              'conformer_opt_level': dft, 'sp_level': cc,
+                                              'job_types': {'rotors': False, 'conf_opt': False, 'opt': True,
+                                                            'fine': True, 'freq': True, 'sp': True}})):
+            with self.subTest(row=row):
+                arc0, jobs, _ = self.restart_finished_project(**kwargs)
+                self.assertEqual(jobs, [('sp', cc)])
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_a_project_that_finished_with_no_sp_runs_it_when_asked(self):
+        """Test that only the sp runs, with one warning on the species and one at the end of the run"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        arc0, jobs, warnings = self.restart_finished_project(
+            has_sp=False, opt_level=dft, freq_level=dft, scan_level=dft, conformer_opt_level=dft, sp_level=cc,
+            job_types={'rotors': False, 'conf_opt': False, 'opt': True, 'fine': True, 'freq': True, 'sp': True})
+        self.assertEqual(jobs, [('sp', cc)])
+        self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+        self.assertEqual(warnings, [
+            f'No sp ran for {self.label}, its energy is from the optimization at {dft}. Running its sp at {cc}.',
+            f'These species had converged with no sp, and this run asked for it: {self.label}.'])
+
+    def test_a_finished_project_keeps_an_energy_of_the_same_or_an_unknown_level(self):
+        """Test that no job runs, and that an energy of an unknown level is named again at the end of the run"""
+        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        for level, path, count in (('b3lyp/6-31g(d)', None, 0), ('ccsd(t)/cc-pvtz', sp_path, 1)):
+            with self.subTest(level=level):
+                arc0, jobs, warnings = self.restart_finished_project(sp_path=path, level_of_theory=level,
+                                                                     specific_job_type='sp')
+                self.assertEqual(jobs, list())
+                self.assertEqual(arc0.scheduler.species_dict[self.label].e_elect, self.energy)
+                self.assertTrue(arc0.output[self.label]['convergence'])
+                self.assertEqual(len(warnings), 2 * count, warnings)
+                self.assertEqual(warnings[1:], count * [f'The level of the stored sp energy of these species is not '
+                                                        f'known: {self.label}.'])
 
 
 class ReachedProcessing(Exception):

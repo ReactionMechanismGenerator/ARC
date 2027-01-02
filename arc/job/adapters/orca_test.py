@@ -11,7 +11,10 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
+from arc.common import ARC_TESTING_PATH
+from arc.exceptions import InputError
 from arc.job.adapter import JobTypeEnum
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
@@ -24,6 +27,7 @@ from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
                                    _format_orca_method,
                                    )
 from arc.level import Level
+from arc.parser.parser import parse_active_space
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
@@ -89,7 +93,7 @@ class TestOrcaAdapter(unittest.TestCase):
                                 project='test4',
                                 project_directory=os.path.join(cls.scratch_dir, 'test_OrcaAdapter'),
                                 species=[ARCSpecies(label='CH3O',
-                                                    active=(14, 7),
+                                                    active={'e_o': (14, 7), 'occ': [7, 2], 'closed': [5, 2]},
                                                     xyz="""C       0.03807240    0.00035621   -0.00484242
                                                            O       1.35198769    0.01264937   -0.17195885
                                                            H      -0.33965241   -0.14992727    1.02079480
@@ -198,6 +202,28 @@ end
 """
         self.assertEqual(content_3, job_3_expected_input_file)
 
+    def test_an_unsupported_solvation_model_is_refused(self):
+        """A solvation model ORCA cannot apply raises instead of writing an input without it."""
+        for model in ['cosmo', 'alpb', 'pcm', 'iefpcm', 'made_up_model']:
+            with self.subTest(model=model):
+                project_directory = os.path.join(self.scratch_dir, f'test_OrcaAdapter_solv_{model}')
+                with self.assertRaises(InputError) as raised:
+                    OrcaAdapter(execution_type='queue',
+                                job_type='sp',
+                                level=Level(method='wb97x-d3', basis='def2-tzvp',
+                                            solvation_method=model, solvent='water'),
+                                project='test_solv',
+                                project_directory=project_directory,
+                                species=[ARCSpecies(label='OH', smiles='[OH]')],
+                                testing=True,
+                                )
+                message = str(raised.exception)
+                self.assertIn(model, message)
+                self.assertIn('orca', message.lower())
+                written = [name for _, _, names in os.walk(project_directory) for name in names
+                           if name == input_filenames['orca']]
+                self.assertEqual(written, [])
+
     def test_write_input_file_f12_with_cabs(self):
         """F12 sp_level with a cabs basis emits the CABS token on the ! line."""
         job_f12 = OrcaAdapter(execution_type='queue',
@@ -303,6 +329,64 @@ end
 
 """
         self.assertEqual(content_4, job_4_expected_input_file)
+
+    def test_write_input_file_mrci_parsed_active(self):
+        """Test the ORCA MRCI input with the active space dict that ARC parses and stores"""
+        spc = ARCSpecies(label='mehylamine', smiles='CN')
+        spc.active = parse_active_space(sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'),
+                                        species=spc)
+        self.assertIsInstance(spc.active, dict)
+        job = OrcaAdapter(execution_type='queue',
+                          job_type='sp',
+                          level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
+                          project='test_mrci_parsed_active',
+                          project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter'),
+                          species=[spc],
+                          testing=True,
+                          )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertIn('%casscf\n    nel 14\n    norb 7\n', content)
+
+    def test_write_input_file_mrci_without_active_raises(self):
+        """Test that an ORCA MRCI job without an active space raises and writes no input file"""
+        spc = ARCSpecies(label='mehylamine', smiles='CN')
+        self.assertIsNone(spc.active)
+        project_directory = tempfile.mkdtemp(prefix='test_mrci_no_active_', dir=self.scratch_dir)
+        with self.assertRaises(InputError) as cm:
+            OrcaAdapter(execution_type='queue',
+                        job_type='sp',
+                        level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
+                        project='test_mrci_no_active',
+                        project_directory=project_directory,
+                        species=[spc],
+                        testing=True,
+                        )
+        self.assertIn('mehylamine', str(cm.exception))
+        self.assertIn('active space is required', str(cm.exception))
+        written = [name for _, _, names in os.walk(project_directory) for name in names]
+        self.assertNotIn(input_filenames['orca'], written)
+
+    def test_write_input_file_mrci_active_without_e_o_raises(self):
+        """Test that an ORCA MRCI job with an active space that has no 'e_o' raises and writes no input file"""
+        spc = ARCSpecies(label='mehylamine', smiles='CN')
+        spc.active = {'occ': [7, 2]}
+        project_directory = tempfile.mkdtemp(prefix='test_mrci_no_e_o_', dir=self.scratch_dir)
+        with self.assertRaises(InputError) as cm:
+            OrcaAdapter(execution_type='queue',
+                        job_type='sp',
+                        level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
+                        project='test_mrci_no_e_o',
+                        project_directory=project_directory,
+                        species=[spc],
+                        testing=True,
+                        )
+        self.assertIn('mehylamine', str(cm.exception))
+        self.assertIn('active space is required', str(cm.exception))
+        self.assertIn("species.active has no 'e_o'", str(cm.exception))
+        written = [name for _, _, names in os.walk(project_directory) for name in names]
+        self.assertNotIn(input_filenames['orca'], written)
 
     def test_set_files(self):
         """Test setting files"""
@@ -1112,7 +1196,9 @@ H      -1.30000    0.94000    0.00000"""
     def test_no_directive_for_a_multireference_level(self):
         """Test that a level whose reference space is optimized is handed no directive"""
         for token in MULTIREFERENCE_METHOD_TOKENS:
-            job = self._job(level=Level(method=token, basis='def2tzvp'))
+            species = self._species()
+            species.active = {'e_o': (2, 2)}
+            job = self._job(species=species, level=Level(method=token, basis='def2tzvp'))
             self.assertIsNone(job.spin_symmetry_breaking_operands(),
                               msg=f'a {token} job was handed operands')
             self.assertNotIn('BrokenSym', self._input_file(job),
@@ -1298,22 +1384,55 @@ end
         lines = self._scan_lines(content)
         self.assertEqual(len(lines), 2)
         self.assertNotAlmostEqual(self.ethanol_dihedrals[0], self.ethanol_dihedrals[1], delta=1.0)
-        self.assertEqual(lines, ['D 4 0 1 2 = 180.0, 540.0, 46',
-                                 'D 0 1 2 3 = 255.0, 615.0, 46'])
+        self.assertEqual(lines, ['D 4 0 1 2 = -180.0, 180.0, 46',
+                                 'D 0 1 2 3 = -105.0, 255.0, 46'])
         for line, dihedral in zip(lines, self.ethanol_dihedrals):
             start, end, points = self._scan_arguments(line)
-            self.assertAlmostEqual(start, dihedral, delta=0.05)
+            self.assertAlmostEqual(start, dihedral - 360.0, delta=0.05)
             self.assertAlmostEqual(end - start, 360.0, places=6)
             self.assertEqual(points, 46)
 
-    def test_a_dihedral_above_180_degrees_is_not_folded(self):
-        """Test that a starting dihedral ORCA is handed is the 0-360 value, carried to its end"""
+    def test_a_dihedral_above_180_degrees_starts_a_turn_lower(self):
+        """Test that a dihedral above 180 degrees is written as its negative equivalent"""
         line = self._scan_lines(self._input_file(self._job(torsions=[[0, 1, 2, 3]],
                                                            xyz=self.ethanol_xyz)))[0]
-        start, end, points = self._scan_arguments(line)
-        self.assertGreater(start, 180.0)
-        self.assertAlmostEqual(start, 255.0, delta=0.05)
-        self.assertAlmostEqual(end, 615.0, delta=0.05)
+        self.assertEqual(line, 'D 0 1 2 3 = -105.0, 255.0, 46')
+
+    def test_the_scan_start_is_rounded_before_it_is_wrapped(self):
+        """Test the rendered start and end of dihedrals over the whole range, its boundaries included"""
+        for dihedral, expected_line in [(0.0, 'D 0 1 2 3 = 0.0, 360.0, 46'),
+                                        (92.8, 'D 0 1 2 3 = 92.8, 452.8, 46'),
+                                        (177.6, 'D 0 1 2 3 = 177.6, 537.6, 46'),
+                                        (179.94, 'D 0 1 2 3 = 179.9, 539.9, 46'),
+                                        (179.96, 'D 0 1 2 3 = -180.0, 180.0, 46'),
+                                        (180.0, 'D 0 1 2 3 = -180.0, 180.0, 46'),
+                                        (180.06, 'D 0 1 2 3 = -179.9, 180.1, 46'),
+                                        (297.6, 'D 0 1 2 3 = -62.4, 297.6, 46'),
+                                        (359.96, 'D 0 1 2 3 = 0.0, 360.0, 46')]:
+            with self.subTest(dihedral=dihedral):
+                with unittest.mock.patch('arc.job.adapters.orca.calculate_dihedral_angle', return_value=dihedral):
+                    content = self._input_file(self._job())
+                self.assertEqual(self._scan_lines(content), [expected_line])
+
+    def test_no_scan_target_reaches_540_degrees(self):
+        """Test that every ``D`` line of a scan ends below 540 degrees after a full rotation"""
+        for dihedrals in [(0.0, 359.9), (90.0, 180.0), (179.96, 179.94), (181.0, 270.0)]:
+            for scan_res in [8.0, 4.0, 1.0]:
+                with self.subTest(dihedrals=dihedrals, scan_res=scan_res):
+                    with unittest.mock.patch(
+                            'arc.job.adapters.orca.calculate_dihedral_angle',
+                            side_effect=lambda coords, torsion: dihedrals[self.ethanol_torsions.index(torsion)]):
+                        content = self._input_file(self._job(torsions=self.ethanol_torsions,
+                                                             xyz=self.ethanol_xyz,
+                                                             scan_res=scan_res))
+                    lines = self._scan_lines(content)
+                    self.assertEqual(len(lines), 2)
+                    for line in lines:
+                        start, end, points = self._scan_arguments(line)
+                        self.assertGreaterEqual(start, -180.0)
+                        self.assertLess(end, 540.0)
+                        self.assertAlmostEqual(end - start, 360.0, places=6)
+                        self.assertEqual(points, 360 / scan_res + 1)
 
     def test_both_the_scan_and_the_geom_block_are_closed(self):
         """Test that the ``Scan`` block and the ``%geom`` block enclosing it are both terminated"""

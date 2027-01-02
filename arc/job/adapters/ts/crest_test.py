@@ -22,6 +22,7 @@ from arc.job.adapters.ts import crest as crest_mod
 from arc.job.adapters.ts.crest import CrestAdapter
 from arc.job.adapters.ts.seed_hub import get_ts_seeds, get_wrapper_constraints
 from arc.job.factory import job_factory
+from arc.level import Level
 from arc.reaction import ARCReaction
 from arc.settings.settings import output_filenames, ts_adapters
 from arc.species.converter import str_to_xyz, xyz_to_str
@@ -886,6 +887,17 @@ class TestCrestQueueJob(CrestQueueTestCase):
         self.assertEqual(self.adapter.cpu_cores, LOCAL_SERVER['cpus'])
         self.assertEqual(os.path.basename(self.adapter.local_path_to_output_file), 'output.yml')
 
+    def test_a_solvated_level_warns_and_names_the_dropped_model(self):
+        """CREST gives a guess refined later at the user's level, so a dropped solvation model warns, not raises."""
+        with self.assertLogs('arc', level='WARNING') as cm:
+            adapter = self.make_adapter(self.rxn, level=Level(method='gfn2', solvation_method='alpb',
+                                                              solvent='water'))
+        messages = [m for m in cm.output if 'alpb' in m]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('CrestAdapter', messages[0])
+        self.assertIn('water', messages[0])
+        self.assertEqual(adapter.execution_type, 'queue')
+
     def test_the_job_time_limit_covers_the_wall_time_and_is_stable_across_restarts(self):
         """The queue walltime is the per-seed timeout plus a margin, and rebuilding the adapter keeps it."""
         limit = (crest_mod.MAX_CREST_WALL_TIME_SECONDS + crest_mod.CREST_WALL_TIME_MARGIN_SECONDS) / 3600
@@ -1382,8 +1394,8 @@ class TestCrestEngineAvailability(CrestTestCase):
     """Tests for engine_unavailable_reason()."""
 
     def reason(self, servers=None, crest_path='/usr/bin/crest', crest_env_path=None, xtb='/usr/bin/xtb',
-               submit_scripts_=None, submit_filenames=None):
-        """Return engine_unavailable_reason() under the given settings."""
+               submit_scripts_=None, submit_filenames=None, function='engine_unavailable_reason'):
+        """Return the reason the given function of the CREST module reports under the given settings."""
         settings_ = {'submit_filenames': submit_filenames or dict(SUBMIT_FILENAMES)}
         with patch.object(crest_mod, 'SERVERS', servers if servers is not None else {'local': dict(LOCAL_SERVER)}), \
                 patch.object(crest_mod, 'settings', settings_), \
@@ -1391,7 +1403,7 @@ class TestCrestEngineAvailability(CrestTestCase):
                 patch.object(crest_mod, 'CREST_PATH', crest_path), \
                 patch.object(crest_mod, 'CREST_ENV_PATH', crest_env_path), \
                 patch.object(crest_mod, 'find_xtb_executable', return_value=xtb):
-            return crest_mod.engine_unavailable_reason()
+            return getattr(crest_mod, function)()
 
     def test_a_usable_crest_has_no_reason(self):
         """A local PBS or HTCondor server with a crest and its xtb leaves nothing to report."""
@@ -1422,6 +1434,18 @@ class TestCrestEngineAvailability(CrestTestCase):
                       self.reason(servers=servers, submit_scripts_={'local': {'crest': '#!/bin/bash\n'}},
                                   submit_filenames={'PBS': 'submit.sh'}))
         self.assertIn('submit_filenames', self.reason(submit_filenames={'HTCondor': 'submit.sub'}))
+
+    def test_only_a_wrong_server_setting_is_reported_as_a_setting(self):
+        """A missing local server or an unusable cluster_soft is a setting; a missing executable is not."""
+        slurm = {'local': dict(LOCAL_SERVER, cluster_soft='Slurm')}
+        for kwargs, expected in (({'servers': dict()}, "'local' server"), ({'servers': slurm}, 'cluster_soft'),
+                                 ({'crest_path': None}, None), ({'xtb': None}, None), (dict(), None)):
+            with self.subTest(kwargs=kwargs), patch.object(crest_mod, 'get_crest_paths', return_value=(None, None)):
+                reason = self.reason(function='setting_unavailable_reason', **kwargs)
+                if expected is None:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn(expected, reason)
 
     def test_crest_is_located_lazily_when_not_configured(self):
         """Without configured paths the executable is looked up, under the configured standalone directory."""

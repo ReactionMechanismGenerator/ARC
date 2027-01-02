@@ -39,15 +39,15 @@ Implementation notes
 
 import datetime
 import os
-import subprocess
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 from arc.common import ARC_PATH, get_logger, save_yaml_file, read_yaml_file
 from arc.exceptions import DependencyError
 from arc.imports import settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, engine_path, missing_engine_file_reason
 from arc.job.factory import register_job_adapter
+from arc.job.local import run_with_timeout
 from arc.plotter import save_geo
 from arc.species.converter import compare_confs, str_to_xyz, xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess, colliding_atoms
@@ -114,6 +114,8 @@ class RitSAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use.
     """
+
+    solvation_support = SolvationSupport.exempt
 
     def __init__(self,
                  project: str,
@@ -342,8 +344,8 @@ class RitSAdapter(JobAdapter):
         cmd = [RITS_PYTHON, RITS_SCRIPT_PATH, '--yml_in_path', self.yml_in_path]
         timeout_s = getattr(self, 'rits_subprocess_timeout', 600)
         try:
-            result = subprocess.run(cmd, check=False, timeout=timeout_s)
-        except subprocess.TimeoutExpired:
+            result = run_with_timeout(cmd, shell=False, executable=None, timeout=timeout_s, capture=False)
+        except TimeoutError:
             logger.warning(f'RitS subprocess timed out after {timeout_s}s for {rxn.label}; '
                            f'skipping. Increase adapter.rits_subprocess_timeout to extend.')
             return
