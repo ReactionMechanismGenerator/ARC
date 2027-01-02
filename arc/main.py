@@ -23,6 +23,7 @@ from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         check_ess_settings,
                         delete_check_files,
                         get_logger,
+                        get_temperature_tuple,
                         initialize_job_types,
                         initialize_log,
                         log_footer,
@@ -324,6 +325,10 @@ class ARC(object):
         self.compute_transport = compute_transport
         self.thermo_adapter = StatmechEnum(thermo_adapter.lower()).value
         self.kinetics_adapter = StatmechEnum(kinetics_adapter.lower()).value
+        lowest_T, _ = get_temperature_tuple(T_min, name='T_min') or (300, 'K')
+        highest_T, _ = get_temperature_tuple(T_max, name='T_max') or (3000, 'K')
+        if lowest_T >= highest_T:
+            raise InputError(f'T_min must be lower than T_max. Got: T_min = {lowest_T} K, T_max = {highest_T} K.')
         self.T_min = T_min
         self.T_max = T_max
         self.T_count = T_count
@@ -549,10 +554,10 @@ class ARC(object):
         restart_dict['species'] = [spc.as_dict() for spc in self.species]
         if self.specific_job_type:
             restart_dict['specific_job_type'] = self.specific_job_type
-        if self.T_min is not None:
-            restart_dict['T_min'] = self.T_min
-        if self.T_max is not None:
-            restart_dict['T_max'] = self.T_max
+        for name, temperature in (('T_min', self.T_min), ('T_max', self.T_max)):
+            if temperature is not None:
+                value, unit = get_temperature_tuple(temperature, name=name)
+                restart_dict[name] = [value, unit] if isinstance(temperature, (list, tuple)) else value
         if self.T_count != 50:
             restart_dict['T_count'] = self.T_count
         if self.thermo_adapter != 'arkane':

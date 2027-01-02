@@ -25,6 +25,7 @@ from arc.common import (NUMBER_BY_SYMBOL,
                         get_angle_in_180_range,
                         get_close_tuple,
                         get_logger,
+                        get_temperature_tuple,
                         is_notebook,
                         is_str_float,
                         read_yaml_file,
@@ -517,15 +518,8 @@ def draw_kinetics_plots(rxn_list: list,
         T_count (int, optional): The number of temperature points between ``T_min`` and ``T_max``.
         path (str, optional): The path to the project's output folder.
     """
-    T_min = T_min or (300, 'K')
-    if T_min is None:
-        T_min = (300, 'K')
-    elif isinstance(T_min, (int, float)):
-        T_min = (T_min, 'K')
-    if T_max is None:
-        T_max = (3000, 'K')
-    elif isinstance(T_max, (int, float)):
-        T_max = (T_max, 'K')
+    T_min = get_temperature_tuple(T_min, name='T_min') or (300, 'K')
+    T_max = get_temperature_tuple(T_max, name='T_max') or (3000, 'K')
     temperatures = np.linspace(T_min[0], T_max[0], T_count)
 
     pp = None

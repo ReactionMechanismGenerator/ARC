@@ -15,6 +15,8 @@ import unittest.mock
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
@@ -57,6 +59,8 @@ from arc.statmech.arkane import (
     get_arkane_model_chemistry,
     get_harmonic_fallback_torsions,
     parse_e0,
+    find_t_min_for_arrhenius_fit,
+    parse_arkane_forward_rates,
     parse_reaction_kinetics,
     parse_thermo_data_block,
     record_harmonic_fallback_warnings,
@@ -481,6 +485,15 @@ class TestArkaneAdapter(unittest.TestCase):
         for expected_line in expected_lines:
             self.assertIn(expected_line + '\n', lines, f"Expected line '{expected_line}' not found in {input_path}")
 
+    def test_generate_arkane_input_with_a_temperature_range(self):
+        """Test that the temperature range is written as Arkane quantities, however the user gave it"""
+        for T_min, T_max in [([600, 'K'], [2500, 'K']), ((600, 'K'), (2500, 'K')), (600, 2500)]:
+            adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir, output_dict=dict(),
+                                    species=self.arkane_1.species, reactions=self.arkane_1.reactions,
+                                    sp_level=Level('gfn2'), T_min=T_min, T_max=T_max)
+            content = adapter.render_arkane_input_template(statmech_dir=self.tmpdir)
+            self.assertIn("Tmin=(600, 'K'), Tmax=(2500, 'K'), Tcount=50)", content)
+
     def test_lone_pair_species_uses_adjacency_list(self):
         """A lone-pair singlet (singlet carbene [CH2], mult 1) whose SMILES round-trips to a different
         multiplicity must be written to Arkane as an adjacency list, not SMILES + spinMultiplicity —
@@ -785,6 +798,143 @@ kinetics(
         rxn = self.parse_kinetics(content)
         self.assertAlmostEqual(rxn.kinetics['A'][0], 5.0e20)
         self.assertNotIn('discarded', rxn.long_kinetic_description)
+
+    @staticmethod
+    def enol_reaction() -> ARCReaction:
+        """Build the vinyl alcohol <=> acetaldehyde reaction of the kinetics fixture."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R1', smiles='C=CO')],
+                          p_species=[ARCSpecies(label='P1', smiles='CC=O')])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True)
+        return rxn
+
+    @staticmethod
+    def abstraction_reaction() -> ARCReaction:
+        """Build an H abstraction reaction with the label of the kinetics fixture."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R1', smiles='C'), ARCSpecies(label='R2', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='P1', smiles='[CH3]'), ARCSpecies(label='P2', smiles='O')])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True)
+        return rxn
+
+    @staticmethod
+    def read_kinetics_fixture() -> str:
+        """Read an Arkane output with a reaction that is fitted well, followed by one that is fitted poorly."""
+        with open(os.path.join(ARC_TESTING_PATH, 'statmech', 'kinetics', 'output.py'), 'r') as f:
+            return f.read()
+
+    def get_fit_logs(self, content: str, rxn: ARCReaction, level: str = 'WARNING') -> list[str]:
+        """Parse the kinetics of a reaction, and return the log messages on its Arrhenius fit."""
+        with patch('arc.statmech.arkane.logger') as mock_logger:
+            self.parse_kinetics(content, rxn=rxn)
+        return [call.args[0] for call in getattr(mock_logger, level.lower()).call_args_list
+                if 'Arrhenius fit' in call.args[0]]
+
+    def test_a_poor_arrhenius_fit_is_warned_about(self):
+        """Test the warning on a fit that is far from the rate coefficients of Arkane, and that the rate is kept"""
+        rxn = self.enol_reaction()
+        self.assertEqual(self.get_fit_logs(self.read_kinetics_fixture(), rxn),
+                         ['The Arrhenius fit of reaction R1 <=> P1 over 300-3000 K is poor: compared to the rate '
+                          'coefficients that Arkane computed, it is up to 11.9 times too high (at 3000 K). '
+                          'Consider raising T_min to 450 K: a fit over 450-3000 K should be within a '
+                          'factor of about 1.7.'])
+        self.assertEqual(rxn.kinetics['A'], (4.21307e-25, 's^-1'))
+        self.assertEqual(rxn.kinetics['n'], 10.6302)
+        self.assertEqual(rxn.kinetics['Ea'], (130.464, 'kJ/mol'))
+
+    def test_a_good_arrhenius_fit_is_not_warned_about(self):
+        """Test that a good fit gives no warning, in the same output file as a poor one and in either order"""
+        content = self.read_kinetics_fixture()
+        split = content.index('#   ======= =========== ===', content.index('kinetics('))
+        for output in (content, content[split:] + '\n' + content[:split]):
+            self.assertEqual(self.get_fit_logs(output, self.abstraction_reaction()), list())
+            self.assertEqual(self.get_fit_logs(output, self.abstraction_reaction(), level='DEBUG'), list())
+            self.assertEqual(len(self.get_fit_logs(output, self.enol_reaction())), 1)
+
+    def test_an_arrhenius_fit_that_is_too_low_is_warned_about(self):
+        """Test that a fit below the rate coefficients of Arkane is reported as too low"""
+        content = self.read_kinetics_fixture().replace("A = (5473.9, 'cm^3/(mol*s)')", "A = (547.39, 'cm^3/(mol*s)')")
+        logs = self.get_fit_logs(content, self.abstraction_reaction())
+        self.assertEqual(len(logs), 1)
+        self.assertIn('times too low', logs[0])
+
+    def test_the_arrhenius_fit_check_honors_t0_ea_units_and_the_fit_range(self):
+        """Test that the same rate written with another T0 or Ea unit, or a narrower range, is checked correctly"""
+        content = self.read_kinetics_fixture()
+        start = content.index("label = 'R1 + R2 <=> P1 + P2'")
+        end = content.index('#   =======', start)
+        fit = content[start:end]
+        other_units = fit.replace('A = (5473.9,', f'A = ({5473.9 * 298 ** 3.11255},').replace(
+            'T0 = (1,', 'T0 = (298,').replace("(39.9862, 'kJ/mol')", f"({39.9862 / 4.184}, 'kcal/mol')")
+        self.assertEqual(self.get_fit_logs(content.replace(fit, other_units), self.abstraction_reaction()), list())
+        poor_fit = content[content.index("label = 'R1 <=> P1'"):]
+        narrow = content.replace(poor_fit, poor_fit.replace('Tmax = (3000,', 'Tmax = (1000,'))
+        logs = self.get_fit_logs(narrow, self.enol_reaction())
+        self.assertFalse(any('3000 K' in log for log in logs))
+
+    def test_an_arrhenius_fit_without_a_readable_table_is_not_checked(self):
+        """Test that a missing, malformed, or mismatched table gives a debug record, and no warning or error"""
+        content = self.read_kinetics_fixture()
+        first_end = content.index('#   ======= =========== ===', content.index('kinetics('))
+        no_table = content[:first_end] + content[content.index('# kinetics fitted', first_end):]
+        malformed = content.replace('1.734e+09 s^-1', '********* s^-1')
+        other_units = content.replace("A = (4.21307e-25, 's^-1')", "A = (4.21307e-25, 'min^-1')")
+        zero_t0 = content.replace("T0 = (1, 'K')", "T0 = (0, 'K')")
+        no_ea = content.replace("Ea = (130.464, 'kJ/mol'),", '')
+        overflow = content.replace('n = 10.6302', 'n = 1000').replace("T0 = (1, 'K')", "T0 = (298, 'K')")
+        for output in (no_table, malformed, other_units, zero_t0, no_ea, overflow):
+            self.assertEqual(self.get_fit_logs(output, self.enol_reaction()), list())
+            self.assertEqual(len(self.get_fit_logs(output, self.enol_reaction(), level='DEBUG')), 1)
+
+    def test_find_t_min_for_arrhenius_fit(self):
+        """Test that a higher T_min is found for a rate that tunnels at low temperatures, and only for such a rate"""
+        rates, _ = parse_arkane_forward_rates('R1 <=> P1', self.read_kinetics_fixture())
+        T_min, factor = find_t_min_for_arrhenius_fit(rates)
+        self.assertEqual(T_min, 450)
+        self.assertLess(factor, 2)
+        scattered = [(T, k * 10 ** (-1) ** i) for i, (T, k) in enumerate(rates)]
+        self.assertIsNone(find_t_min_for_arrhenius_fit(scattered))
+        self.assertIsNone(find_t_min_for_arrhenius_fit(rates[:3]))
+
+    def test_the_suggested_t_min_holds_for_the_temperatures_of_a_new_run(self):
+        """Test that the fit from the suggested T_min is good on a new temperature grid, and that a coarse table
+        gives no suggestion"""
+        def get_rates(T_min: float, count: int) -> list[tuple[float, float]]:
+            """Tabulate a rate with a sharp change of slope at 414 K, at temperatures evenly spaced in 1/T."""
+            temperatures = 1 / np.linspace(1 / 3000, 1 / T_min, count)
+            return [(float(T), float(1 + np.exp(40 * (1 - 414 / T)))) for T in temperatures]
+
+        self.assertIsNone(find_t_min_for_arrhenius_fit(get_rates(T_min=300, count=10)))
+        for count in (20, 50):
+            T_min, _ = find_t_min_for_arrhenius_fit(get_rates(T_min=300, count=count))
+            T, k = np.array(get_rates(T_min=T_min, count=count)).T
+            terms = np.column_stack((np.ones_like(T), np.log(T), 1 / T))
+            residuals = terms @ np.linalg.lstsq(terms, np.log(k), rcond=None)[0] - np.log(k)
+            self.assertLess(np.exp(np.max(np.abs(residuals))), 2)
+
+    def test_the_arrhenius_fit_warning_does_not_suggest_t_min_if_it_does_not_help(self):
+        """Test the advice on a poor fit that a higher T_min does not improve"""
+        content = self.read_kinetics_fixture()
+        for i, k in enumerate(('1.734e+09', '5.333e+07', '1.748e+06', '6.005e+04', '2.140e+03', '7.872e+01')):
+            content = content.replace(f'{k} s^-1', f'{float(k) * 100 ** (-1) ** i:.3e} s^-1')
+        logs = self.get_fit_logs(content, self.enol_reaction())
+        self.assertEqual(len(logs), 1)
+        self.assertNotIn('raising', logs[0])
+        self.assertIn('Consider a narrower temperature range (T_min, T_max).', logs[0])
+
+    def test_parse_arkane_forward_rates(self):
+        """Test that the forward table of the right reaction is read, without rows Arkane did not compute by TST"""
+        content = self.read_kinetics_fixture()
+        rates, units = parse_arkane_forward_rates('R1 <=> P1', content)
+        self.assertEqual(units, 's^-1')
+        self.assertEqual(len(rates), 50)
+        self.assertEqual(rates[0], (3000.0, 1.734e9))
+        self.assertEqual(rates[-1], (300.0, 1.944e-20))
+        rates, units = parse_arkane_forward_rates('R1 + R2 <=> P1 + P2', content)
+        self.assertEqual(units, 'cm^3/(mol*s)')
+        self.assertEqual(len(rates), 50)
+        self.assertEqual(parse_arkane_forward_rates('R1 <=> P2', content), (list(), None))
+        no_tst_row = content.replace('     1.05046   1.734e+09', '           0   1.734e+03')
+        rates, _ = parse_arkane_forward_rates('R1 <=> P1', no_tst_row)
+        self.assertEqual(rates[0], (2534.48, 3.012e8))
 
     def test_parse_thermo_data_block_scalars_are_float(self):
         """Verify Tmin, Tmax, H298, S298 are parsed as floats, not strings."""

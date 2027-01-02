@@ -9,11 +9,19 @@ import shutil
 from abc import ABC
 from typing import TYPE_CHECKING
 
+import numpy as np
 from mako.template import Template
 
 import arc.plotter as plotter
 from arc.checks.common import get_ts_validation_comment
-from arc.common import ARC_PATH, get_logger, is_str_float, read_yaml_file
+from arc.common import (ARC_PATH,
+                        R,
+                        calculate_arrhenius_rate_coefficient,
+                        get_logger,
+                        get_temperature_tuple,
+                        is_str_float,
+                        read_yaml_file,
+                        )
 from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
 from arc.molecule.converter import to_rdkit_mol
@@ -68,6 +76,13 @@ HARMONIC_FALLBACK_MESSAGE_SUFFIX = ' [end of harmonic-fallback torsions]; '
 # / the TCKDB adapter both read it back so downstream consumers know which
 # correction was applied.
 ARKANE_TUNNELING_METHOD = 'Eckart'
+
+MAX_ARRHENIUS_FIT_FACTOR = 2.0
+MIN_ARRHENIUS_FIT_POINTS = 10
+ARKANE_KINETICS_LABEL_REGEX = re.compile(r"""^kinetics\(\s*label\s*=\s*(['"])(?P<label>.*?)\1,""", re.MULTILINE)
+ARKANE_FORWARD_RATES_REGEX = re.compile(r'^#\s+Temp\.\s+k \(TST\)\s+Tunneling\s+k \(TST\+T\)\s+Units\s*\n'
+                                        r'#\s+=[= ]*\n'
+                                        r'(?P<rows>(?:#\s+[^\s=].*\n)+)', re.MULTILINE)
 
 
 main_input_template = """#!/usr/bin/env python
@@ -225,8 +240,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         self.freq_scale_factor = freq_scale_factor
         self.skip_nmd = skip_nmd
         self.species_dict = species_dict or {spc.label: spc for spc in self.species}
-        self.T_min = T_min
-        self.T_max = T_max
+        self.T_min = get_temperature_tuple(T_min, name='T_min')
+        self.T_max = get_temperature_tuple(T_max, name='T_max')
         self.T_count = T_count
         if not self.output_directory or not self.calcs_directory:
             raise InputError(f'Output and calcs directories must be given, got: {self.output_directory}, {self.calcs_directory}')
@@ -645,6 +660,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         for rxn in self.reactions:
             parse_reaction_kinetics(rxn, output_content)
             self._reject_kinetics_on_unphysical_frequencies(rxn, output_content)
+            warn_on_poor_arrhenius_fit(rxn, output_content)
 
         # Parse conformer statmech (external_symmetry, optical_isomers) for all
         # species involved in the kinetics — the thermo path handles this via
@@ -1876,6 +1892,163 @@ def parse_reaction_kinetics(reaction, output_content: str) -> None:
     # correction.
     kinetics['tunneling'] = ARKANE_TUNNELING_METHOD
     reaction.kinetics = kinetics
+
+
+def parse_arkane_forward_rates(label: str, output_content: str) -> tuple[list[tuple[float, float]], str | None]:
+    """
+    Parse the forward rate coefficients, tunneling included, that Arkane tabulated for a reaction.
+
+    Arkane writes the table of a reaction between the ``kinetics()`` statement of the preceding reaction and the
+    ``kinetics()`` statement of the reaction itself. Rows without a positive, finite rate coefficient, and rows
+    with a zero tunneling factor (for which Arkane did not use transition state theory), are left out.
+
+    Args:
+        label (str): The reaction label.
+        output_content (str): The full Arkane output file content.
+
+    Returns:
+        tuple[list[tuple[float, float]], str | None]:
+            - The (temperature in K, rate coefficient) pairs, empty if no table could be read.
+            - The units of the rate coefficients, ``None`` if no table could be read.
+    """
+    section_start = 0
+    for statement in ARKANE_KINETICS_LABEL_REGEX.finditer(output_content):
+        if statement.group('label') == label:
+            break
+        section_start = statement.end()
+    else:
+        return list(), None
+    table = ARKANE_FORWARD_RATES_REGEX.search(output_content[section_start:statement.start()])
+    if table is None:
+        return list(), None
+    rates, all_units = list(), set()
+    for row in table.group('rows').splitlines():
+        columns = row.split()
+        if len(columns) != 7 or columns[2] != 'K' or not all(is_str_float(columns[i]) for i in (1, 4, 5)):
+            return list(), None
+        temperature, tunneling, rate = float(columns[1]), float(columns[4]), float(columns[5])
+        if temperature > 0 and tunneling != 0 and math.isfinite(rate) and rate > 0:
+            rates.append((temperature, rate))
+            all_units.add(columns[6])
+    if len(all_units) != 1:
+        return list(), None
+    return rates, all_units.pop()
+
+
+def get_largest_arrhenius_fit_error(kinetics: dict,
+                                    rates: list[tuple[float, float]],
+                                    ) -> tuple[float, float] | None:
+    """
+    Find the temperature at which an Arrhenius expression differs most from given rate coefficients.
+
+    Args:
+        kinetics (dict): The Arrhenius parameters, as parsed by :func:`parse_reaction_kinetics`.
+        rates (list[tuple[float, float]]): The (temperature in K, rate coefficient) pairs, in the units of ``A``.
+
+    Returns:
+        tuple[float, float] | None: The ratio of the expression to the rate coefficient, and the temperature in K.
+                                    ``None`` if the expression cannot be evaluated at any of the temperatures.
+    """
+    A, n, Ea = kinetics['A'], kinetics['n'], kinetics['Ea']
+    T0 = kinetics['T0'][0] if kinetics.get('T0') else 1.0
+    ratios = list()
+    for temperature, rate in rates:
+        fitted_rate = float(calculate_arrhenius_rate_coefficient(A=A[0] / T0 ** n, n=n, Ea=Ea[0], T=temperature,
+                                                                 Ea_units=Ea[1]))
+        ratio = fitted_rate / rate
+        if math.isfinite(ratio) and ratio > 0:
+            ratios.append((ratio, temperature))
+    return max(ratios, key=lambda entry: abs(math.log(entry[0])), default=None)
+
+
+def find_t_min_for_arrhenius_fit(rates: list[tuple[float, float]]) -> tuple[int, float] | None:
+    """
+    Find the lowest T_min, in steps of 50 K, from which a three-parameter Arrhenius expression fits the given rate
+    coefficients within a factor of ``MAX_ARRHENIUS_FIT_FACTOR``. The expression is fitted by linear least squares in
+    ln(k), as Arkane does, to the rate coefficients at the temperatures above T_min and at the closest temperature
+    that is not above it, so that the fit covers the whole range from T_min. At least half of the rate coefficients,
+    and no fewer than ``MIN_ARRHENIUS_FIT_POINTS``, are kept.
+
+    Args:
+        rates (list[tuple[float, float]]): The (temperature in K, rate coefficient) pairs.
+
+    Returns:
+        tuple[int, float] | None: T_min in K, and the largest factor between that fit and the rate coefficients.
+                                  ``None`` if there is no such T_min.
+    """
+    temperatures, ln_k = np.array([rate[0] for rate in rates]), np.log([rate[1] for rate in rates])
+    for T_min in range(int(min(temperatures) // 50 + 1) * 50, int(max(temperatures)), 50):
+        kept = temperatures >= max(temperatures[temperatures <= T_min])
+        if kept.sum() < max(len(rates) / 2, MIN_ARRHENIUS_FIT_POINTS):
+            break
+        T = temperatures[kept]
+        terms = np.column_stack((np.ones_like(T), np.log(T), -1 / (R * T)))
+        parameters = np.linalg.lstsq(terms, ln_k[kept], rcond=None)[0]
+        factor = float(np.exp(np.max(np.abs(terms @ parameters - ln_k[kept]))))
+        if factor <= MAX_ARRHENIUS_FIT_FACTOR:
+            return T_min, factor
+    return None
+
+
+def describe_poor_arrhenius_fit(label: str, kinetics: dict, output_content: str) -> str | None:
+    """
+    Describe how far an Arrhenius fit is from the forward rate coefficients that Arkane computed, if it is off by more
+    than a factor of ``MAX_ARRHENIUS_FIT_FACTOR`` at any of the temperatures of the fit.
+
+    Args:
+        label (str): The reaction label.
+        kinetics (dict): The Arrhenius parameters, as parsed by :func:`parse_reaction_kinetics`.
+        output_content (str): The full Arkane output file content.
+
+    Raises:
+        ValueError: If the fit cannot be compared with the rate coefficients.
+
+    Returns:
+        str | None: The description, with the T_min that gives a good fit if there is one. ``None`` for a good fit.
+    """
+    rates, units = parse_arkane_forward_rates(label, output_content)
+    if not rates:
+        raise ValueError('could not read the rate coefficients from the Arkane output')
+    if kinetics['A'][1] != units:
+        raise ValueError(f'the A factor is in {kinetics["A"][1]}, the rate coefficients are in {units}')
+    T_min = kinetics['Tmin'][0] if kinetics.get('Tmin') else min(rates)[0]
+    T_max = kinetics['Tmax'][0] if kinetics.get('Tmax') else max(rates)[0]
+    rates = [rate for rate in rates if T_min * (1 - 1e-4) <= rate[0] <= T_max * (1 + 1e-4)]
+    largest_error = get_largest_arrhenius_fit_error(kinetics=kinetics, rates=rates)
+    if largest_error is None:
+        raise ValueError('could not evaluate the fit')
+    ratio, temperature = largest_error
+    factor = max(ratio, 1 / ratio)
+    if factor <= MAX_ARRHENIUS_FIT_FACTOR:
+        return None
+    description = f'The Arrhenius fit of reaction {label} over {T_min:g}-{T_max:g} K is poor: compared to the rate ' \
+                  f'coefficients that Arkane computed, it is up to {factor:.3g} times too ' \
+                  f'{"high" if ratio > 1 else "low"} (at {temperature:g} K). '
+    better_fit = find_t_min_for_arrhenius_fit(rates)
+    if better_fit is None:
+        return description + 'Consider a narrower temperature range (T_min, T_max).'
+    return description + f'Consider raising T_min to {better_fit[0]} K: a fit over {better_fit[0]}-{T_max:g} K ' \
+                         f'should be within a factor of about {better_fit[1]:.2g}.'
+
+
+def warn_on_poor_arrhenius_fit(reaction: 'ARCReaction', output_content: str) -> None:
+    """
+    Log a warning if the Arrhenius fit of a reaction is far from the forward rate coefficients that Arkane computed.
+    The kinetics of the reaction are not modified. A fit that cannot be checked gives a debug message.
+
+    Args:
+        reaction (ARCReaction): The reaction whose kinetics were parsed from ``output_content``.
+        output_content (str): The full Arkane output file content.
+    """
+    if reaction.kinetics is None:
+        return
+    try:
+        description = describe_poor_arrhenius_fit(reaction.label, reaction.kinetics, output_content)
+    except (ArithmeticError, LookupError, TypeError, ValueError) as e:
+        logger.debug(f'Did not check the Arrhenius fit of reaction {reaction.label}: {type(e).__name__}: {e}')
+        return
+    if description is not None:
+        logger.warning(description)
 
 
 def mark_ts_validation_in_kinetics(reaction, kinetics: dict) -> None:

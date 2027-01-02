@@ -15,6 +15,7 @@ from unittest.mock import patch
 import arc.plotter as plotter
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, read_yaml_file, safe_copy_file
+from arc.exceptions import InputError
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
@@ -514,6 +515,12 @@ H      -1.16115119    0.31478894   -0.81506145
         with patch.object(plotter.np, 'linspace') as mock_linspace:
             plotter.draw_kinetics_plots(rxn_list=[], T_min=500, T_max=3000, T_count=10)
         mock_linspace.assert_called_once_with(500, 3000, 10)
+
+    def test_draw_kinetics_plots_refuses_a_temperature_not_in_kelvin(self):
+        """Test that a temperature range that is not in Kelvin is refused, and is not plotted as Kelvin"""
+        for T_range in ({'T_min': (500, 'C')}, {'T_max': (2500, 'C')}):
+            with self.assertRaises(InputError):
+                plotter.draw_kinetics_plots(rxn_list=[], **T_range)
 
 
 if __name__ == '__main__':
