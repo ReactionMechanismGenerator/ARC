@@ -13,6 +13,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import arc.parser.parser as parser
+from arc.common import ARC_TESTING_PATH
 from arc.imports import settings
 from arc.job.pipe.pipe_state import (
     PipeRunState,
@@ -24,10 +26,12 @@ from arc.job.pipe.pipe_state import (
     update_task_state,
 )
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
-from arc.job.pipe.pipe_run import PipeRun
+from arc.job.pipe.pipe_run import PipeRun, build_rotor_scan_1d_tasks
 from arc.level import Level
 from arc.scheduler import Scheduler
+from arc.scripts.pipe_worker import claim_task
 from arc.species.species import ARCSpecies
+from arc.species.vectors import calculate_dihedral_angle
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
@@ -53,18 +57,19 @@ def _make_task_spec(task_id, engine='mockter', task_family='conf_opt',
     )
 
 
-def _make_scheduler(project_directory):
-    """Create a minimal Scheduler for testing pipe methods."""
+def _make_scheduler(project_directory, species=None):
+    """Create a minimal Scheduler for testing pipe methods, by default with a water species."""
     # PipeCoordinator refuses pipe for non-'local' servers (remote pipe
     # support lives on a separate branch — see pipe_coordinator.py:70-76).
     ess_settings = {'gaussian': ['local'], 'molpro': ['local'], 'qchem': ['local']}
-    spc = ARCSpecies(label='H2O', smiles='O')
-    spc.conformers = [None] * 5
-    spc.conformer_energies = [None] * 5
+    if species is None:
+        species = ARCSpecies(label='H2O', smiles='O')
+        species.conformers = [None] * 5
+        species.conformer_energies = [None] * 5
     return Scheduler(
         project='pipe_test',
         ess_settings=ess_settings,
-        species_list=[spc],
+        species_list=[species],
         project_directory=project_directory,
         conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
         opt_level=Level(repr=default_levels_of_theory['opt']),
@@ -903,84 +908,304 @@ class TestTryPipeIrc(unittest.TestCase):
 
 
 class TestRotorScan1dIngestion(unittest.TestCase):
-    """Tests for rotor_scan_1d pipe ingestion."""
+    """Tests that piped rotor scans are judged by Scheduler.check_scan_job(), using real scan logs."""
 
     def setUp(self):
+        """Create a project directory and keep jobs and pipe runs from being submitted."""
         self.tmpdir = tempfile.mkdtemp(prefix='pipe_scan_ingest_')
-        self.sched = _make_scheduler(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        _patch_successful_submission(self)
+        for target in ('arc.job.adapters.gaussian.GaussianAdapter.execute', 'arc.scheduler.time.sleep'):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-    def tearDown(self):
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _set_up_scans(self, smiles, log, indices=None):
+        """
+        Make a scheduler for a species at the initial geometry of a scan log, with its scans in an active pipe run.
 
-    def test_scan_ingestion_stores_scan_path(self):
-        """rotor_scan_1d ingestion sets rotors_dict[rotor_index]['scan_path']."""
-        species = self.sched.species_dict['H2O']
-        species.rotors_dict = {0: {'scan_path': '', 'success': None, 'torsion': [0, 1, 2, 3]}}
+        Args:
+            smiles (str): The SMILES of the species.
+            log (str): The scan log name under arc/testing/rotor_scans.
+            indices (list, optional): The rotors to scan, by default only the one the log scans.
+        """
+        self.log = os.path.join(ARC_TESTING_PATH, 'rotor_scans', log)
+        xyz = parser.parse_1d_scan_coords(self.log)[0]
+        self.species = ARCSpecies(label='spc', smiles=smiles, xyz=xyz)
+        self.species.final_xyz = xyz
+        self.sched = _make_scheduler(self.tmpdir, species=self.species)
+        self.sched.job_types.update({'rotors': True, 'conf_sp': False})
+        self.sched.output['spc']['paths']['geo'] = 'opt.out'
+        self.sched.job_dict['spc'] = dict()
+        self.sched.running_jobs['spc'] = list()
+        self.species.determine_rotors()
+        pivots = sorted(parser.parse_scan_args(self.log)['scan'][1:3])
+        self.index = next(i for i, rotor in self.species.rotors_dict.items() if sorted(rotor['pivots']) == pivots)
+        self.rotor = self.species.rotors_dict[self.index]
+        self.coordinator = self.sched.pipe_coordinator
+        self.pipe = self._submit(indices or [self.index])
 
-        task = _make_task_spec('scan_task', task_family='rotor_scan_1d', species_label='H2O')
-        # Override ingestion_metadata to include rotor_index
-        task.ingestion_metadata = {'rotor_index': 0}
-        pipe = PipeRun(project_directory=self.tmpdir, run_id='scan_ingest',
-                       tasks=[task], cluster_software='slurm')
-        pipe.stage()
-        _complete_task(pipe.pipe_root, 'scan_task')
-        attempt_dir = get_task_attempt_dir(pipe.pipe_root, 'scan_task', 0)
-        calcs_dir = os.path.join(attempt_dir, 'calcs', 'Species', 'H2O', 'scan_a1')
-        os.makedirs(calcs_dir, exist_ok=True)
-        output_path = os.path.join(calcs_dir, 'output.yml')
-        with open(output_path, 'w') as f:
-            f.write('dummy')
+    def _submit(self, indices):
+        """Submit a pipe run that scans the given rotors."""
+        tasks = build_rotor_scan_1d_tasks(self.species, 'spc', indices, {'method': 'wb97xd', 'basis': 'def2tzvp'},
+                                          'gaussian', 2048, scan_res=4.0)
+        return self.coordinator.submit_pipe_run('spc_scan_1d', tasks)
 
-        with patch('arc.job.trsh.determine_ess_status', return_value=('done', [], '', '')):
-            self.sched.pipe_coordinator.ingest_pipe_results(pipe)
-        self.assertEqual(species.rotors_dict[0]['scan_path'], output_path)
+    def _complete(self, index, log=None):
+        """Complete the scan task of a rotor, and return the path of the output file it left."""
+        task_id = f'spc_scan_r{index}'
+        _complete_task(self.pipe.pipe_root, task_id)
+        calcs_dir = os.path.join(get_task_attempt_dir(self.pipe.pipe_root, task_id, 0), 'calcs')
+        os.makedirs(calcs_dir)
+        return shutil.copy(log or self.log, os.path.join(calcs_dir, settings['output_filenames']['gaussian']))
 
-    def test_scan_ingestion_missing_rotor_slot(self):
-        """Ingestion skips safely when the rotor slot doesn't exist."""
-        species = self.sched.species_dict['H2O']
-        species.rotors_dict = {}  # no rotor 0
+    def test_good_scan_is_judged_as_a_standalone_scan(self):
+        """A good scan gives a successful rotor with its symmetry, original dihedral, software and plot."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        path = self._complete(self.index)
+        self.coordinator.ingest_pipe_results(self.pipe)
+        self.assertIs(self.rotor['success'], True)
+        self.assertEqual(self.rotor['symmetry'], 3)
+        self.assertEqual(self.rotor['scan_path'], path)
+        self.assertEqual(self.rotor['scan_software'], 'gaussian')
+        self.assertEqual(self.rotor['invalidation_reason'], '')
+        dihedral = calculate_dihedral_angle(coords=self.species.final_xyz, torsion=self.rotor['torsion'])
+        self.assertAlmostEqual(self.rotor['original_dihedrals'][0], dihedral, 4)
+        self.assertTrue(os.listdir(os.path.join(self.tmpdir, 'output', 'Species', 'spc', 'rotors')))
+        self.assertEqual(self.sched.running_jobs['spc'], list())
 
-        task = _make_task_spec('scan_bad', task_family='rotor_scan_1d', species_label='H2O')
-        task.ingestion_metadata = {'rotor_index': 0}
-        pipe = PipeRun(project_directory=self.tmpdir, run_id='scan_bad',
-                       tasks=[task], cluster_software='slurm')
-        pipe.stage()
-        _complete_task(pipe.pipe_root, 'scan_bad')
-        attempt_dir = get_task_attempt_dir(pipe.pipe_root, 'scan_bad', 0)
-        calcs_dir = os.path.join(attempt_dir, 'calcs', 'Species', 'H2O', 'scan_a1')
-        os.makedirs(calcs_dir, exist_ok=True)
-        with open(os.path.join(calcs_dir, 'output.yml'), 'w') as f:
-            f.write('dummy')
+    def test_troubleshooting_runs_standalone_before_the_species_is_done(self):
+        """A scan that needs troubleshooting respawns as a standalone job, and the main loop waits for that job."""
+        self._set_up_scans('[CH2]OO', 'CH2OOH.out')
+        path = self._complete(self.index)
+        events = list()
 
-        with patch('arc.job.pipe.pipe_run.logger') as mock_logger:
-            with patch('arc.job.trsh.determine_ess_status', return_value=('done', [], '', '')):
-                self.sched.pipe_coordinator.ingest_pipe_results(pipe)
-            warning_calls = [str(c) for c in mock_logger.warning.call_args_list]
-            self.assertTrue(any('rotor_index=0' in c and 'not found' in c for c in warning_calls))
+        def end_job(job, label, job_name):
+            """End a job unsuccessfully on the server."""
+            events.append(('end', job.job_type, job.rotor_index, job.torsions, job.xyz))
+            self.sched.running_jobs[label].remove(job_name)
+            return False
 
-    def test_scan_ingestion_no_rotors_dict(self):
-        """Ingestion skips safely when species has no rotors_dict."""
-        species = self.sched.species_dict['H2O']
-        if hasattr(species, 'rotors_dict'):
-            del species.rotors_dict
+        with patch.object(self.sched, 'get_server_job_ids'), patch.object(self.sched, 'end_job', side_effect=end_job), \
+                patch.object(self.sched, 'check_all_done', side_effect=lambda label: events.append(('done', label))):
+            self.sched.schedule_jobs()
+        self.assertEqual(events, [('end', 'scan', self.index, [self.rotor['torsion']], self.species.final_xyz),
+                                  ('done', 'spc')])
+        self.assertIsNone(self.rotor['success'])
+        self.assertEqual(self.rotor['scan_path'], path)
+        self.assertEqual(self.rotor['trsh_counter'], 1)
+        self.assertIn('scan_trsh', self.rotor['trsh_methods'][0])
 
-        task = _make_task_spec('scan_nodict', task_family='rotor_scan_1d', species_label='H2O')
-        task.ingestion_metadata = {'rotor_index': 0}
-        pipe = PipeRun(project_directory=self.tmpdir, run_id='scan_nodict',
-                       tasks=[task], cluster_software='slurm')
-        pipe.stage()
-        _complete_task(pipe.pipe_root, 'scan_nodict')
-        attempt_dir = get_task_attempt_dir(pipe.pipe_root, 'scan_nodict', 0)
-        calcs_dir = os.path.join(attempt_dir, 'calcs', 'Species', 'H2O', 'scan_a1')
-        os.makedirs(calcs_dir, exist_ok=True)
-        with open(os.path.join(calcs_dir, 'output.yml'), 'w') as f:
-            f.write('dummy')
+    def test_changing_the_conformer_abandons_the_sibling_scans(self):
+        """Completed and failed siblings of a scan that changed the conformer are neither stored nor run again."""
+        self._set_up_scans('COCCOO', 'COCCOO.out')
+        siblings = [index for index in self.species.rotors_dict if index != self.index]
+        self.assertGreater(len(siblings), 1)
+        self.pipe = self._submit([self.index] + siblings)
+        old_xyz = self.species.final_xyz
+        for index in [self.index] + siblings[1:]:
+            self._complete(index)
+        now, failed_id = time.time(), f'spc_scan_r{siblings[0]}'
+        update_task_state(self.pipe.pipe_root, failed_id, new_status=TaskState.CLAIMED, claimed_by='w',
+                          claim_token='t', claimed_at=now, lease_expires_at=now + 300)
+        update_task_state(self.pipe.pipe_root, failed_id, new_status=TaskState.RUNNING, started_at=now)
+        update_task_state(self.pipe.pipe_root, failed_id, new_status=TaskState.FAILED_ESS, ended_at=now)
+        self.coordinator.ingest_pipe_results(self.pipe)
+        self.assertNotEqual(self.species.final_xyz, old_xyz)
+        self.assertEqual(list(self.sched.job_dict['spc']), ['opt'])
+        self.assertEqual(len(self.sched.running_jobs['spc']), 1)
+        for index in siblings:
+            self.assertIsNone(self.species.rotors_dict[index]['success'])
+            self.assertEqual(self.species.rotors_dict[index]['scan_path'], '')
 
-        with patch('arc.job.pipe.pipe_run.logger') as mock_logger:
-            with patch('arc.job.trsh.determine_ess_status', return_value=('done', [], '', '')):
-                self.sched.pipe_coordinator.ingest_pipe_results(pipe)
-            warning_calls = [str(c) for c in mock_logger.warning.call_args_list]
-            self.assertTrue(any('no valid rotors_dict' in c for c in warning_calls))
+    def test_deleting_the_species_jobs_abandons_a_running_scan_pipe(self):
+        """A scan still held by a worker when the species' jobs are deleted does not block a new scan of the rotor."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        now = time.time()
+        update_task_state(self.pipe.pipe_root, f'spc_scan_r{self.index}', new_status=TaskState.CLAIMED, claimed_by='w',
+                          claim_token='t', claimed_at=now, lease_expires_at=now + 300)
+        self.assertTrue(self.sched.rotor_scan_owed_to_a_pipe_run(self.species, self.index))
+        self.sched.delete_all_species_jobs('spc')
+        self.assertFalse(self.sched.rotor_scan_owed_to_a_pipe_run(self.species, self.index))
+        del self.sched.pipe_coordinator
+        self.assertFalse(self.sched.rotor_scan_owed_to_a_pipe_run(self.species, self.index))
+        self.sched.pipe_coordinator = self.coordinator
+        new_pipe = self._submit([self.index])
+        self.coordinator.poll_pipes()
+        self.assertEqual(list(self.sched.active_pipes), [new_pipe.pipe_root])
+        self.assertIsNone(self.rotor['success'])
+
+    def test_completed_scan_without_a_converged_output_runs_standalone(self):
+        """A completed scan whose output is missing or did not converge runs again as a standalone job."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out', indices=[0, 1])
+        _complete_task(self.pipe.pipe_root, 'spc_scan_r0')
+        self._complete(1, log=os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'l103_err.out'))
+        with patch.object(self.sched, 'run_job') as mock_run_job:
+            self.coordinator.ingest_pipe_results(self.pipe)
+        calls = [call.kwargs for call in mock_run_job.call_args_list]
+        self.assertEqual([(call['job_type'], call['rotor_index']) for call in calls], [('scan', 0), ('scan', 1)])
+        self.assertEqual([call['xyz'] for call in calls], [self.species.final_xyz] * 2)
+        for index in (0, 1):
+            self.assertIsNone(self.species.rotors_dict[index]['success'])
+            self.assertEqual(self.species.rotors_dict[index]['scan_path'], '')
+
+    def test_exception_in_one_scan_does_not_stop_the_others(self):
+        """A scan that cannot be processed is logged as an error and invalidated, and its sibling is still judged."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        other = next(i for i in self.species.rotors_dict if i != self.index)
+        self.pipe = self._submit([other, self.index])
+        paths = {index: self._complete(index) for index in (other, self.index)}
+        parse = parser.parse_1d_scan_energies_from_specific_angle
+
+        def parse_or_raise(log_file_path, initial_angle):
+            """Raise for the other rotor's log."""
+            if log_file_path == paths[other]:
+                raise ValueError('bad log')
+            return parse(log_file_path=log_file_path, initial_angle=initial_angle)
+
+        with patch('arc.scheduler.parser.parse_1d_scan_energies_from_specific_angle', side_effect=parse_or_raise), \
+                patch('arc.job.pipe.pipe_coordinator.logger') as mock_logger:
+            self.coordinator.ingest_pipe_results(self.pipe)
+        self.assertIn('bad log', mock_logger.error.call_args.args[0])
+        self.assertIs(self.species.rotors_dict[other]['success'], False)
+        self.assertEqual(self.species.rotors_dict[other]['scan_path'], paths[other])
+        self.assertIn('bad log', self.species.rotors_dict[other]['invalidation_reason'])
+        self.assertIs(self.rotor['success'], True)
+
+    def _set_state(self, index, status, lease=300):
+        """Walk the scan task of a rotor to CLAIMED, RUNNING, or a state after it."""
+        task_id, now = f'spc_scan_r{index}', time.time()
+        update_task_state(self.pipe.pipe_root, task_id, new_status=TaskState.CLAIMED, claimed_by='w', claim_token='t',
+                          claimed_at=now - 600, lease_expires_at=now + lease)
+        if status != TaskState.CLAIMED:
+            update_task_state(self.pipe.pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
+        if status not in (TaskState.CLAIMED, TaskState.RUNNING):
+            update_task_state(self.pipe.pipe_root, task_id, new_status=status, ended_at=now)
+
+    def _get_status(self, index):
+        """Get the status on disk of the scan task of a rotor."""
+        return read_task_state(self.pipe.pipe_root, f'spc_scan_r{index}').status
+
+    def _assert_left_for_restart(self, index):
+        """Assert that a rotor has no result, scan path, or invalidation reason."""
+        rotor = self.species.rotors_dict[index]
+        self.assertIsNone(rotor['success'])
+        self.assertEqual((rotor['scan_path'], rotor['invalidation_reason']), ('', ''))
+
+    def test_scan_that_cannot_be_cancelled_is_left_for_a_restart(self):
+        """A scan whose task cannot be cancelled is not run again and its rotor is not invalidated."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        with patch.object(self.sched, 'run_job') as mock_run_job, \
+                patch('arc.job.pipe.pipe_coordinator.update_task_state', side_effect=OSError('quota')), \
+                patch('arc.job.pipe.pipe_coordinator.logger') as mock_logger:
+            self.coordinator.ingest_pipe_results(self.pipe)
+        mock_run_job.assert_not_called()
+        self._assert_left_for_restart(self.index)
+        message = mock_logger.error.call_args.args[0]
+        self.assertIn(f"rotor {self.rotor['pivots']} of spc", message)
+        self.assertIn('quota', message)
+        self.assertIn('A restart will pick it up', message)
+
+    def test_scan_that_completes_before_it_is_cancelled_is_used(self):
+        """A scan that its worker completes between the state read and the cancellation is judged, not run again."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        stale = read_task_state(self.pipe.pipe_root, f'spc_scan_r{self.index}')
+        self._complete(self.index)
+        with patch.object(self.sched, 'run_job') as mock_run_job:
+            self.coordinator._rerun_scan(self.pipe, self.pipe.tasks[0], stale)
+        mock_run_job.assert_not_called()
+        self.assertIs(self.rotor['success'], True)
+
+    def test_scan_with_an_unreadable_state_is_left_for_a_restart(self):
+        """A scan whose task state cannot be read is not run again and its rotor is not invalidated."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        with patch.object(self.sched, 'run_job') as mock_run_job, \
+                patch('arc.job.pipe.pipe_coordinator.read_task_state', side_effect=OSError('stale handle')), \
+                patch('arc.job.pipe.pipe_coordinator.logger') as mock_logger:
+            self.coordinator.ingest_pipe_results(self.pipe)
+        mock_run_job.assert_not_called()
+        self._assert_left_for_restart(self.index)
+        self.assertIn('could not be read', mock_logger.error.call_args.args[0])
+
+    def test_terminally_failed_scan_runs_standalone_once(self):
+        """A terminally failed scan runs again as one standalone job, and a cancelled one does not."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out', indices=[0, 1])
+        self._set_state(0, TaskState.FAILED_TERMINAL)
+        update_task_state(self.pipe.pipe_root, 'spc_scan_r1', new_status=TaskState.CANCELLED, ended_at=time.time())
+        with patch.object(self.sched, 'run_job') as mock_run_job:
+            self.coordinator.poll_pipes()
+            self.coordinator.poll_pipes()
+        self.assertEqual([call.kwargs['rotor_index'] for call in mock_run_job.call_args_list], [0])
+        self.assertEqual(self.sched.active_pipes, dict())
+
+    def test_scans_of_a_run_dropped_after_poll_failures(self):
+        """A dropped run has its finished scan used and its idle scans run again, but not one a worker still holds."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        self.sched.active_pipes.clear()
+        idle, expired, live = [index for index in self.species.rotors_dict if index != self.index][:3]
+        self.pipe = self._submit([self.index, idle, expired, live])
+        self._complete(self.index)
+        self._set_state(expired, TaskState.RUNNING, lease=-300)
+        self._set_state(live, TaskState.RUNNING)
+        with patch.object(self.sched, 'run_job') as mock_run_job, \
+                patch('arc.job.pipe.pipe_run.PipeRun.reconcile', side_effect=OSError('disk')):
+            for _ in range(3):
+                mock_run_job.assert_not_called()
+                self.coordinator.poll_pipes()
+        self.assertEqual(self.sched.active_pipes, dict())
+        self.assertIs(self.rotor['success'], True)
+        self.assertEqual([call.kwargs['rotor_index'] for call in mock_run_job.call_args_list], [idle, expired])
+        self.assertEqual([self._get_status(index) for index in (idle, expired, live)],
+                         ['CANCELLED', 'CANCELLED', 'RUNNING'])
+        self._assert_left_for_restart(live)
+        for index, rotor in self.species.rotors_dict.items():
+            rotor['success'] = None if index == live else True
+        self.assertFalse(self.sched.rotor_scans_pending_on_restart(self.species))
+        update_task_state(self.pipe.pipe_root, f'spc_scan_r{live}', lease_expires_at=time.time() - 1)
+        self.assertTrue(self.sched.rotor_scans_pending_on_restart(self.species))
+
+    def test_abandoned_tasks_are_cancelled_on_disk(self):
+        """Deleting the species' jobs cancels its unfinished scan tasks, so a worker has nothing left to claim."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out', indices=[0, 1, 2])
+        self._set_state(1, TaskState.RUNNING)
+        self._complete(2)
+        self.sched.delete_all_species_jobs('spc')
+        self.assertEqual([self._get_status(index) for index in (0, 1, 2)], ['CANCELLED', 'CANCELLED', 'COMPLETED'])
+        self.assertEqual(claim_task(self.pipe.pipe_root, 'late_worker'), (None, None, None))
+
+    def test_scan_that_cannot_be_started_standalone_is_invalidated(self):
+        """A rotor whose standalone scan could not be started is unsuccessful, with a reason."""
+        for status in (TaskState.FAILED_ESS, TaskState.FAILED_TERMINAL, TaskState.COMPLETED):
+            with self.subTest(status=status):
+                self._set_up_scans('CCC(C)O', 'sBuOH.out')
+                self._set_state(self.index, status)
+                with patch.object(self.sched, 'run_job', side_effect=ValueError('no server')):
+                    self.coordinator.ingest_pipe_results(self.pipe)
+                self.assertIs(self.rotor['success'], False)
+                self.assertIn('could not be started', self.rotor['invalidation_reason'])
+
+    def test_unsubmitted_scans_the_scheduler_never_took_are_invalidated(self):
+        """When handing over an unsubmitted run is given up, its rotors are unsuccessful, with a reason."""
+        self._set_up_scans('CCC(C)O', 'sBuOH.out')
+        self.coordinator._submit_failures[self.pipe.pipe_root] = (8, 0)
+        with patch.object(self.sched, 'run_job', side_effect=ValueError('no server')):
+            self.coordinator.poll_pipes()
+        self.assertEqual(self.sched.active_pipes, dict())
+        self.assertIs(self.rotor['success'], False)
+        self.assertIn('could not be started', self.rotor['invalidation_reason'])
+
+    def test_missing_rotor_is_skipped(self):
+        """A scan whose rotor is not in the species' rotors_dict is skipped with a warning."""
+        for rotors_dict in (dict(), None):
+            with self.subTest(rotors_dict=rotors_dict):
+                self._set_up_scans('CCC(C)O', 'sBuOH.out')
+                self._complete(self.index)
+                self.species.rotors_dict = rotors_dict
+                with patch('arc.job.pipe.pipe_coordinator.logger') as mock_logger:
+                    self.coordinator.ingest_pipe_results(self.pipe)
+                self.assertIn(f'rotor_index={self.index} not found', mock_logger.warning.call_args.args[0])
+                self.assertEqual(self.species.rotors_dict, rotors_dict)
+                self.assertEqual(self.sched.running_jobs['spc'], list())
 
 
 class TestTryPipeRotorScans1d(unittest.TestCase):

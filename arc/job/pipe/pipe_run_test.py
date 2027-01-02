@@ -24,13 +24,13 @@ from arc.job.adapters.mockter import MockAdapter
 from arc.job.pipe import pipe_run as pipe_run_module
 from arc.job.pipe.pipe_state import (TASK_FAMILY_TO_JOB_TYPE, TaskState, TaskStateRecord, PipeRunState, TaskSpec,
                                      get_task_attempt_dir, read_task_state, update_task_state)
+from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import (PipeRun, SCHEDULER_JOB_GONE, build_rotor_scan_1d_tasks, build_species_leaf_task,
                                    is_stale_ts_task, local_cpu_budget, local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
 from arc.testing.qchem_outputs import qchem_chain_failures, qchem_irc_truncations
 from arc.common import ARC_PATH, ARC_TESTING_PATH
 from arc.level import Level
-from arc.output import _parse_scan_constraints
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
 from arc.species.species import TSGuess
@@ -1497,70 +1497,22 @@ class TestIngestQChemOutputs(unittest.TestCase):
         self.assertIsNone(species.conformers[0])
         self.assertIsNone(species.conformer_energies[0])
 
-    def scan(self, lines: list, task_id: str) -> dict:
-        """Ingest the Q-Chem rotor scan output made of ``lines`` and return the rotors_dict."""
+    def scan(self, lines: list, task_id: str) -> str | None:
+        """Stage the Q-Chem rotor scan output made of ``lines`` and return its path if it is found converged."""
         log_path = os.path.join(self.pipe_root, f'{task_id}.out')
         with open(log_path, 'w') as f:
             f.write(''.join(lines))
         spec, state = self.stage('rotor_scan_1d', log_path, task_id, metadata={'rotor_index': 0})
-        species = ARCSpecies(label='H2O', smiles='O')
-        species.rotors_dict = {0: dict()}
-        pipe_run_module._ingest_rotor_scan_1d('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O')
-        return species.rotors_dict
+        pipe = unittest.mock.Mock(pipe_root=self.pipe_root, run_id='run_0')
+        return PipeCoordinator._find_converged_output(pipe, spec, state)
 
     def test_a_qchem_rotor_scan_chain_is_checked_as_a_scan(self):
-        """Test that a chain of constrained optimizations is ingested as a rotor scan only if every job converged."""
+        """Test that the output of a chain of constrained optimizations is used only if every job converged."""
         with open(self.chain) as f:
             complete = f.readlines()
-        self.assertEqual(self.scan(complete, 't_scan_complete')[0]['scan_path'],
-                         os.path.join(self.pipe_root, 't_scan_complete.out'))
+        self.assertEqual(self.scan(complete, 't_scan_complete'), os.path.join(self.pipe_root, 't_scan_complete.out'))
         failed = qchem_chain_failures(self.chain)['with a first job that did not converge']
-        self.assertNotIn('scan_path', self.scan(failed, 't_scan_failed')[0])
-
-
-class TestIngestRotorScan1d(unittest.TestCase):
-    """Test the ingestion of a completed pipe rotor_scan_1d task into the matching rotor."""
-
-    def setUp(self):
-        self.pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_rotor_scan_')
-        self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
-        self.spc = ARCSpecies(label='propane', smiles='CCC')
-        self.spc.rotors_dict = {index: {'pivots': pivots, 'scan_path': '', 'scan_software': ''}
-                                for index, pivots in enumerate([[1, 2], [2, 3]])}
-
-    def ingest(self, terminated_normally=True):
-        """Ingest a task of rotor 1 with an ORCA scan log that echoes two constraints, and return the log path."""
-        spec = _make_spec('propane_scan_r1', label='propane', smiles='CCC', task_family='rotor_scan_1d', engine='orca')
-        spec.ingestion_metadata = {'rotor_index': 1}
-        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
-        attempt_dir = get_task_attempt_dir(self.pipe_root, spec.task_id, state.attempt_index)
-        os.makedirs(attempt_dir)
-        scan_path = os.path.join(attempt_dir, 'input.log')
-        with open(scan_path, 'w') as f:
-            f.write('| 27> %geom\n| 28> Constraints\n| 29> { B 0 1 C }\n| 30> { B 3 1 C }\n| 31> end\n'
-                    '| 32> Scan\n| 33> D 1 3 4 5 = -62.4, 297.6, 46\n| 34> end\n| 35> end\n')
-            if terminated_normally:
-                f.write('                             ****ORCA TERMINATED NORMALLY****\n')
-        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
-            json.dump({'canonical_output_path': scan_path}, f)
-        pipe_run_module.ingest_completed_task('run_0', self.pipe_root, spec, state, {'propane': self.spc}, dict())
-        return scan_path
-
-    def test_the_scan_software_is_recorded(self):
-        """Test that the engine is recorded with the scan path, so that the constraints of the log can be read"""
-        scan_path = self.ingest()
-        rotor = self.spc.rotors_dict[1]
-        self.assertEqual(rotor['scan_path'], scan_path)
-        self.assertEqual(rotor['scan_software'], 'orca')
-        constraints = _parse_scan_constraints(rotor, self.pipe_root)
-        self.assertEqual([(constraint['coordinate_type'], constraint['atom_indices']) for constraint in constraints],
-                         [('distance', [0, 1]), ('distance', [3, 1])])
-        self.assertEqual(self.spc.rotors_dict[0], {'pivots': [1, 2], 'scan_path': '', 'scan_software': ''})
-
-    def test_nothing_is_recorded_for_an_unconverged_scan(self):
-        """Test that neither the scan path nor the software is recorded if the scan did not converge"""
-        self.ingest(terminated_normally=False)
-        self.assertEqual(self.spc.rotors_dict[1], {'pivots': [2, 3], 'scan_path': '', 'scan_software': ''})
+        self.assertIsNone(self.scan(failed, 't_scan_failed'))
 
 
 class TestBuildRotorScan1dTasks(unittest.TestCase):
@@ -1578,6 +1530,11 @@ class TestBuildRotorScan1dTasks(unittest.TestCase):
         self.assertEqual([t.task_id for t in tasks], ['propane_scan_r0', 'propane_scan_r1'])
         self.assertTrue(all(t.task_family == 'rotor_scan_1d' and t.engine == 'ase' for t in tasks))
         self.assertEqual([t.input_payload['rotor_index'] for t in tasks], [0, 1])
+
+    def test_starting_geometry_carried_into_payload(self):
+        self.spc.final_xyz = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.1234567891),)}
+        tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0], self.level_dict, 'ase', 4096)
+        self.assertEqual(tasks[0].input_payload['xyz'], self.spc.final_xyz)
 
     def test_scan_res_carried_into_payload_when_given(self):
         tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0, 1], self.level_dict, 'ase', 4096,

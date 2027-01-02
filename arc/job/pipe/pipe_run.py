@@ -744,7 +744,8 @@ def ingest_completed_task(pipe_run_id: str, pipe_root: str, spec: TaskSpec,
     Ingest a single completed task, dispatched by ``task_family``.
 
     Called from ``Scheduler.ingest_pipe_results()`` for each completed task.
-    Mutates ``species_dict`` and ``output`` in place.
+    Mutates ``species_dict`` and ``output`` in place. A ``rotor_scan_1d`` task is not ingested here:
+    ``PipeCoordinator`` hands it to ``Scheduler.check_scan_job()``.
     """
     label = spec.owner_key
     if not label:
@@ -777,8 +778,6 @@ def ingest_completed_task(pipe_run_id: str, pipe_root: str, spec: TaskSpec,
         _ingest_species_freq(pipe_run_id, pipe_root, spec, state, species_dict, label, output)
     elif spec.task_family == 'irc':
         _ingest_irc(pipe_run_id, pipe_root, spec, state, species_dict, label, output)
-    elif spec.task_family == 'rotor_scan_1d':
-        _ingest_rotor_scan_1d(pipe_run_id, pipe_root, spec, state, species_dict, label)
 
 
 def _task_level(spec) -> Level | None:
@@ -991,41 +990,6 @@ def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
         set_recorded_irc_level(output[label].setdefault('levels', dict()), _task_level(spec), len(irc_paths))
         set_recorded_irc_log_level(output[label]['paths'], _task_level(spec))
         append_irc_log_entry(output[label]['paths'], 'irc_input_options', task_input_options(attempt_dir, label))
-
-
-def _ingest_rotor_scan_1d(run_id, pipe_root, spec, state, species_dict, label):
-    if label not in species_dict:
-        logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
-                       f'species "{label}" not in species_dict, skipping.')
-        return
-    attempt_dir = get_task_attempt_dir(pipe_root, spec.task_id, state.attempt_index)
-    try:
-        output_file = find_output_file(attempt_dir, spec.engine, spec.task_id)
-    except Exception as e:
-        logger.error(f'Pipe run {run_id}, task {spec.task_id}: '
-                     f'output lookup failed: {type(e).__name__}: {e}')
-        return
-    if output_file is None:
-        return
-    if not check_ess_convergence(run_id, spec, output_file, label):
-        return
-    meta = spec.ingestion_metadata or {}
-    rotor_index = meta.get('rotor_index')
-    if rotor_index is None:
-        logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
-                       f'missing rotor_index in ingestion_metadata for species "{label}", skipping.')
-        return
-    species = species_dict[label]
-    if not hasattr(species, 'rotors_dict') or not isinstance(species.rotors_dict, dict):
-        logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
-                       f'species "{label}" has no valid rotors_dict, skipping rotor_index={rotor_index}.')
-        return
-    if rotor_index not in species.rotors_dict:
-        logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
-                       f'rotor_index={rotor_index} not found in rotors_dict for species "{label}", skipping.')
-        return
-    species.rotors_dict[rotor_index]['scan_path'] = output_file
-    species.rotors_dict[rotor_index]['scan_software'] = spec.engine
 
 # ===========================================================================
 # Routing helpers
@@ -1289,6 +1253,7 @@ def build_rotor_scan_1d_tasks(species, label: str, rotor_indices: list[int],
     ``rotor_scan_resolution`` the worker node's settings happen to hold. When ``scan_res`` is
     ``None`` the payload omits it and the worker falls back to its own settings default.
     The ``constraints`` are applied to all of the scans, and are omitted from the payload if there are none.
+    The payload's ``xyz`` is the species geometry at staging time, from which the scan starts.
     """
     cores = default_job_settings.get('job_cpu_cores', 8)
     species_dict_payload = species.as_dict()
@@ -1300,6 +1265,7 @@ def build_rotor_scan_1d_tasks(species, label: str, rotor_indices: list[int],
             torsions = [torsions]
         input_payload = {
             'species_dicts': [species_dict_payload],
+            'xyz': species.get_xyz(generate=False),
             'torsions': torsions,
             'rotor_index': ri,
         }

@@ -1163,10 +1163,11 @@ class TestStaleTsTasks(unittest.TestCase):
     def test_current_guess_tasks_are_still_ingested_and_ejected(self):
         pipe = self._run([TaskState.COMPLETED, TaskState.FAILED_ESS])
         with patch('arc.job.pipe.pipe_coordinator.ingest_completed_task') as ingest, \
+                patch.object(self.coord, '_finalize_species_leaf_task'), \
                 patch.object(self.coord, '_eject_to_scheduler') as eject:
             self.coord.ingest_pipe_results(pipe)
         self.assertEqual(ingest.call_count, 1)
-        self.assertEqual(eject.call_count, 1)
+        self.assertEqual([c.args[1].task_id for c in eject.call_args_list], ['ts_FAILED_ESS'])
 
     def test_unstamped_task_is_ingested_after_a_switch(self):
         pipe = self.coord.submit_pipe_run('run_unstamped', [self._scan('legacy', stamp=None)])

@@ -1213,6 +1213,7 @@ class Scheduler(object):
         staging directory. Only a CLAIMED or RUNNING task whose lease has not expired counts. A pending,
         orphaned, terminal, or unreadable task does not, since no session will ingest its results.
         A task stamped with a TS guess other than the species' current one does not either.
+        Neither does a task cancelled since its geometry was replaced.
 
         Args:
             species (ARCSpecies): The species being restarted.
@@ -7699,6 +7700,7 @@ class Scheduler(object):
         running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
         ID, which may still run there, and the job is dropped anyway.
         A stranded job that was never submitted has nothing to delete on a server.
+        Rotor scans of the species that run in pipe mode are abandoned, so their results are not used.
 
         Args:
             label (str): The species label.
@@ -7742,6 +7744,9 @@ class Scheduler(object):
         self._pending_pipe_freq.discard(label)
         self._pending_pipe_irc.discard((label, 'forward'))
         self._pending_pipe_irc.discard((label, 'reverse'))
+        pipe_coordinator = getattr(self, 'pipe_coordinator', None)
+        if pipe_coordinator is not None:
+            pipe_coordinator.abandon_rotor_scans(label)
         # Clean up any IRC species spawned from this TS.
         if label in self.species_dict and self.species_dict[label].is_ts:
             irc_labels_str = self.species_dict[label].irc_label
