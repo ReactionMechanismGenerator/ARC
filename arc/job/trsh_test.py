@@ -49,7 +49,10 @@ class TestTrsh(unittest.TestCase):
         }
 
     def test_determine_ess_status(self):
-        """Test the determine_ess_status() function"""
+        """
+        Test the determine_ess_status() function.
+        In the Orca NEB log, a SOSCF header and a single-token separator line precede the first SCF iteration energy.
+        """
 
         # Gaussian
 
@@ -206,6 +209,15 @@ class TestTrsh(unittest.TestCase):
         path = os.path.join(self.base_path["orca"], "orca_successful_sp_scf.log")
         status, keywords, error, line = trsh.determine_ess_status(
             output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "done")
+        self.assertEqual(keywords, list())
+        self.assertEqual(error, "")
+        self.assertEqual(line, "")
+
+        path = os.path.join(ARC_TESTING_PATH, "neb", "neb_res.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="tsg", software="orca"
         )
         self.assertEqual(status, "done")
         self.assertEqual(keywords, list())
@@ -378,6 +390,33 @@ class TestTrsh(unittest.TestCase):
         )
         self.assertEqual(error, expected_error_msg)
         self.assertIn("This wavefunction IS NOT FULLY CONVERGED!", line)
+
+    def test_determine_ess_status_orca_scf_energies_unavailable(self):
+        """
+        Test that determine_ess_status() reports 'done' for a normally terminated Orca job whose SCF
+        block cannot be mined for the initial/final energy pair used by the divergence heuristic.
+
+        The heuristic needs BOTH energies; whenever either is missing there is nothing to compare and
+        a normally terminated job must simply be reported as done (never raise).
+
+        Both fixtures are the start of a real Orca NEB output (arc/testing/neb/neb_res.out), cut inside the
+        first SCF block and followed by Orca's normal termination lines:
+
+        - neb_scf_no_iteration_line.out keeps the incremental-Fock marker, the SOSCF header and the
+          column header but no numeric iteration row, so the forward scan reaches the end of the file
+          without assigning an initial energy.
+        - neb_scf_no_total_energy.out keeps a parseable iteration row but stops before the
+          'TOTAL SCF ENERGY' block, so the initial energy is assigned while the final one is not.
+        """
+        for file_name in ('neb_scf_no_iteration_line.out', 'neb_scf_no_total_energy.out'):
+            path = os.path.join(ARC_TESTING_PATH, 'neb', file_name)
+            status, keywords, error, line = trsh.determine_ess_status(
+                output_path=path, species_label="test", job_type="sp", software="orca"
+            )
+            self.assertEqual(status, "done", msg=f'for {file_name}')
+            self.assertEqual(keywords, list(), msg=f'for {file_name}')
+            self.assertEqual(error, "", msg=f'for {file_name}')
+            self.assertEqual(line, "", msg=f'for {file_name}')
 
     def test_trsh_ess_job(self):
         """Test the trsh_ess_job() function"""
