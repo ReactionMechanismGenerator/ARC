@@ -12622,6 +12622,30 @@ class TestScanSoftwareStamp(unittest.TestCase):
             # find_internal_rotors()'s output.
         }
 
+    def test_check_scan_job_says_that_the_conformer_was_not_changed(self):
+        """The rotor and its plot say that no geometry was taken from a scan with 35 energies and 36 geometries."""
+        from arc.scheduler import Scheduler
+
+        rotor = self._rotor()
+        spc = MagicMock(rotors_dict={0: rotor}, final_xyz=None, preserve_param_in_scan=None, is_ts=False)
+        sched = MagicMock(species_dict={'spc': spc}, project_directory='/fake/project')
+        job = MagicMock(job_status=[None, {'status': 'done', 'error': None}], rotor_index=0, job_adapter='gaussian',
+                        torsions=[[5, 2, 3, 15]], is_ts=False, species_label='spc',
+                        local_path_to_output_file=os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'OOC1CCOCO1.out'))
+        energies = [10.0 + 0.1 * abs(i - 18) for i in range(35)]
+        energies[18], energies[-1] = 7.6, energies[0]
+        with patch('arc.scheduler.parser.parse_1d_scan_energies_from_specific_angle',
+                   return_value=(energies, list(range(35)))), \
+             patch('arc.scheduler.calculate_dihedral_angle', return_value=0.0), \
+             patch('arc.scheduler.plotter.plot_1d_rotor_scan') as plot:
+            Scheduler.check_scan_job(sched, label='spc', job=job)
+
+        self.assertIs(rotor['success'], False)
+        sched.troubleshoot_scan_job.assert_not_called()
+        for text in (rotor['invalidation_reason'], plot.call_args.kwargs['comment']):
+            self.assertIn('The conformer was not changed, since the scan has 35 energies but 36 geometries.', text)
+            self.assertNotIn('searching', text)
+
     def test_end_job_stamps_scan_software_for_a_finished_scan(self):
         from arc.scheduler import Scheduler
 

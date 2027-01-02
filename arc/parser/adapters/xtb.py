@@ -22,6 +22,40 @@ LOST_IMAGINARY_MODE_LIMIT = -20.0
 LINEAR_GEOMETRY_TOLERANCE = 1e-3
 
 
+def _read_scan_points(lines: list[str]) -> tuple[list[tuple[float, dict]], int]:
+    """
+    Read the points of an xTB scan log file, each as the energy and the geometry of one structure.
+    A structure is the number of its atoms, a line with its energy, and one line per atom. A structure without all of
+    these, e.g., the last one of a file that was cut, is not a point. xTB writes the starting point twice, so a
+    structure that repeats the energy of the point before is left out as well.
+
+    Args:
+        lines (list[str]): The lines of the scan log file.
+
+    Returns:
+        tuple[list[tuple[float, dict]], int]: The energy in kJ/mol and the Cartesian coordinates of each point, and the
+                                              number of incomplete structures.
+    """
+    points, incomplete = list(), 0
+    starts = [i for i, line in enumerate(lines) if line.strip().isdigit()]
+    for start in starts:
+        n_atoms = int(lines[start])
+        words = lines[start + 1].lower().split() if start + 1 < len(lines) else list()
+        atoms = [line.split()[:4] for line in lines[start + 2:start + 2 + n_atoms]]
+        try:
+            energy = float(words[words.index('energy:') + 1]) * 2625.49962
+            if len(atoms) != n_atoms:
+                raise ValueError
+            xyz = str_to_xyz('\n'.join(f'{symbol.capitalize()} {float(x)} {float(y)} {float(z)}'
+                                       for symbol, x, y, z in atoms))
+        except (ValueError, IndexError):
+            incomplete += 1
+            continue
+        if not points or not math.isclose(energy, points[-1][0], abs_tol=1e-7):
+            points.append((energy, xyz))
+    return points, incomplete
+
+
 class XTBParser(ESSAdapter, ABC):
     """
     A class for parsing xTB log files.
@@ -475,30 +509,14 @@ class XTBParser(ESSAdapter, ABC):
             logger.warning(f'xTB scan log file {scan_path} not found.')
             return None, None
 
-        lines = _get_lines_from_file(scan_path)
-        energies = []
-
-        for line in lines:
-            if 'energy:' in line.lower():
-                try:
-                    parts = line.lower().split()
-                    idx = parts.index('energy:')
-                    energy = float(parts[idx + 1])
-                    energies.append(energy * 2625.49962)  # Convert Hartree to kJ/mol
-                except (ValueError, IndexError):
-                    continue
-
-        if not energies:
+        points, incomplete = _read_scan_points(_get_lines_from_file(scan_path))
+        if incomplete:
+            logger.warning(f'Left out {incomplete} incomplete structure(s) of the xTB scan log file {scan_path}.')
+        if not points:
             logger.warning(f'No energies found in xTB scan log file {scan_path}.')
             return None, None
 
-        # Remove duplicate energies due to format (if any)
-        deduped = []
-        for i, e in enumerate(energies):
-            if i == 0 or not math.isclose(e, energies[i - 1], abs_tol=1e-7):
-                deduped.append(e)
-
-        energies = deduped
+        energies = [energy for energy, _ in points]
         min_e = min(energies)
         rel_energies = [e - min_e for e in energies]
 
@@ -519,6 +537,7 @@ class XTBParser(ESSAdapter, ABC):
     def parse_1d_scan_coords(self) -> list[dict[str, tuple]] | None:
         """
         Parse the 1D torsion scan coordinates from an xTB scan log file.
+        The points are those of :meth:`parse_1d_scan_energies`, so both lists have one entry per point.
 
         Returns: list[dict[str, tuple]] | None
             The Cartesian coordinates for each scan point.
@@ -527,57 +546,7 @@ class XTBParser(ESSAdapter, ABC):
         if not os.path.isfile(scan_path):
             return None
 
-        lines = _get_lines_from_file(scan_path)
-        traj = list()
-        xyz_str = ''
-        in_structure = False
-        atom_count = 0
-        atoms_parsed = 0
-
-        for line in lines:
-            stripped = line.strip()
-
-            # Start of new structure
-            if stripped.isdigit():
-                if xyz_str:
-                    traj.append(str_to_xyz(xyz_str))
-                    xyz_str = ''
-                atom_count = int(stripped)
-                atoms_parsed = 0
-                in_structure = True
-                continue
-
-            # Skip comment/energy lines
-            if in_structure and 'energy:' in stripped.lower():
-                continue
-
-            # Parse atom lines
-            if in_structure and atoms_parsed < atom_count:
-                parts = line.split()
-                if len(parts) >= 4:
-                    try:
-                        # Format: <element> <x> <y> <z>
-                        element = parts[0]
-                        # Capitalize properly: e.g., 'c' → 'C', 'cl' → 'Cl'
-                        symbol = element.capitalize() if len(element) == 1 else element[0].upper() + element[1:].lower()
-                        x, y, z = parts[1:4]
-                        xyz_str += f"{symbol} {x} {y} {z}\n"
-                        atoms_parsed += 1
-                    except (IndexError, ValueError):
-                        continue
-
-            # Finalize structure after last atom
-            if in_structure and atoms_parsed >= atom_count:
-                if xyz_str:
-                    traj.append(str_to_xyz(xyz_str))
-                    xyz_str = ''
-                in_structure = False
-
-        # Handle last structure in file
-        if xyz_str:
-            traj.append(str_to_xyz(xyz_str))
-
-        return traj if traj else None
+        return [xyz for _, xyz in _read_scan_points(_get_lines_from_file(scan_path))[0]] or None
 
     def parse_irc_traj(self) -> list[dict[str, tuple]] | None:
         """

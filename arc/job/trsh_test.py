@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.job.trsh module
 """
 
+import logging
 import numpy as np
 import os
 import re
@@ -19,8 +20,10 @@ from arc.exceptions import TrshError
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.level import Level
-from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
+from arc.parser.parser import (parse_1d_scan_coords, parse_1d_scan_energies, parse_geometry,
+                               parse_normal_mode_displacement)
 from arc.species import ARCSpecies
+from arc.species.vectors import calculate_dihedral_angle
 
 supported_ess = settings["supported_ess"]
 
@@ -1073,6 +1076,53 @@ class TestTrsh(unittest.TestCase):
                           (-3.635246, -0.06902, -0.477369), (-2.971297, 0.353777, 1.121854),
                           (-2.692729, 1.430409, -0.273456), (3.12969, 0.581231, -0.659714))}
         self.assertEqual(actions, {'change conformer': xyz})
+
+    def check_scan_with_lowest_point(self, name, index, n_points, internal_coordinates):
+        """Run the quality check on a scan file with made energies whose lowest point is ``index``."""
+        energies = [10.0 + 0.1 * abs(i - index) for i in range(n_points)]
+        energies[index], energies[-1] = 7.6, energies[0]
+        log_file = os.path.join(ARC_TESTING_PATH, 'rotor_scans', name)
+        conformers = trsh.parse_scan_conformers(log_file) if internal_coordinates else None
+        with patch('arc.job.trsh.parse_scan_conformers', return_value=conformers), \
+                self.assertLogs('arc', level='INFO') as captured:
+            invalidate, reason, message, actions = trsh.scan_quality_check(label='spc', pivots=[3, 4],
+                                                                           energies=energies, log_file=log_file)
+        self.assertTrue(invalidate)
+        errors = [record.getMessage() for record in captured.records if record.levelno == logging.ERROR]
+        return actions, errors, reason, message
+
+    def test_a_scan_gives_the_geometry_of_its_lowest_point(self):
+        """The new conformer is the lowest point of a scan that ends points on negligible forces or repeats one."""
+        xtb = os.path.join('xtb_1', 'output.out')
+        for name, n_points, torsion, angle, internal_coordinates in (('OOC1CCOCO1.out', 36, [6, 3, 4, 16], 190, True),
+                                                                     ('OOC1CCOCO1.out', 36, [6, 3, 4, 16], 190, False),
+                                                                     (xtb, 44, [5, 1, 2, 3], 149.8, False)):
+            with self.subTest(name=name, internal_coordinates=internal_coordinates):
+                actions, errors, reason, message = self.check_scan_with_lowest_point(name, 18, n_points,
+                                                                                     internal_coordinates)
+                xyzs = parse_1d_scan_coords(os.path.join(ARC_TESTING_PATH, 'rotor_scans', name))
+                first, lowest = (calculate_dihedral_angle(coords=xyz, torsion=torsion, index=1)
+                                 for xyz in (xyzs[0], actions['change conformer']))
+                self.assertAlmostEqual((lowest - first) % 360, angle, delta=0.5)
+                self.assertEqual(errors, list())
+                self.assertEqual(reason, 'Another conformer for spc exists which is 4.20 kJ/mol lower.')
+                self.assertTrue(message.endswith('searching for a better conformation...'))
+
+    def test_a_scan_with_a_missing_geometry_changes_no_conformer(self):
+        """If a scan has not one geometry for each energy, no geometry is taken, and the error, the reason of the rotor
+        and the message for its plot say so."""
+        for name, n_energies, n_geometries, internal_coordinates in (('OOC1CCOCO1.out', 35, 36, True),
+                                                                     ('OOC1CCOCO1.out', 35, 36, False),
+                                                                     ('H2O2_reverse_scan.out', 37, 0, False)):
+            with self.subTest(name=name, internal_coordinates=internal_coordinates):
+                actions, errors, reason, message = self.check_scan_with_lowest_point(name, 18, n_energies,
+                                                                                     internal_coordinates)
+                self.assertEqual(actions, dict())
+                self.assertEqual(len(errors), 1)
+                for text in (errors[0], reason, message):
+                    self.assertIn(f'The conformer was not changed, since the scan has {n_energies} energies but '
+                                  f'{n_geometries} geometries.', text)
+                    self.assertNotIn('searching', text)
 
     def test_trsh_scan_job(self):
         """Test troubleshooting problematic 1D rotor scan"""

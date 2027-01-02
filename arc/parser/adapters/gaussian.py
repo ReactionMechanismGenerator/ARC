@@ -45,6 +45,20 @@ def _find_force_constants_header(lines: list[str]) -> int | None:
     return None
 
 
+def _ends_scan_point(line: str) -> bool:
+    """
+    Whether a line of a relaxed scan says that the optimization of a scan point converged. Gaussian writes
+    "Optimization completed." or "Optimization completed on the basis of negligible forces."
+
+    Args:
+        line (str): A line of the log file.
+
+    Returns:
+        bool: Whether a scan point ends here.
+    """
+    return 'Optimization completed' in line
+
+
 def _read_irc_geometry_table(lines: list[str],
                              start: int,
                              x_column: int = 2,
@@ -727,7 +741,7 @@ class GaussianParser(ESSAdapter, ABC):
                         energy = None
                     if rigid_scan and energy is not None:
                         vlist.append(energy)
-                if 'Optimization completed' in line and energy is not None:
+                if _ends_scan_point(line) and energy is not None:
                     vlist.append(energy)
                 if 'Optimization stopped' in line and energy is not None:
                     non_optimized.append(len(vlist))
@@ -814,6 +828,7 @@ class GaussianParser(ESSAdapter, ABC):
     def parse_1d_scan_coords(self) -> list[dict[str, tuple]] | None:
         """
         Parse the 1D torsion scan coordinates from an ESS log file.
+        The points are those of :meth:`parse_1d_scan_energies`, so both lists have one entry per point.
 
         Returns: list[dict[str, tuple]]
             The Cartesian coordinates for each scan point.
@@ -822,6 +837,7 @@ class GaussianParser(ESSAdapter, ABC):
         lines = _get_lines_from_file(self.log_file_path)
         traj = []
         energy = None
+        opt_freq = any(' Freq' in line and ' Geom=' in line for line in lines)
         i = 0
 
         while i < len(lines):
@@ -831,9 +847,9 @@ class GaussianParser(ESSAdapter, ABC):
                 try:
                     energy = float(line.split()[4])
                 except (IndexError, ValueError):
-                    pass
+                    energy = None
 
-            if 'Optimization completed.' in line:
+            if _ends_scan_point(line) and energy is not None:
                 # Find the last geometry block before this point
                 back = i
                 orientation_index = None
@@ -867,6 +883,8 @@ class GaussianParser(ESSAdapter, ABC):
 
             i += 1
 
+        if opt_freq:
+            traj = traj[:-1]
         return traj if traj else None
 
     def parse_irc_traj(self) -> list[dict[str, tuple]] | None:
