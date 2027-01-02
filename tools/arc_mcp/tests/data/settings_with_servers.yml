@@ -1,0 +1,22 @@
+# A settings fixture shaped like arc/settings/settings.py, holding server secrets that must never
+# appear in a capabilities reply. All values are synthetic.
+servers:
+  cluster_a:
+    cluster_soft: Slurm
+    address: secret-host.example.org
+    un: secret_user_name
+    key: /secret/keys/id_secret_rsa
+    path: /secret/storage
+  local:
+    cluster_soft: local
+    un: another_secret_user
+global_ess_settings:
+  gaussian: [local, cluster_a]
+  orca: local
+  molpro: cluster_a
+supported_ess: [gaussian, orca, molpro, xtb]
+default_levels_of_theory:
+  conformer: wb97xd/def2svp
+  opt: wb97xd/def2tzvp
+  sp: ccsd(t)-f12/cc-pvtz-f12
+  orbitals: {method: wb97x-d3, basis: def2tzvp}

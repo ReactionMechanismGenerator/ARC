@@ -1,0 +1,53 @@
+name: ARC MCP server
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+jobs:
+  arc-mcp-tests:
+    name: Optional MCP server (tools/arc_mcp) tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+
+    steps:
+      - name: Checkout ARC
+        uses: actions/checkout@v6
+        with:
+          path: ARC
+
+      - name: Set up micromamba (arc_env)
+        uses: mamba-org/setup-micromamba@v3.1.0
+        with:
+          environment-name: arc_env
+          environment-file: ARC/environment.yml
+          cache-environment: true
+          cache-downloads: true
+          generate-run-shell: true
+
+      - name: Export ARC paths
+        shell: micromamba-shell {0}
+        working-directory: ARC
+        run: |
+          echo "PYTHONPATH=$PYTHONPATH:$PWD" >> "$GITHUB_ENV"
+
+      - name: Compile ARC molecule
+        shell: micromamba-shell {0}
+        working-directory: ARC
+        run: make compile
+
+      - name: Install the optional MCP server package
+        shell: micromamba-shell {0}
+        working-directory: ARC
+        run: python -m pip install -e tools/arc_mcp
+
+      - name: Run the MCP server tests
+        shell: micromamba-shell {0}
+        working-directory: ARC/tools/arc_mcp
+        run: |
+          export HOME="$(mktemp -d)"
+          python -m pytest tests -q -p no:cacheprovider
