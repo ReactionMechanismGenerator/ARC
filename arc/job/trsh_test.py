@@ -21,6 +21,8 @@ from arc.job.adapters.gaussian import GaussianAdapter
 from arc.level import Level
 from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
 from arc.species import ARCSpecies
+from arc.species.conformers import determine_smallest_atom_index_in_scan
+from arc.species.vectors import calculate_dihedral_angle
 
 supported_ess = settings["supported_ess"]
 
@@ -1073,6 +1075,251 @@ class TestTrsh(unittest.TestCase):
                           (-3.635246, -0.06902, -0.477369), (-2.971297, 0.353777, 1.121854),
                           (-2.692729, 1.430409, -0.273456), (3.12969, 0.581231, -0.659714))}
         self.assertEqual(actions, {'change conformer': xyz})
+
+    @staticmethod
+    def _hooh_xyz(oo: float = 1.45, phi: float = 115.0) -> dict:
+        """
+        Build an HOOH xyz with a given O-O distance and H-O-O-H dihedral angle.
+
+        Args:
+            oo (float, optional): The O-O distance in Angstroms.
+            phi (float, optional): The H-O-O-H dihedral angle in degrees.
+
+        Returns:
+            dict: The xyz dict.
+        """
+        rad = np.radians(phi)
+        return {'symbols': ('O', 'O', 'H', 'H'),
+                'isotopes': (16, 16, 1, 1),
+                'coords': ((0.0, 0.0, 0.0),
+                           (oo, 0.0, 0.0),
+                           (-0.3, 0.92, 0.0),
+                           (oo + 0.3, 0.92 * np.cos(rad), 0.92 * np.sin(rad)))}
+
+    def _run_preserved_scan_check(self, trajectory: list | None) -> tuple:
+        """
+        Run scan_quality_check on a smooth HOOH scan, preserving the O-O bond.
+
+        Args:
+            trajectory (list): The xyz dicts along the scan, or ``None``. Its first frame is the original geometry.
+
+        Returns:
+            tuple: The output of scan_quality_check.
+        """
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        original_xyz = trajectory[0] if trajectory else self._hooh_xyz()
+        species = ARCSpecies(label='HOOH', xyz=original_xyz)
+        return trsh.scan_quality_check(label='HOOH',
+                                       pivots=[1, 2],
+                                       energies=energies,
+                                       species=species,
+                                       preserve_params=[[1, 2]],
+                                       trajectory=trajectory,
+                                       original_xyz=original_xyz)
+
+    def test_scan_quality_check_preserved_bond_kept(self):
+        """A scan that keeps the preserved bond and dihedral is valid"""
+        trajectory = [self._hooh_xyz(oo=oo) for oo in (1.45, 1.47, 1.50, 1.46)]
+        invalidate, reason, _, _ = self._run_preserved_scan_check(trajectory)
+        self.assertFalse(invalidate, reason)
+
+    def test_scan_quality_check_preserved_bond_broken(self):
+        """A scan that stretches the preserved bond by 20% per frame is invalid"""
+        trajectory = [self._hooh_xyz(oo=1.45 * 1.2 ** i) for i in range(4)]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('bond', reason)
+        self.assertIn('[[1, 2]]', message)
+
+    def test_scan_quality_check_preserved_dihedral_kept(self):
+        """A scan that moves the preserved dihedral by less than 30 degrees is valid, including across 0/360"""
+        trajectory = [self._hooh_xyz(phi=phi) for phi in (355.0, 5.0, 15.0, 0.0)]
+        invalidate, reason, _, _ = self._run_preserved_scan_check(trajectory)
+        self.assertFalse(invalidate, reason)
+
+    def test_scan_quality_check_preserved_dihedral_rotated(self):
+        """A scan that rotates the preserved dihedral past 30 degrees is invalid"""
+        trajectory = [self._hooh_xyz(phi=phi) for phi in (115.0, 125.0, 175.0)]
+        invalidate, reason, _, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral', reason)
+
+    def test_scan_quality_check_preserved_bond_drift(self):
+        """A scan that stretches the preserved bond by 4% per frame is invalid once it is 10% from the original"""
+        trajectory = [self._hooh_xyz(oo=1.45 * 1.04 ** i) for i in range(5)]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('bond', reason)
+        self.assertIn('[[1, 2]]', message)
+        self.assertIn('In trajectory 3,', message)
+
+    def test_scan_quality_check_preserved_dihedral_drift(self):
+        """A scan that turns the preserved dihedral by 11 degrees per frame is invalid once it is 30 degrees away"""
+        trajectory = [self._hooh_xyz(phi=115.0 + 11.0 * i) for i in range(5)]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral', reason)
+        self.assertIn('In trajectory 3,', message)
+
+    def test_scan_quality_check_preserved_ring_torsion(self):
+        """A preserved ring bond whose smallest-index neighbours coincide still gets its dihedral checked"""
+        xyz = {'symbols': ('C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
+               'isotopes': (12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1),
+               'coords': ((1.00041121, 0.78421290, -0.10991244), (1.05162639, -0.71911817, -0.06960664),
+                          (-0.12379823, 0.00983605, 0.52418368), (-1.45887307, -0.05332953, -0.13536640),
+                          (0.82994953, 1.26011571, -1.06894125), (1.66981279, 1.33269910, 0.54320108),
+                          (1.75558768, -1.18506621, 0.61070491), (0.91567385, -1.25615666, -1.00147765),
+                          (-0.20890457, 0.03591062, 1.60486391), (-1.37874094, -0.07986939, -1.22710596),
+                          (-2.05653786, 0.82084399, 0.14098884), (-1.99620679, -0.95007839, 0.18846793))}
+        species = ARCSpecies(label='methylcyclopropane', xyz=xyz)
+        mol = species.mol
+        self.assertEqual(determine_smallest_atom_index_in_scan(atom1=mol.atoms[0], atom2=mol.atoms[2], mol=mol), 2)
+        self.assertEqual(determine_smallest_atom_index_in_scan(atom1=mol.atoms[2], atom2=mol.atoms[0], mol=mol), 2)
+        coords = np.array(xyz['coords'])
+        axis = (coords[0] - coords[2]) / np.linalg.norm(coords[0] - coords[2])
+        trajectory = list()
+        for angle in (0.0, 20.0, 40.0):
+            rad = np.radians(angle)
+            new_coords = coords.copy()
+            for i in (3, 9, 10, 11):
+                v = coords[i] - coords[2]
+                v = v * np.cos(rad) + np.cross(axis, v) * np.sin(rad) + axis * np.dot(axis, v) * (1 - np.cos(rad))
+                new_coords[i] = coords[2] + v
+            trajectory.append({'symbols': xyz['symbols'], 'isotopes': xyz['isotopes'],
+                               'coords': tuple(tuple(c) for c in new_coords)})
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        invalidate, reason, message, actions = trsh.scan_quality_check(label='methylcyclopropane',
+                                                                       pivots=[3, 4],
+                                                                       energies=energies,
+                                                                       species=species,
+                                                                       preserve_params=[[1, 3]],
+                                                                       trajectory=trajectory,
+                                                                       original_xyz=xyz)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral angle [2, 1, 3, 4]', reason)
+        self.assertIn('In trajectory 2,', message)
+
+    def test_scan_quality_check_preserved_ring_no_torsion(self):
+        """A preserved pair with no four distinct atoms around it falls back to checking only its distance"""
+        xyz = {'symbols': ('O', 'O', 'O'), 'isotopes': (16, 16, 16),
+               'coords': ((-0.514478, -0.655800, 0.0), (-0.310701, 0.773451, 0.0), (0.825179, -0.117651, 0.0))}
+        species = ARCSpecies(label='cyclic_O3', smiles='O1OO1', xyz=xyz)
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        with self.assertLogs('arc', level='WARNING') as logs:
+            invalidate, reason, _, _ = trsh.scan_quality_check(label='cyclic_O3',
+                                                               pivots=[1, 2],
+                                                               energies=energies,
+                                                               species=species,
+                                                               preserve_params=[[1, 2]],
+                                                               trajectory=[xyz, xyz],
+                                                               original_xyz=xyz)
+        self.assertFalse(invalidate, reason)
+        self.assertTrue(any('Cannot define a dihedral angle around the preserved atoms [1, 2]' in line
+                            for line in logs.output))
+
+    @staticmethod
+    def _abstraction_ts_xyz(phi: float = 0.0) -> dict:
+        """
+        Build a CH3-H...OH H-abstraction TS xyz with a linear C-H-O, the OH turned by ``phi`` about the C-O axis.
+
+        Args:
+            phi (float, optional): The rotation of the O-H bond about the C-O axis in degrees.
+
+        Returns:
+            dict: The xyz dict.
+        """
+        rad = np.radians(phi)
+        return {'symbols': ('C', 'O', 'H', 'H', 'H', 'H', 'H'),
+                'isotopes': (12, 16, 1, 1, 1, 1, 1),
+                'coords': ((0.0, 0.0, 0.0),
+                           (2.6, 0.0, 0.0),
+                           (1.3, 0.0, 0.0),
+                           (-0.36, 1.03, 0.0),
+                           (-0.36, -0.51, 0.89),
+                           (-0.36, -0.51, -0.89),
+                           (2.9, 0.92 * np.cos(rad), 0.92 * np.sin(rad)))}
+
+    def test_scan_quality_check_preserved_linear_c_h_o(self):
+        """A preserved C...O pair across a linear C-H-O is checked with a torsion that is finite in the original"""
+        adj = """multiplicity 2
+1 C u0 p0 c0 {3,S} {4,S} {5,S} {6,S}
+2 O u1 p2 c0 {7,S}
+3 H u0 p0 c0 {1,S}
+4 H u0 p0 c0 {1,S}
+5 H u0 p0 c0 {1,S}
+6 H u0 p0 c0 {1,S}
+7 H u0 p0 c0 {2,S}
+"""
+        original_xyz = self._abstraction_ts_xyz()
+        species = ARCSpecies(label='TS_CH4_OH', adjlist=adj, xyz=original_xyz, multiplicity=2)
+        mol = species.mol
+        self.assertEqual(determine_smallest_atom_index_in_scan(atom1=mol.atoms[0], atom2=mol.atoms[1], mol=mol), 3)
+        self.assertTrue(np.isnan(calculate_dihedral_angle(coords=original_xyz, torsion=[3, 1, 2, 7], index=1)))
+        self.assertFalse(np.isnan(calculate_dihedral_angle(coords=original_xyz, torsion=[4, 1, 2, 7], index=1)))
+        trajectory = [self._abstraction_ts_xyz(phi=phi) for phi in (0.0, 20.0, 40.0)]
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        invalidate, reason, message, actions = trsh.scan_quality_check(label='TS_CH4_OH',
+                                                                       pivots=[1, 2],
+                                                                       energies=energies,
+                                                                       species=species,
+                                                                       preserve_params=[[1, 2]],
+                                                                       trajectory=trajectory,
+                                                                       original_xyz=original_xyz)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral angle [4, 1, 2, 7]', reason)
+        self.assertIn('In trajectory 2,', message)
+
+    def test_scan_quality_check_preserved_dihedral_becomes_undefined(self):
+        """A frame whose preserved dihedral turns collinear against a finite reference is invalid"""
+        collinear = self._hooh_xyz()
+        collinear['coords'] = collinear['coords'][:3] + ((1.45 + 0.92, 0.0, 0.0),)
+        self.assertTrue(np.isnan(calculate_dihedral_angle(coords=collinear, torsion=[3, 1, 2, 4], index=1)))
+        trajectory = [self._hooh_xyz(), self._hooh_xyz(phi=120.0), collinear]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('became undefined', reason)
+        self.assertIn('In trajectory 2,', message)
+
+    def test_scan_quality_check_preserved_no_finite_reference(self):
+        """A preserved pair whose every torsion is collinear in the original geometry checks only the distance"""
+        linear = {'symbols': ('O', 'O', 'H', 'H'), 'isotopes': (16, 16, 1, 1),
+                  'coords': ((0.0, 0.0, 0.0), (1.45, 0.0, 0.0), (-0.92, 0.0, 0.0), (2.37, 0.0, 0.0))}
+        species = ARCSpecies(label='HOOH', smiles='OO', xyz=linear)
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        with self.assertLogs('arc', level='WARNING') as logs:
+            invalidate, reason, _, _ = trsh.scan_quality_check(label='HOOH',
+                                                               pivots=[1, 2],
+                                                               energies=energies,
+                                                               species=species,
+                                                               preserve_params=[[1, 2]],
+                                                               trajectory=[linear, self._hooh_xyz(phi=90.0)],
+                                                               original_xyz=linear)
+        self.assertFalse(invalidate, reason)
+        self.assertTrue(any('Cannot define a dihedral angle around the preserved atoms [1, 2]' in line
+                            and 'in the original geometry' in line for line in logs.output))
+        trajectory = [linear, {'symbols': linear['symbols'], 'isotopes': linear['isotopes'],
+                               'coords': ((0.0, 0.0, 0.0), (1.8, 0.0, 0.0), (-0.92, 0.0, 0.0), (2.72, 0.0, 0.0))}]
+        invalidate, reason, _, _ = trsh.scan_quality_check(label='HOOH',
+                                                           pivots=[1, 2],
+                                                           energies=energies,
+                                                           species=species,
+                                                           preserve_params=[[1, 2]],
+                                                           trajectory=trajectory,
+                                                           original_xyz=linear)
+        self.assertTrue(invalidate)
+        self.assertIn('bond', reason)
+
+    def test_scan_quality_check_preserved_no_trajectory(self):
+        """Without a trajectory (a non-TS species) the preserved-parameter check is skipped, not crashed"""
+        invalidate, reason, _, _ = self._run_preserved_scan_check(None)
+        self.assertFalse(invalidate, reason)
 
     def test_trsh_scan_job(self):
         """Test troubleshooting problematic 1D rotor scan"""
