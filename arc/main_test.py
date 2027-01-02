@@ -207,6 +207,41 @@ class TestARC(unittest.TestCase):
         self.assertFalse(arc2.species[0].is_ts)
         self.assertEqual(arc2.species[0].charge, 1)
 
+    def test_restart_file_with_a_solvation_scheme_level(self):
+        """Test that ARC reads back the restart file it writes when sp_level has a solvation scheme level."""
+        project_directory = os.path.join(self.scratch_dir, 'arc_test_scheme_level')
+        arc0 = ARC(project='arc_test_scheme_level',
+                   project_directory=project_directory,
+                   species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                   opt_level='wb97xd/def2tzvp',
+                   freq_level='wb97xd/def2tzvp',
+                   sp_level={'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'def2-tzvp/c',
+                             'solvation_method': 'smd', 'solvent': 'water',
+                             'solvation_scheme_level': {'method': 'wb97xd', 'basis': 'def2tzvp',
+                                                        'args': {'keyword': {'general': 'scf=(xqc)'}}}},
+                   freq_scale_factor=0.98,
+                   )
+        scheduler = Scheduler(project=arc0.project,
+                              project_directory=project_directory,
+                              species_list=arc0.species,
+                              rxn_list=arc0.reactions,
+                              conformer_opt_level=arc0.conformer_opt_level,
+                              opt_level=arc0.opt_level,
+                              freq_level=arc0.freq_level,
+                              sp_level=arc0.sp_level,
+                              ess_settings=arc0.ess_settings,
+                              job_types=arc0.job_types,
+                              restart_dict=arc0.restart_dict,
+                              testing=True,
+                              )
+        scheduler.save_restart_dict()
+
+        arc1 = ARC(**read_yaml_file(os.path.join(project_directory, 'restart.yml')))
+        self.assertEqual(arc1.sp_level, arc0.sp_level)
+        self.assertIsInstance(arc1.sp_level.solvation_scheme_level, Level)
+        self.assertEqual(arc1.sp_level.solvation_scheme_level, arc0.sp_level.solvation_scheme_level)
+        self.assertEqual(arc1.sp_level.solvation_scheme_level.args['keyword'], {'general': 'scf=(xqc)'})
+
     def test_from_dict_specific_job(self):
         """Test the from_dict() method of ARC"""
         restart_dict = {'specific_job_type': 'bde',
@@ -1740,7 +1775,7 @@ class TestSpOnlyProject(unittest.TestCase):
 
     def test_a_finished_project_keeps_an_energy_of_the_same_or_an_unknown_level(self):
         """Test that no job runs, and that an energy of an unknown level is named again at the end of the run"""
-        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        sp_path = shutil.copyfile(self.opt_log, os.path.join(self.folder, 'sp.out'))
         for level, path, count in (('b3lyp/6-31g(d)', None, 0), ('ccsd(t)/cc-pvtz', sp_path, 1)):
             with self.subTest(level=level):
                 arc0, jobs, warnings = self.restart_finished_project(sp_path=path, level_of_theory=level,

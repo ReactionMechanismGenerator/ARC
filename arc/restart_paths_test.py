@@ -150,6 +150,70 @@ class TestRestartPathsOfTwoProjects(unittest.TestCase):
         warnings = [record.getMessage() for record in records if record.levelno >= logging.WARNING]
         self.assertEqual(len([warning for warning in warnings if old in warning]), 1)
 
+    def check_relative_geo(self, saved: str, used: str, number_of_warnings: int, read: bool = True):
+        """
+        Check the geo path that ARC has after a restart from a file with a relative geo path.
+
+        Args:
+            saved (str): The relative path in the restart file.
+            used (str): The path that ARC must have.
+            number_of_warnings (int): The number of warnings that must have the path of the restart file.
+            read (bool, optional): Whether the restart file is read, or else its content is given to ARC.
+        """
+        geo_paths, species = {'ethanol': saved}, [{'label': 'ethanol', 'smiles': 'CCO'}]
+        logger = get_logger()
+        with patch.object(logger, 'handle', wraps=logger.handle) as handle:
+            if read:
+                arguments = self.read_restart(geo_paths=geo_paths, species=species)
+            else:
+                arguments = {'project_directory': self.here, **self.make_restart(geo_paths=geo_paths, species=species)}
+            arc_object = ARC(**arguments)
+        self.assertEqual(arc_object.output['ethanol']['paths']['geo'], used)
+        records = [call.args[0] for call in handle.call_args_list]
+        warnings = [record.getMessage() for record in records if record.levelno >= logging.WARNING]
+        self.assertEqual(len([warning for warning in warnings if saved in warning]), number_of_warnings)
+
+    def test_relative_geo_is_replaced_with_a_warning(self):
+        """Test that a relative geo path is replaced by the file at the same place in the current project"""
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        self.check_relative_geo(f'old/{ETHANOL_GEO}', os.path.join(self.here, ETHANOL_GEO), number_of_warnings=1)
+
+    def test_relative_geo_is_replaced_with_a_warning_when_no_file_was_read(self):
+        """Test that ARC replaces a relative geo path in the arguments it is given"""
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        self.check_relative_geo(f'old/{ETHANOL_GEO}', os.path.join(self.here, ETHANOL_GEO), number_of_warnings=1,
+                                read=False)
+
+    def test_relative_geo_with_no_folder_before_it_is_replaced(self):
+        """Test that a geo path that is relative to the project folder is replaced"""
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        self.check_relative_geo(ETHANOL_GEO, os.path.join(self.here, ETHANOL_GEO), number_of_warnings=1)
+
+    def test_relative_geo_with_no_file_is_kept(self):
+        """Test that a relative geo path is kept if the current project does not have its file"""
+        self.check_relative_geo(f'old/{ETHANOL_GEO}', f'old/{ETHANOL_GEO}', number_of_warnings=0)
+
+    def test_relative_geo_that_is_found_as_given_is_kept(self):
+        """Test that a relative geo path is kept if its file is found from the working folder"""
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        self.write_here(f'../old/{ETHANOL_GEO}', 'the geometry of ethanol in the old project')
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        self.check_relative_geo(f'old/{ETHANOL_GEO}', f'old/{ETHANOL_GEO}', number_of_warnings=0)
+
+    def test_relative_geo_in_the_folder_of_projects_is_found_there(self):
+        """Test that the file of a relative geo path below the ``Projects`` folder of ARC comes before a local one"""
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        self.write_here(f'../Projects/old/{ETHANOL_GEO}', 'the geometry of ethanol in the old project')
+        with patch('arc.common.ARC_PATH', self.root), patch('arc.main.ARC_PATH', self.root):
+            self.check_relative_geo(f'old/{ETHANOL_GEO}', os.path.join(self.root, 'Projects', 'old', ETHANOL_GEO),
+                                    number_of_warnings=0)
+
+    def test_relative_scan_path_is_replaced(self):
+        """Test that a relative rotor scan path is replaced by the file at the same place in the current project"""
+        self.other = 'old'
+        self.check_geo_and_scan_are_here(geo_project=self.here)
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

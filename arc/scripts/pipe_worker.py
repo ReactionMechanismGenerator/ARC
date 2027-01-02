@@ -78,7 +78,9 @@ class LeaseHeartbeat(threading.Thread):
 
     It renews the lease every ``interval`` seconds (a third of the lease by default) under the task's
     lock. It ends when it is stopped, or when the worker no longer owns the task, which sets ``lost``.
-    Use it as a context manager around the task's execution.
+    The worker starts it before its first step with the task and stops it after the last, and sets ``finishing``
+    right before it writes the final state: a renewal that finds the task no longer owned then ends with no
+    warning, since the task is finished, or the write itself finds and logs the lost ownership.
     """
 
     def __init__(self,
@@ -104,6 +106,7 @@ class LeaseHeartbeat(threading.Thread):
         self.lease_seconds = lease_seconds if lease_seconds is not None else lease_duration_seconds()
         self.interval = interval if interval is not None else self.lease_seconds / 3
         self.lost = False
+        self.finishing = False
         self._stop_event = threading.Event()
 
     def run(self) -> None:
@@ -112,6 +115,8 @@ class LeaseHeartbeat(threading.Thread):
             try:
                 renew_lease(self.pipe_root, self.task_id, self.worker_id, self.claim_token, self.lease_seconds)
             except TaskOwnershipError as e:
+                if self.finishing:
+                    return
                 self.lost = True
                 logger.warning(f'Task {self.task_id}: stopped renewing the lease, ownership lost ({e}).')
                 return
@@ -209,8 +214,9 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
     Detects ESS-level errors (non-convergence) even when the adapter returns
     without exception. Saves ESS error diagnostics into result.json for
     downstream troubleshooting decisions. The lease is renewed in the background
-    while the task executes, and every state write checks this worker's claim
-    under the task's lock.
+    until the final state is written, and every state write checks this worker's
+    claim under the task's lock. A task whose renewal cannot start is not executed
+    and is marked failed.
     """
     attempt_dir = get_task_attempt_dir(pipe_root, task_id, state.attempt_index)
     os.makedirs(attempt_dir, exist_ok=True)
@@ -224,14 +230,35 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         logger.warning(f'Task {task_id}: could not transition to RUNNING ({e}), skipping.')
         return
 
+    heartbeat = LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token)
+    try:
+        _run_owned_task(pipe_root, task_id, state, attempt_dir, started_at, owner, heartbeat)
+    finally:
+        heartbeat.stop()
+
+
+def _run_owned_task(pipe_root: str, task_id: str, state: TaskStateRecord, attempt_dir: str, started_at: float,
+                    owner: dict[str, str], heartbeat: LeaseHeartbeat) -> None:
+    """
+    Execute a task that is RUNNING, copy its outputs, write its result and its final state.
+
+    Args:
+        pipe_root (str): Root directory of the pipe run.
+        task_id (str): The task identifier.
+        state (TaskStateRecord): The state of the task when it was claimed.
+        attempt_dir (str): The directory of this attempt.
+        started_at (float): The Unix time at which the attempt started.
+        owner (dict[str, str]): The ownership that each state write expects.
+        heartbeat (LeaseHeartbeat): The renewal of the lease, which is started here and stopped by the caller.
+    """
     scratch_dir = None
     try:
+        heartbeat.start()
         spec = read_task_spec(pipe_root, task_id)
         scratch_dir = tempfile.mkdtemp(prefix=f'pipe_{task_id}_')
         result = _make_result_template(task_id, state.attempt_index, started_at)
-        with LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token):
-            _dispatch_execution(spec, scratch_dir)
-            _copy_outputs(scratch_dir, attempt_dir)
+        _dispatch_execution(spec, scratch_dir)
+        _copy_outputs(scratch_dir, attempt_dir)
         ended_at = time.time()
         result['ended_at'] = ended_at
         result['canonical_output_path'] = _find_canonical_output(attempt_dir, spec.engine)
@@ -255,6 +282,7 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                     target = TaskState.FAILED_RETRYABLE \
                         if current_state.attempt_index + 1 < current_state.max_attempts \
                         else TaskState.FAILED_TERMINAL
+                heartbeat.finishing = True
                 update_task_state(pipe_root, task_id, new_status=target,
                                   ended_at=ended_at, failure_class=result['failure_class'], **owner)
             except TaskOwnershipError as exc:
@@ -266,6 +294,7 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         result['status'] = 'COMPLETED'
         write_result_json(attempt_dir, result)
         try:
+            heartbeat.finishing = True
             update_task_state(pipe_root, task_id, new_status=TaskState.COMPLETED, ended_at=ended_at, **owner)
         except TaskOwnershipError as e:
             _log_lost_ownership(task_id, e)
@@ -302,6 +331,7 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                 current_state = read_task_state(pipe_root, task_id)
                 target = TaskState.FAILED_RETRYABLE if current_state.attempt_index + 1 < current_state.max_attempts \
                     else TaskState.FAILED_TERMINAL
+            heartbeat.finishing = True
             update_task_state(pipe_root, task_id, new_status=target,
                               ended_at=ended_at, failure_class=failure_class, **owner)
         except TaskOwnershipError as e:
