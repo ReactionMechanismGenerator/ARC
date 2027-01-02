@@ -12,12 +12,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import ModuleType
 from unittest.mock import patch
 
 import arc.settings.settings as arc_settings
 from arc import imports as arc_imports
 from arc.common import ARC_PATH
-from arc.imports import (_report_unusable_overlay,
+from arc.imports import (_local_overlays_disabled,
+                         _report_unusable_overlay,
                          local_settings_keys,
                          overridden_setting_names,
                          resolve_overridden_dependents,
@@ -30,6 +32,49 @@ from arc.settings import external_paths
 # must clear them or they resolve CI's installed checkouts instead.
 _EXTERNAL_PATH_ENV_VARS = ('ARC_GOFLOW_REPO', 'ARC_GOFLOW_CKPT', 'ARC_GOFLOW_FEAT_DICT',
                            'ARC_RITS_REPO', 'ARC_RITS_CKPT')
+
+_OVERLAY_SKIP_ENV_VARS = ('ARC_IGNORE_LOCAL_SETTINGS', 'PYTEST_VERSION')
+
+
+class TestLocalOverlaysDisabled(unittest.TestCase):
+    """_local_overlays_disabled() skips the ~/.arc overlays for an explicit opt-out or a running pytest session."""
+
+    def environment(self, **variables):
+        """Patch os.environ with neither trigger set, then the given variables."""
+        env_patch = patch.dict(os.environ, dict(), clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for name in _OVERLAY_SKIP_ENV_VARS:
+            os.environ.pop(name, None)
+        os.environ.update(variables)
+
+    def test_neither_trigger_loads_the_overlays(self):
+        """Without the opt-out and outside a pytest session the overlays are not skipped."""
+        self.environment()
+        self.assertFalse(_local_overlays_disabled())
+
+    def test_explicit_opt_out(self):
+        """ARC_IGNORE_LOCAL_SETTINGS=1 skips the overlays."""
+        self.environment(ARC_IGNORE_LOCAL_SETTINGS='1')
+        self.assertTrue(_local_overlays_disabled())
+
+    def test_opt_out_requires_the_value_one(self):
+        """Any other value of ARC_IGNORE_LOCAL_SETTINGS leaves the overlays loaded."""
+        self.environment(ARC_IGNORE_LOCAL_SETTINGS='0')
+        self.assertFalse(_local_overlays_disabled())
+
+    def test_running_pytest_session(self):
+        """A running pytest session, signalled by PYTEST_VERSION, skips the overlays."""
+        self.environment(PYTEST_VERSION='9.0.0')
+        self.assertTrue(_local_overlays_disabled())
+
+    def test_imported_pytest_is_not_a_session(self):
+        """Having pytest in sys.modules, as a program that merely imports it does, does not skip the overlays."""
+        self.environment()
+        modules_patch = patch.dict(sys.modules, {'pytest': sys.modules.get('pytest', ModuleType('pytest'))})
+        modules_patch.start()
+        self.addCleanup(modules_patch.stop)
+        self.assertFalse(_local_overlays_disabled())
 
 
 class TestResolveOverriddenDependents(unittest.TestCase):
@@ -233,7 +278,7 @@ class TestLocalSettingsMergedOntoDefaults(unittest.TestCase):
                 sys.modules[name] = module
 
     def _load(self, local_settings: dict) -> dict:
-        """Load arc.imports with a scratch HOME holding a .arc/settings.py.
+        """Load arc.imports with a scratch HOME holding a .arc/settings.py, without the variables that skip overlays.
 
         Args:
             local_settings (dict): The top-level names and values the local settings.py defines.
@@ -249,6 +294,8 @@ class TestLocalSettingsMergedOntoDefaults(unittest.TestCase):
         for name in self.original_modules:
             sys.modules.pop(name, None)
         with patch.dict(os.environ, {'HOME': self.tmpdir.name}):
+            for name in _OVERLAY_SKIP_ENV_VARS:
+                os.environ.pop(name, None)
             importlib.reload(arc_imports)
         return dict(arc_imports.settings)
 
@@ -384,7 +431,8 @@ class TestLocalSettingsKeys(unittest.TestCase):
 
     def read_keys_under_home(self, overlay: str | None, attribute: str = 'local_settings_keys') -> list:
         """
-        Import arc.imports in a fresh interpreter whose HOME holds the given ~/.arc/settings.py.
+        Import arc.imports in a fresh interpreter whose HOME holds the given ~/.arc/settings.py, without the
+        variables that skip overlays.
 
         Args:
             overlay (str, optional): The overlay file content, or ``None`` for no ~/.arc/settings.py.
@@ -400,6 +448,8 @@ class TestLocalSettingsKeys(unittest.TestCase):
             with open(os.path.join(home, '.arc', 'settings.py'), 'w') as f:
                 f.write(overlay)
         env = dict(os.environ, HOME=home, PYTHONPATH=ARC_PATH)
+        for name in _OVERLAY_SKIP_ENV_VARS:
+            env.pop(name, None)
         result = subprocess.run([sys.executable, '-c', f'import json, arc.imports as i; print(json.dumps(sorted(i.{attribute})))'],
                                 env=env, capture_output=True, text=True, cwd=home, timeout=300)
         self.assertEqual(result.returncode, 0, msg=result.stderr)

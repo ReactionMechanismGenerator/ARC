@@ -71,7 +71,9 @@ from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_t
 from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, queue_outage_limit
 from arc.job.ssh import queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client
-from arc.job.trsh import (scan_quality_check,
+from arc.job.trsh import (GAUSSIAN_CARTESIAN_JOB_TYPES,
+                          get_gaussian_restart_xyz,
+                          scan_quality_check,
                           trsh_conformer_isomorphism,
                           trsh_ess_job,
                           trsh_negative_freq,
@@ -81,6 +83,7 @@ from arc.level import Level
 from arc.species.species import (ARCSpecies,
                                  are_coords_compliant_with_graph,
                                  check_label,
+                                 colliding_atoms,
                                  determine_rotor_symmetry,
                                  is_reactive_ring_rejection,
                                  TSGuess)
@@ -535,6 +538,12 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
     if not isinstance(conformers_note, str):
         return False
     return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
+
+
+RESTARTABLE_GAUSSIAN_OPT_KEYWORDS = ('MaxOptCycles', 'InternalCoordinateError', 'ZMat', 'OptOrientation', 'SCF',
+                                     'no_xqc', 'Unconverged')
+GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS = ('Memory', 'GaussianMemoryAllocation', 'CheckFile')
+TS_GEOMETRY_JOB_TYPES = ('opt', 'optfreq', 'freq', 'composite')
 
 
 class Scheduler(object):
@@ -5186,7 +5195,10 @@ class Scheduler(object):
 
     def carry_stability_verdict_across_ts_switch(self, label: str):
         """
-        Reduce a TS's stability verdict to what still holds once its geometry is abandoned.
+        Reduce a species' stability verdict to what still holds once its geometry is abandoned.
+
+        The geometry is abandoned when a TS switches to its next guess, and when a rotor scan of a TS or of any
+        other species finds a lower conformer. In the second case the "next guess" below is that conformer.
 
         An adopted external instability is kept, and it is kept because carrying it is cheap rather
         than because it is known to transfer. Distinct saddles of one reaction do NOT always agree:
@@ -5218,7 +5230,7 @@ class Scheduler(object):
         for the guess it is carried to and the carried verdict is never contradicted by a later
         one. Its reference is already decided, and a fresh analysis of the unrestricted reference
         the next guess runs on measures a different question than the one that was adopted. The
-        guess the carried verdict was measured on is recorded alongside it.
+        guess the carried verdict was measured on is recorded alongside it, also when it is carried again.
 
         THE RELAXED CONSTRAINTS ARE CARRIED, unlike the rest of the detail, because they name the
         CLASS of the instability rather than its size at one geometry, and that class is what the
@@ -5253,7 +5265,7 @@ class Scheduler(object):
         from stays with it, so a carried decision still names the analysis that made it.
 
         Args:
-            label (str): The TS species label.
+            label (str): The species label.
 
         Returns:
             None
@@ -5275,20 +5287,20 @@ class Scheduler(object):
             species.stability_analysis_ran = False
             return
         if not adopted_reference_is_unrestricted(species):
-            logger.info(f'Dropping the wavefunction stability verdict of {label}, which was measured on the TS '
-                        f'guess being abandoned and does not decide the reference of the next one. The next '
-                        f'guess is measured in its turn.')
+            logger.info(f'Dropping the wavefunction stability verdict of {label}, which was measured on the '
+                        f'geometry being abandoned and does not decide the reference of the next one. The next '
+                        f'geometry is measured in its turn.')
             species.derived_stability_verdict = None
             species.stability_analysis_ran = False
             return
         species.derived_stability_verdict = {'verdict': verdict['verdict'],
                                              'restricted': verdict['restricted'],
                                              'relaxations': verdict.get('relaxations') or list(),
-                                             'measured_on_ts_guess': species.chosen_ts,
+                                             'measured_on_ts_guess': verdict.get('measured_on_ts_guess', species.chosen_ts),
                                              'log': verdict.get('log'),
                                              }
-        logger.info(f'Carrying the external instability found for {label} over to its next TS guess, without the '
-                    f'stability-matrix detail of the abandoned geometry: the next guess runs unrestricted from '
+        logger.info(f'Carrying the external instability found for {label} over to its next geometry, without the '
+                    f'stability-matrix detail of the abandoned one: the next geometry runs unrestricted from '
                     f'its first job.')
 
     def switch_ts(self, label: str):
@@ -6520,7 +6532,8 @@ class Scheduler(object):
         Using the following methods:
         1. freeze: freezing specific internal coordinates or all torsions other than the scan's pivots
         2. inc_res: increasing the scan resolution.
-        3. change conformer: changing to a conformer with a lower energy
+        3. change conformer: changing to a conformer with a lower energy. The ``ts_checks`` of a TS are reset,
+           since they describe the geometry that is replaced.
 
         Args:
             job (JobAdapter): The scan Job object.
@@ -6583,7 +6596,9 @@ class Scheduler(object):
                         allow_nonisomorphic_2d=self.allow_nonisomorphic_2d,
                         xyz=new_xyz)
                 if is_isomorphic:
-                    self.species_dict[label].final_xyz = new_xyz
+                    self.species_dict[label].initial_xyz = self.species_dict[label].final_xyz = new_xyz
+                    self.species_dict[label].populate_ts_checks()
+                    self.carry_stability_verdict_across_ts_switch(label=label)
                     # Remove all completed rotor calculation information.
                     for rotor in self.species_dict[label].rotors_dict.values():
                         # Don't initialize all parameters, e.g., `times_dihedral_set` needs to remain as is.
@@ -6813,6 +6828,12 @@ class Scheduler(object):
             logger.info(f'Could not troubleshoot {job.job_type} for {label}. '
                         f'Reached max troubleshooting attempts ({max_ess_trsh}).')
             self.output[label]['errors'] += f'Error: ESS troubleshooting attempts exhausted for {label} {job.job_type}; '
+            if self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
+                    and conformer is None and self.ts_geometry_failure_discards_guess(label=label, job=job):
+                logger.info(f'TS {label} did not converge. '
+                            f'Status is:\n{self.species_dict[label].ts_checks}\n'
+                            f'Searching for a better TS conformer...')
+                self.switch_ts(label=label)
             return
         logger.warning(f'Troubleshooting {label} job {job.job_name} '
                            f'(attempt number {next_attempt}).')
@@ -6830,6 +6851,7 @@ class Scheduler(object):
                          job_status=job.job_status[1],
                          is_h=is_h,
                          is_monoatomic=self.species_dict[label].is_monoatomic(),
+                         is_ts=self.species_dict[label].is_ts,
                          job_type=job.job_type,
                          num_heavy_atoms=self.species_dict[label].number_of_heavy_atoms,
                          software=job.job_adapter,
@@ -6847,6 +6869,12 @@ class Scheduler(object):
         job.ess_trsh_methods = ess_trsh_methods
 
         if not couldnt_trsh:
+            restart_xyz = self.get_restart_xyz(label=label, job=job)
+            if restart_xyz is not None:
+                logger.info(f'Restarting {label} job {job.job_name} from a geometry of the failed job.')
+                xyz = restart_xyz
+            elif self.keeps_input_geometry(job=job):
+                xyz = job.xyz
             self.run_job(label=label,
                          xyz=xyz,
                          level_of_theory=level_of_theory,
@@ -6876,7 +6904,7 @@ class Scheduler(object):
                            f'(rotor {rotor["pivots"] if rotor is not None else job.rotor_index}). '
                            f'Leaving this rotor as a harmonic mode; not switching the TS guess.')
         elif self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
-                and conformer is None:
+                and conformer is None and self.ts_geometry_failure_discards_guess(label=label, job=job):
             # Only switch TS guess when a full optimization fails, not when a single
             # conformer search job fails. Other conformers may still be running.
             logger.info(f'TS {label} did not converge. '
@@ -6888,6 +6916,100 @@ class Scheduler(object):
                            f'Abandoning this conformer; waiting for others to finish.')
 
         self.save_restart_dict()
+
+    def ts_geometry_failure_discards_guess(self, label: str, job: JobAdapter) -> bool:
+        """
+        Check whether an unrecoverable ESS failure of a job should discard the current TS guess.
+
+        Only a failure of a job that determines the TS geometry (``TS_GEOMETRY_JOB_TYPES``) discards the guess,
+        and only while the TS has not passed its frequency validation. A failure of any other job, such as a rotor
+        scan, a single point or an IRC, leaves the TS in place whether or not the TS was validated. A TS left without
+        a single point energy does not converge, and no rate coefficient is computed for its reaction.
+
+        Args:
+            label (str): The TS species label.
+            job (JobAdapter): The failed job.
+
+        Returns:
+            bool: Whether to switch to another TS guess.
+        """
+        if job.job_type not in TS_GEOMETRY_JOB_TYPES:
+            logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
+                           f'Keeping the current TS guess, since this job does not determine its geometry.'
+                           + (f' Without a single point energy {label} will not converge, and no rate coefficient '
+                              f'will be computed for its reaction.' if job.job_type == 'sp' else ''))
+            return False
+        if self.species_dict[label].ts_checks.get('freq'):
+            logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
+                           f'Keeping the current TS guess, since it already passed the frequency validation.')
+            return False
+        return True
+
+    def keeps_input_geometry(self, job: JobAdapter) -> bool:
+        """
+        Check whether the job that replaces a failed job starts from the failed job's input geometry.
+
+        A directed scan job does after any failure and in any ESS. Its input geometry has the dihedral angles of its
+        scan point, which its energy is recorded under, and the geometry the species holds does not.
+
+        A Gaussian optimization does if the failure has nothing to do with the geometry
+        (``GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS``), such as a lack of memory. The input geometry of a job that was
+        itself restarted from a geometry of an earlier job is further along than the geometry the species holds.
+
+        Args:
+            job (JobAdapter): The failed job.
+
+        Returns:
+            bool: Whether to start from ``job.xyz``.
+        """
+        if job.job_type == 'directed_scan':
+            return job.xyz is not None
+        return job.job_adapter == 'gaussian' and job.job_type in GAUSSIAN_CARTESIAN_JOB_TYPES \
+            and any(keyword in job.job_status[1]['keywords'] for keyword in GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS) \
+            and not job.run_multi_species and job.xyz is not None
+
+    def get_restart_xyz(self, label: str, job: JobAdapter) -> dict | None:
+        """
+        Get the geometry of a Gaussian optimization that failed part way, to restart the job from.
+
+        The geometry is chosen by the kind of failure (see ``arc.job.trsh.select_gaussian_restart_step``). It is
+        used when the job optimizes, failed with an error that is not a failure of its input, and completed at
+        least one optimization step. It is not used if its atom count differs from the species', if it has
+        colliding atoms or, for a species that is not a TS, if it is not isomorphic with the species' 2D structure.
+        The lowest-energy step after an Unconverged failure is chosen only for a level whose SCF energy is the
+        energy being optimized (see ``level_admits_a_broken_symmetry_reference``).
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The failed job.
+
+        Returns:
+            dict | None: The geometry to restart from, or ``None`` if the job should restart from its input.
+        """
+        if job.job_adapter != 'gaussian' or job.job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES \
+                or job.run_multi_species \
+                or not any(keyword in job.job_status[1]['keywords'] for keyword in RESTARTABLE_GAUSSIAN_OPT_KEYWORDS):
+            return None
+        path = job.local_path_to_output_file
+        if not os.path.isfile(path):
+            return None
+        steps = parser.parse_opt_steps(log_file_path=path)
+        if steps is None or steps < 2:
+            return None
+        spc = self.species_dict[label]
+        xyz = get_gaussian_restart_xyz(path, keywords=job.job_status[1]['keywords'], is_ts=spc.is_ts,
+                                       energy_is_scf_energy=level_admits_a_broken_symmetry_reference(job.level))
+        if xyz is None or len(xyz['symbols']) != spc.number_of_atoms:
+            return None
+        if colliding_atoms(xyz, mol=None if spc.is_ts else spc.mol):
+            logger.info(f'The restart geometry of the failed job {job.job_name} of {label} has colliding atoms. '
+                        f'Not restarting from it.')
+            return None
+        if not spc.is_ts and spc.mol is not None and not spc.check_xyz_isomorphism(xyz=xyz, verbose=False):
+            logger.info(f'The restart geometry of the failed job {job.job_name} of {label} is not isomorphic with '
+                        f'the 2D structure of the species. Not restarting from it.')
+            return None
+        return xyz
 
     def troubleshoot_conformer_isomorphism(self, label: str):
         """
