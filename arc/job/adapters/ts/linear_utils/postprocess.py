@@ -1033,7 +1033,7 @@ def fix_crowded_h_atoms(xyz: dict,
             n_h = len(h_indices)
             for k, h_idx in enumerate(h_indices):
                 dih = start_angle + 2.0 * np.pi * k / n_h
-                h_dir = (np.cos(tet_angle) * axis
+                h_dir = (-np.cos(tet_angle) * axis
                          + np.sin(tet_angle) * (np.cos(dih) * perp1
                                                 + np.sin(dih) * perp2))
                 coords[h_idx] = heavy_pos + sbl * h_dir
@@ -1052,9 +1052,15 @@ def fix_h_nonbonded_clashes(xyz: dict,
     Z-matrix interpolation can misplace H atoms angularly so they end up
     closer to a neighboring heavy atom than any physically reasonable
     distance (e.g. a ring H pushed into the ring plane).  This function
-    detects such clashes and repositions the offending H perpendicular to
-    the plane of its bonded heavy atom's backbone neighbors, preserving
-    the equilibrium bond length.
+    detects such clashes and repositions the offending H, preserving the
+    equilibrium bond length:
+
+    - Bonded heavy atom with two or more non-H neighbors: the H is placed
+      perpendicular to the plane of the first two of them.
+    - Bonded heavy atom with one non-H neighbor: the H is placed at 109.47
+      degrees to that neighbor, at whichever of six azimuths (60 degrees
+      apart, including its current one) lies farthest from the nearest
+      other atom, hydrogens included.
 
     A default threshold of 1.10 Å catches H atoms that are essentially
     at bonding distance from a non-bonded heavy atom.  Migrating H atoms
@@ -1144,15 +1150,15 @@ def fix_h_nonbonded_clashes(xyz: dict,
             best_pos = None
             best_min_dist = -1.0
             tet = np.radians(109.47)
-            for angle_offset in (np.pi / 3, 2 * np.pi / 3, np.pi,
+            for angle_offset in (0.0, np.pi / 3, 2 * np.pi / 3, np.pi,
                                  4 * np.pi / 3, 5 * np.pi / 3):
-                candidate_dir = (np.cos(tet) * axis
+                candidate_dir = (-np.cos(tet) * axis
                                  + np.sin(tet) * (np.cos(angle_offset) * h_perp
                                                    + np.sin(angle_offset) * rot_perp))
                 candidate = heavy_pos + sbl * candidate_dir
                 min_d = min(float(np.linalg.norm(candidate - coords[j]))
-                            for j, js in enumerate(symbols)
-                            if js != 'H' and j != bonded_heavy)
+                            for j in range(len(symbols))
+                            if j not in (i, bonded_heavy))
                 if min_d > best_min_dist:
                     best_min_dist = min_d
                     best_pos = candidate
