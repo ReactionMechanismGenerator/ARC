@@ -741,7 +741,7 @@ class GaussianAdapter(JobAdapter):
             input_dict['job_type_1'] = f'irc=({force_constants}, {self.irc_direction}, maxpoints=50, stepsize=7)'
 
         if (remedies.two_electron_accuracy is not None or grid_remedy) and not input_dict['fine'] \
-                and not integral_placed and self.job_type in (*GAUSSIAN_CARTESIAN_JOB_TYPES, 'irc'):
+                and not integral_placed and self.job_type in (*GAUSSIAN_CARTESIAN_JOB_TYPES, 'irc', 'directed_scan'):
             level_sets_accuracy = any(get_integral_option_name(option) == 'acc2e' for option in level_integral_options)
             accuracy_options = [integral_algorithm] \
                 if remedies.two_electron_accuracy is not None or not level_sets_accuracy else list()

@@ -4438,7 +4438,7 @@
           ]
         },
         "measured_on_ts_guess": {
-          "description": "Index of the abandoned TS guess a carried-over verdict was measured on.",
+          "description": "Index of the TS guess a carried-over verdict was measured on.",
           "type": [
             "integer",
             "null"

@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 import arc.job.trsh as trsh
-from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file, submit_script_memory_mib
+from arc.common import ARC_TESTING_PATH, get_logger, read_yaml_file, save_yaml_file, submit_script_memory_mib
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.level import Level
@@ -419,17 +419,7 @@ class TestTrsh(unittest.TestCase):
         Render the route of an optimization with the given troubleshooting state, as the Gaussian adapter
         composes it, and return the ``scf=(...)`` parameters it carries.
         """
-        project_directory = tempfile.mkdtemp(prefix='test_trsh_scf_route_')
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        job = GaussianAdapter(execution_type='incore', job_type='opt',
-                              level=Level(method='wb97xd', basis='def2tzvp'), project='test',
-                              project_directory=project_directory,
-                              species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
-                              testing=True, fine=False, ess_trsh_methods=list(ess_trsh_methods),
-                              args={'trsh': copy.deepcopy(trsh_keyword)})
-        job.write_input_file()
-        with open(os.path.join(job.local_path, settings['input_filenames']['gaussian']), 'r') as f:
-            route = next(line for line in f if line.startswith('#'))
+        route = self.render_gaussian_opt_route(trsh_keyword, ess_trsh_methods, fine=False)
         return [parameter for group in re.findall(r'scf=\((.*?)\)', route) for parameter in group.split(',')]
 
     def test_trsh_ess_job_gaussian_scf_qc_progression(self):
@@ -639,6 +629,59 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('opt=(calcall)', out[1])
         self.assertEqual(get_remedies(out).opt, ('calcall', 'maxcycle=200'))
 
+    def render_gaussian_opt_route(self, trsh_keyword, ess_trsh_methods, fine):
+        """Render the route line of a wb97xd optimization with the given troubleshooting state."""
+        project_directory = tempfile.mkdtemp(prefix='test_trsh_opt_route_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore', job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                              project_directory=project_directory,
+                              species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
+                              testing=True, fine=fine, ess_trsh_methods=list(ess_trsh_methods),
+                              args={'trsh': copy.deepcopy(trsh_keyword)})
+        job.write_input_file()
+        with open(os.path.join(job.local_path, settings['input_filenames']['gaussian']), 'r') as f:
+            return next(line for line in f if line.startswith('#')).lower()
+
+    def test_trsh_ess_job_gaussian_opt_remedies_survive_an_intervening_scf_failure(self):
+        """The opt remedies of a MaxOptCycles ladder stay in the remedies and the route of an SCF retry."""
+        level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        maxcycles_status = {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'Maximum optimization cycles reached.'}
+        scf_status = {'keywords': ['SCF', 'GL502', 'NoSymm'], 'error': 'Unconverged SCF'}
+        ess_trsh_methods, fine = list(), True
+        for _ in range(3):
+            out = trsh.trsh_ess_job('lbl', level, None, maxcycles_status, 'opt', 'gaussian', fine, 16, 2, 8,
+                                    ess_trsh_methods)
+            ess_trsh_methods, fine = out[1], out[6]
+        self.assertIn('opt=(calcall)', ess_trsh_methods)
+        out = trsh.trsh_ess_job('lbl', level, None, scf_status, 'opt', 'gaussian', fine, 16, 2, 8, ess_trsh_methods)
+        ess_trsh_methods, fine = out[1], out[6]
+        self.assertFalse(out[11])
+        remedies = get_remedies(out)
+        self.assertIn('calcall', remedies.opt)
+        self.assertIn('maxcycle=200', remedies.opt)
+        self.assertEqual(remedies.opt_max_cycles, 200)
+        self.assertIn('qc', remedies.scf)
+        route = self.render_gaussian_opt_route(out[7], ess_trsh_methods, fine)
+        self.assertIn('maxcycle=200', route)
+        self.assertNotIn('maxcycle=100', route)
+        self.assertIn('calcall', route)
+        self.assertIn('xqc', route)
+        out = trsh.trsh_ess_job('lbl', level, None, maxcycles_status, 'opt', 'gaussian', fine, 16, 2, 8,
+                                ess_trsh_methods)
+        self.assertIn('all_attempted', out[1])
+        self.assertTrue(out[11])
+
+    def test_trsh_ess_job_gaussian_opt_remedy_is_never_empty_after_an_scf_failure(self):
+        """A history whose only opt option is a stale Hessian option adds no opt remedy to an SCF retry."""
+        scf_status = {'keywords': ['SCF', 'GL502', 'NoSymm'], 'error': 'Unconverged SCF'}
+        out = trsh.trsh_ess_job('lbl', {'method': 'ccsd(t)', 'basis': 'def2tzvp'}, None, scf_status,
+                                'opt', 'gaussian', False, 16, 2, 8, ['int=(Acc2E=14)', 'opt=(recalcfc=5)'])
+        remedies = get_remedies(out)
+        self.assertEqual(remedies.opt, ())
+        self.assertIsNone(remedies.opt_max_cycles)
+        self.assertIn('qc', remedies.scf)
+
     @staticmethod
     def _apply_l123_remedy(keywords, ess_trsh_methods, method, couldnt_trsh):
         """Apply the l123 remedy of an IRC job once; returns (ess_trsh_methods, irc options, couldnt_trsh)."""
@@ -765,19 +808,37 @@ class TestTrsh(unittest.TestCase):
         self.assertFalse(out[11])
         self.assertEqual(out[8], 8)
 
+    def create_gaussian_job(self, server, job_memory_gb, ess_trsh_methods):
+        """
+        Create a queue job, whose memory ``set_cpu_and_mem()`` sets.
+
+        Args:
+            server (str): The server name.
+            job_memory_gb (float): The queue memory in GB.
+            ess_trsh_methods (list[str]): The troubleshooting methods tried.
+
+        Returns:
+            GaussianAdapter: The job.
+        """
+        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_cap_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        return GaussianAdapter(execution_type='queue', job_type='opt', level=Level(method='wb97xd', basis='def2tzvp'),
+                               project='test', project_directory=project_directory, server=server,
+                               job_memory_gb=job_memory_gb,
+                               species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
+                               testing=True, ess_trsh_methods=list(ess_trsh_methods))
+
     def test_trsh_ess_job_gaussian_memory_request_covered_by_the_cap(self):
         """
-        A request whose whole-GB queue memory is above the node cap, but which the %mem of a job at the cap
-        covers, is raised to the cap, and the %mem the adapter writes for that memory covers the request.
+        The largest request that the %mem of a capped job covers is raised to the node cap. The job the adapter
+        creates at the cap covers the request and asks the scheduler for no more memory than the node has.
         """
         label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
-        cap = settings['servers']['server2']['memory'] * \
-            settings['default_job_settings']['job_max_server_node_memory_allocation']
+        node_memory_gb = settings['servers']['server2']['memory']
+        cap = node_memory_gb * settings['default_job_settings']['job_max_server_node_memory_allocation']
         headroom = settings['gaussian_memory_headroom_fractions'][0]
-        covered_mib = math.floor(submit_script_memory_mib(cap) * headroom)
-        needed_mw = covered_mib // 8
+        needed_mw = math.floor(submit_script_memory_mib(cap, capped=True) * headroom) // 8
         status = {'keywords': ['Memory'], 'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
-        self.assertGreater(trsh.get_gaussian_requested_memory_gb(status['error'], []), cap)
         self.assertEqual(trsh.get_gaussian_requested_memory_gb(status['error'], [], cap), cap)
 
         out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, 4, 2, 8, [])
@@ -785,95 +846,153 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('memory', out[1])
         self.assertEqual(out[8], cap)
 
-        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_cap_')
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        job = GaussianAdapter(execution_type='queue', job_type='opt', level=Level(**level), project='test',
-                              project_directory=project_directory, server='server2', job_memory_gb=out[8],
-                              species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
-                              testing=True, ess_trsh_methods=list(out[1]))
+        job = self.create_gaussian_job(server='server2', job_memory_gb=out[8], ess_trsh_methods=out[1])
         job.set_cpu_and_mem()
-        self.assertNotIn('max_total_job_memory', job.job_status[1]['keywords'])
+        self.assertIn('max_total_job_memory', job.job_status[1]['keywords'])
         self.assertEqual(job.job_memory_gb, cap)
+        self.assertLessEqual(job.submit_script_memory_mib, node_memory_gb * 1024)
+        self.assertEqual(job.input_file_memory, trsh.get_gaussian_input_memory_mib(cap, cap, out[1]))
         self.assertGreaterEqual(job.input_file_memory, needed_mw * 8)
 
     def test_requested_memory_on_a_64_gb_node(self):
-        """A 7700 MW request on a node capped at 60.8 GB is whole-GB 61 GB, and 60.8 GB covers it."""
-        error = 'Gaussian requires at least %mem=7700MW to complete this step.'
-        headroom = settings['gaussian_memory_headroom_fractions'][0]
-        self.assertEqual(headroom, 0.9)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, []), 61)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 60.8), 60.8)
-        self.assertGreaterEqual(math.floor(submit_script_memory_mib(60.8) * headroom), 7700 * 8)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 64 * 0.95), 60.8)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 61), 61)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 60), 61)
+        """On a node capped at 60.8 GB, a request of up to 7354 MW gives 60.8 GB, and a larger one is above the cap."""
+        def error(needed_mw):
+            return f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'
+        self.assertEqual(settings['gaussian_memory_headroom_fractions'][0], 0.9)
+        self.assertEqual(trsh.get_gaussian_input_memory_mib(60.8, 60.8, []), 58835)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7354), []), 59)
+        for cap in (60.8, 64 * 0.95):
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7000), [], cap), 56)
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7354), [], cap), 60.8)
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7355), [], cap), 61)
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7700), [], cap), 64)
         self.assertIsNone(trsh.get_gaussian_requested_memory_gb('no request here', [], 60.8))
 
-    def test_trsh_ess_job_gaussian_memory_request_of_a_capped_job_is_resubmitted_at_the_cap(self):
+    def test_cap_gaussian_memory_gb(self):
+        """A memory whose submit script would request more than that of a capped job is replaced by the cap."""
+        for memory_gb, expected in [(28, 28), (58, 58), (59, 60.8), (60, 60.8), (60.8, 60.8), (122, 60.8)]:
+            with self.subTest(memory_gb=memory_gb):
+                self.assertEqual(trsh.cap_gaussian_memory_gb(memory_gb, 60.8), expected)
+
+    def test_trsh_ess_job_gaussian_memory_of_a_capped_job_is_not_resubmitted(self):
         """
-        A job the adapter capped at the node memory, which ran with the capped overhead, is resubmitted at exactly
-        the cap, never below the memory it failed with, when Gaussian's request fits there with the default
-        overhead, whether or not an earlier memory remedy is on record.
+        A job that ran at the node cap, whether it requested the cap or more, is not resubmitted for more memory,
+        whether Gaussian names the memory it needs and whether or not an earlier memory remedy is on record.
         """
         label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
         cap = settings['servers']['server2']['memory'] * \
             settings['default_job_settings']['job_max_server_node_memory_allocation']
-        headroom = settings['gaussian_memory_headroom_fractions'][0]
-        capped_mib = math.floor(submit_script_memory_mib(cap, capped=True) * headroom)
-        covered_mib = math.floor(submit_script_memory_mib(cap) * headroom)
-        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_capped_')
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        failed_job = GaussianAdapter(
-            execution_type='queue', job_type='opt', level=Level(**level), project='test',
-            project_directory=project_directory, server='server2', job_memory_gb=244,
-            species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
-            testing=True)
-        self.assertEqual(failed_job.job_memory_gb, cap)
-        self.assertEqual(failed_job.input_file_memory, capped_mib)
-        for needed_mw in (capped_mib // 8 + 1, covered_mib // 8):
-            self.assertGreater(needed_mw * 8, capped_mib)
-            status = {'keywords': ['Memory'],
-                      'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
-            for failed_memory_gb in (failed_job.job_memory_gb, 244):
-                for methods in ([], ['memory'], ['memory', 'trsh_attempt']):
-                    out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False,
-                                            failed_memory_gb, 2, 8, list(methods))
-                    self.assertFalse(out[11], (needed_mw, failed_memory_gb, methods))
-                    self.assertIn('memory', out[1])
-                    self.assertEqual(out[8], cap)
-                    next_job = GaussianAdapter(
-                        execution_type='queue', job_type='opt', level=Level(**level), project='test',
-                        project_directory=project_directory, server='server2', job_memory_gb=out[8],
-                        species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
-                        testing=True, ess_trsh_methods=list(out[1]))
-                    self.assertGreaterEqual(next_job.input_file_memory, needed_mw * 8)
-                    self.assertGreater(next_job.input_file_memory, capped_mib)
+        for job_memory_gb in (cap, 244):
+            failed_job = self.create_gaussian_job(server='server2', job_memory_gb=job_memory_gb, ess_trsh_methods=[])
+            self.assertEqual(failed_job.job_memory_gb, cap)
+            capped_mib = failed_job.input_file_memory
+            default_overhead_mw = math.floor(
+                submit_script_memory_mib(cap) * settings['gaussian_memory_headroom_fractions'][0]) // 8
+            errors = [f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'
+                      for needed_mw in (capped_mib // 8, capped_mib // 8 + 1, default_overhead_mw)]
+            for error in errors + ['Insufficient job memory.']:
+                for failed_memory_gb in (failed_job.job_memory_gb, job_memory_gb):
+                    for methods in ([], ['memory'], ['memory', 'trsh_attempt']):
+                        with self.subTest(error=error, failed_memory_gb=failed_memory_gb, methods=methods):
+                            out = trsh.trsh_ess_job(label, level, 'server2', {'keywords': ['Memory'], 'error': error},
+                                                    'opt', 'gaussian', False, failed_memory_gb, 2, 8, list(methods))
+                            self.assertTrue(out[11])
+                            self.assertEqual(out[1].count('memory'), methods.count('memory'))
+
+    def test_trsh_ess_job_gaussian_memory_refusal_states_the_memory_of_the_job(self):
+        """
+        A job at the node cap, or so close below it that a capped job would get no larger %mem, is refused. The error
+        and the log state the memory the job had and the cap, and do not state that the job reached the cap.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        status = {'keywords': ['Memory'], 'error': 'Insufficient job memory.'}
+        cap = settings['servers']['server2']['memory'] * \
+            settings['default_job_settings']['job_max_server_node_memory_allocation']
+        for memory_gb in (cap * 0.98, cap):
+            with self.subTest(memory_gb=memory_gb), self.assertLogs(get_logger(), level='ERROR') as captured:
+                out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, memory_gb, 2, 8, [])
+                self.assertTrue(out[11])
+                for message in (''.join(out[0]), captured.output[0]):
+                    self.assertIn(f'{memory_gb:.2f} GB job', message)
+                    self.assertIn(f'node-memory cap ({cap:.2f} GB total allocation)', message)
+                    self.assertNotIn('reached', message)
+
+    def test_trsh_ess_job_gaussian_memory_ladder_terminates_within_the_node(self):
+        """
+        Each memory round gives a job with a larger %mem than the previous one and a submit script that requests no
+        more than the node has, until the job at the cap fails and the ladder ends.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        node_memory_gb = settings['servers']['server2']['memory']
+        cap = node_memory_gb * settings['default_job_settings']['job_max_server_node_memory_allocation']
+        for first_memory_gb in (14, 60, 120):
+            with self.subTest(first_memory_gb=first_memory_gb):
+                job = self.create_gaussian_job(server='server2', job_memory_gb=first_memory_gb, ess_trsh_methods=[])
+                for _ in range(10):
+                    out = trsh.trsh_ess_job(label, level, 'server2',
+                                            {'keywords': ['Memory'], 'error': 'Insufficient job memory.'}, 'opt',
+                                            'gaussian', False, job.job_memory_gb, 2, 8, list(job.ess_trsh_methods))
+                    if out[11]:
+                        break
+                    next_job = self.create_gaussian_job(server='server2', job_memory_gb=out[8], ess_trsh_methods=out[1])
+                    self.assertGreater(next_job.input_file_memory, job.input_file_memory)
+                    self.assertLessEqual(next_job.submit_script_memory_mib, node_memory_gb * 1024)
+                    job = next_job
+                self.assertTrue(out[11])
+                self.assertEqual(job.job_memory_gb, cap)
 
     def test_gaussian_memory_raises_input_memory(self):
-        """The %mem of the next job is compared with that of the failed job under the overhead each one ran with."""
+        """The %mem of the next job is compared with that of the failed job under the overhead each one gets."""
         cap = 60.8
         self.assertTrue(trsh.gaussian_memory_raises_input_memory(14, 28, cap, []))
         self.assertFalse(trsh.gaussian_memory_raises_input_memory(28, 14, cap, []))
         self.assertFalse(trsh.gaussian_memory_raises_input_memory(14, 14, cap, []))
-        self.assertTrue(trsh.gaussian_memory_raises_input_memory(cap, cap, cap, []))
-        self.assertTrue(trsh.gaussian_memory_raises_input_memory(64, cap, cap, []))
-        self.assertTrue(trsh.gaussian_memory_raises_input_memory(cap, cap, cap, ['memory']))
-        self.assertFalse(trsh.gaussian_memory_raises_input_memory(cap, 64, cap, ['memory']))
-        self.assertFalse(trsh.gaussian_memory_raises_input_memory(cap, 64, cap, []))
         self.assertTrue(trsh.gaussian_memory_raises_input_memory(30, cap, cap, ['memory']))
+        self.assertTrue(trsh.gaussian_memory_raises_input_memory(58, cap, cap, []))
+        self.assertFalse(trsh.gaussian_memory_raises_input_memory(60, cap, cap, []))
+        for methods in ([], ['memory']):
+            for memory_gb in (cap, 64):
+                for new_memory_gb in (cap, 64):
+                    self.assertFalse(trsh.gaussian_memory_raises_input_memory(memory_gb, new_memory_gb, cap, methods))
 
     def test_trsh_ess_job_gaussian_memory_request_beyond_the_cap_is_refused(self):
         """A request one megaword beyond what the %mem of a job at the node cap covers is refused."""
         label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
         cap = settings['servers']['server2']['memory'] * \
             settings['default_job_settings']['job_max_server_node_memory_allocation']
-        headroom = settings['gaussian_memory_headroom_fractions'][0]
-        needed_mw = math.floor(submit_script_memory_mib(cap) * headroom) // 8 + 1
+        needed_mw = trsh.get_gaussian_input_memory_mib(cap, cap, []) // 8 + 1
         status = {'keywords': ['Memory'], 'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
         self.assertGreater(trsh.get_gaussian_requested_memory_gb(status['error'], [], cap), cap)
         out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, 4, 2, 8, [])
         self.assertTrue(out[11])
         self.assertTrue(any('requires about' in e and 'above the configured node-memory cap' in e for e in out[0]))
+
+    def test_trsh_ess_job_gaussian_memory_on_a_server_without_memory(self):
+        """
+        The job written after a memory remedy on a server that does not define its node memory is capped as for the
+        node memory the remedy assumed, and the servers dictionary is not changed.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        self.assertNotIn('memory', settings['servers']['server1'])
+        cap = 64 * settings['default_job_settings']['job_max_server_node_memory_allocation']
+        status = {'keywords': ['Memory'], 'error': 'Insufficient job memory.'}
+        out = trsh.trsh_ess_job(label, level, 'server1', status, 'opt', 'gaussian', False, 56, 2, 8, [])
+        self.assertFalse(out[11])
+        self.assertEqual(out[8], cap)
+
+        job = self.create_gaussian_job(server='server1', job_memory_gb=out[8], ess_trsh_methods=out[1])
+        job.write_input_file()
+        job.write_submit_script()
+        with open(os.path.join(job.local_path, settings['input_filenames']['gaussian'])) as f:
+            input_lines = f.read().splitlines()
+        submit_filename = settings['submit_filenames'][settings['servers']['server1']['cluster_soft']]
+        with open(os.path.join(job.local_path, submit_filename)) as f:
+            submit_script = f.read()
+        self.assertIn('%mem=58835mb', input_lines)
+        self.assertIn('65373', submit_script)
+        self.assertEqual(job.input_file_memory, trsh.get_gaussian_input_memory_mib(cap, cap, out[1]))
+        self.assertLessEqual(job.submit_script_memory_mib, 64 * 1024)
+        self.assertNotIn('memory', settings['servers']['server1'])
 
     def test_gaussian_method_has_analytic_hessian(self):
         """Only the methods with analytic second derivatives are reported as such."""
@@ -1313,6 +1432,63 @@ class TestTrsh(unittest.TestCase):
                              f'cartesian route must not appear for a {tag}: {remedies}')
             self.assertIn('opt=(recalcfc=5)', ess, f'{tag} must escalate to recalcfc: {ess}')
 
+    def _gaussian_trsh(self, keywords, ess_trsh_methods, job_type='opt', method='wb97xd'):
+        """One trsh_ess_job() retry of a Gaussian job; returns (ess_trsh_methods, remedies, couldnt_trsh)."""
+        out = trsh.trsh_ess_job('lbl', {'method': method, 'basis': 'def2tzvp'}, None,
+                                {'keywords': keywords, 'error': 'error'},
+                                job_type, 'gaussian', False, 16, 2, 8, list(ess_trsh_methods))
+        return out[1], get_remedies(out), out[11]
+
+    def test_trsh_ess_job_gaussian_opt_remedies_survive_later_failures(self):
+        """The recorded opt options stay in the remedies of a later failure that adds no opt remedy."""
+        methods = list()
+        for keywords in (['MaxOptCycles', 'GL9999'], ['MaxOptCycles', 'GL9999'], ['SCF', 'GL502']):
+            methods, remedies, couldnt_trsh = self._gaussian_trsh(keywords, methods)
+            self.assertFalse(couldnt_trsh)
+        self.assertEqual(remedies.opt, ('maxcycle=200', 'recalcfc=5'))
+        history = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)']
+        for keywords in (['SCF', 'GL502'], ['NoSymm', 'GL202'], ['InaccurateQuadrature', 'GL502']):
+            methods, remedies, couldnt_trsh = self._gaussian_trsh(keywords, history)
+            self.assertFalse(couldnt_trsh, keywords)
+            self.assertEqual(remedies.opt, ('maxcycle=200', 'recalcfc=5'), keywords)
+            self.assertEqual([m for m in methods if m.startswith('opt')],
+                             ['opt=(maxcycle=200)', 'opt=(recalcfc=5)'], keywords)
+
+    def test_trsh_ess_job_gaussian_persisted_opt_remedies_follow_the_analytic_hessian(self):
+        """A method without an analytic Hessian keeps the cycle limit only, and never gets a Hessian option."""
+        history = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)']
+        _, remedies, _ = self._gaussian_trsh(['SCF', 'GL502'], history, job_type='composite', method='rocbs-qb3')
+        self.assertEqual(remedies.opt, ('maxcycle=200',))
+        _, remedies, _ = self._gaussian_trsh(['SCF', 'GL502'], ['int=(Acc2E=14)', 'opt=(recalcfc=5)'],
+                                             job_type='composite', method='rocbs-qb3')
+        self.assertEqual(remedies.opt, ())
+
+    def test_trsh_ess_job_gaussian_persisted_opt_remedies_are_gated_by_job_type(self):
+        """A job that does not optimize gains no opt option from the recorded opt remedies."""
+        history = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)']
+        for job_type in ('sp', 'conf_sp', 'freq', 'irc'):
+            _, remedies, _ = self._gaussian_trsh(['SCF', 'GL502'], history, job_type=job_type)
+            self.assertEqual(remedies.opt, (), job_type)
+
+    def test_trsh_ess_job_gaussian_persisted_opt_remedies_do_not_revive_an_exhausted_ladder(self):
+        """Re-emitting the recorded opt options is not a new remedy."""
+        history = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)']
+        methods, _, couldnt_trsh = self._gaussian_trsh(['MaxOptCycles', 'GL9999'], history)
+        self.assertTrue(couldnt_trsh)
+        self.assertEqual(methods, history + ['all_attempted'])
+
+    def test_trsh_ess_job_gaussian_persisted_opt_remedies_merge_with_recorded_cartesian(self):
+        """A recorded cartesian remedy and a new ladder rung are merged into one set of opt options."""
+        for job_type in ('opt', 'optfreq', 'conf_opt', 'composite'):
+            for keyword, expected in [('MaxOptCycles', ('cartesian', 'maxcycle=200')),
+                                      ('Unconverged', ('cartesian', 'recalcfc=5'))]:
+                methods, remedies, _ = self._gaussian_trsh(['InternalCoordinateError', 'GL103'], list(),
+                                                           job_type=job_type)
+                self.assertEqual(remedies.opt, ('cartesian',), job_type)
+                _, remedies, couldnt_trsh = self._gaussian_trsh([keyword, 'GL9999'], methods, job_type=job_type)
+                self.assertFalse(couldnt_trsh, (job_type, keyword))
+                self.assertEqual(remedies.opt, expected, (job_type, keyword))
+
     def test_gaussian_remedies_serialize_only_the_fields_that_differ_from_the_defaults(self):
         """The dictionary form carries the software tag and the non-default fields, with tuples as lists."""
         self.assertEqual(trsh.GaussianRemedies().as_dict(), {'software': 'gaussian'})
@@ -1477,6 +1653,186 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(trsh.prioritize_opt_methods(['recalcfc=5', 'readfc', 'ts'], analytic_hessian=False),
                          ['readfc', 'ts'])
         self.assertEqual(trsh.prioritize_opt_methods(['recalcfc=5'], analytic_hessian=False), [])
+
+
+class TestGaussianCartesianTrshRoute(unittest.TestCase):
+    """The Gaussian input written after troubleshooting carries opt=cartesian exactly when troubleshooting added it."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Create a scratch project directory."""
+        cls.project_directory = tempfile.mkdtemp(prefix='test_GaussianCartesianTrshRoute_')
+        cls.addClassCleanup(shutil.rmtree, cls.project_directory, ignore_errors=True)
+
+    def troubleshoot_and_write_route(self, name: str, keywords: list[str], ess_trsh_methods: list[str],
+                                     job_type: str = 'opt') -> tuple[list, list, bool, str, str]:
+        """
+        Troubleshoot a failed Gaussian job of the given type and write the input for its rerun.
+
+        Args:
+            name (str): A unique name for the job directory.
+            keywords (list[str]): The error keywords of the failed job.
+            ess_trsh_methods (list[str]): The troubleshooting methods used so far.
+            job_type (str, optional): The job type of the failed job.
+
+        Returns:
+            tuple[list, trsh.GaussianRemedies, bool, str, str]: The troubleshooting methods after this round, the
+                remedies, whether troubleshooting failed, the route line of the written input, and the
+                troubleshooting log text.
+        """
+        method = 'cbs-qb3' if job_type == 'composite' else 'wb97xd'
+        basis = None if job_type == 'composite' else 'def2-TZVP'
+        level_dict = {'method': method, 'basis': basis} if basis else {'method': method}
+        with self.assertLogs('arc', level='INFO') as captured:
+            get_logger().info('troubleshooting log start')
+            result = trsh.trsh_ess_job(label='ethanol', level_of_theory=level_dict,
+                                       server='server1', job_status={'keywords': keywords}, job_type=job_type,
+                                       software='gaussian', fine=False, memory_gb=16, num_heavy_atoms=3, cpu_cores=8,
+                                       ess_trsh_methods=ess_trsh_methods)
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = result[1], result[7], result[11]
+        remedies = get_remedies(result)
+        species = ARCSpecies(label='ethanol', smiles='CCO')
+        rotor_index = None
+        if job_type == 'scan':
+            species.determine_rotors()
+            rotor_index = 0
+        job = GaussianAdapter(execution_type='incore',
+                              job_type=job_type,
+                              level=Level(method=method, basis=basis),
+                              ess_trsh_methods=ess_trsh_methods,
+                              args={'keyword': {}, 'block': {}, 'trsh': trsh_keyword},
+                              project='test',
+                              project_directory=os.path.join(self.project_directory, name),
+                              species=[species],
+                              rotor_index=rotor_index,
+                              testing=True,
+                              )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, 'input.gjf'), 'r') as f:
+            route = next(line for line in f if line.startswith('#'))
+        return ess_trsh_methods, remedies, couldnt_trsh, route, '\n'.join(captured.output)
+
+    def troubleshoot_and_write(self, name: str, keywords: list[str], ess_trsh_methods: list[str]) -> tuple[list, list[str]]:
+        """
+        Troubleshoot a failed Gaussian opt job and return the opt options of the route the adapter writes for the rerun.
+
+        Args:
+            name (str): A unique name for the job directory.
+            keywords (list[str]): The error keywords of the failed job.
+            ess_trsh_methods (list[str]): The troubleshooting methods used so far.
+
+        Returns:
+            tuple[list, list[str]]: The troubleshooting methods after this round, and the options of ``opt=(...)``.
+        """
+        ess_trsh_methods, _, _, route, _ = self.troubleshoot_and_write_route(name, keywords, ess_trsh_methods)
+        return ess_trsh_methods, opt_options(route)
+
+    def test_cartesian_added_after_earlier_opt_methods_reaches_the_route(self):
+        """An internal coordinate error after maxcycle=200 and RFO gives a route with cartesian and both options."""
+        methods, options = self.troubleshoot_and_write('first', ['InternalCoordinateError'],
+                                                       ['opt=(maxcycle=200)', 'opt=(RFO)'])
+        self.assertIn('cartesian', methods)
+        for option in ['cartesian', 'maxcycle=200', 'rfo']:
+            self.assertIn(option, options)
+
+    def test_cartesian_kept_when_a_later_opt_method_is_added(self):
+        """A MaxOptCycles round after cartesian was added keeps cartesian next to the new recalcfc=5 option."""
+        methods, options = self.troubleshoot_and_write('later', ['MaxOptCycles'],
+                                                       ['cartesian', 'opt=(maxcycle=200)', 'opt=(RFO)'])
+        self.assertIn('opt=(recalcfc=5)', methods)
+        self.assertIn('cartesian', options)
+        self.assertIn('recalcfc=5', options)
+
+    def test_no_cartesian_without_an_internal_coordinate_error(self):
+        """Opt troubleshooting that never added cartesian does not write it."""
+        for name, ess_trsh_methods in [('none', []), ('maxcycle', ['opt=(maxcycle=200)']),
+                                       ('rfo', ['opt=(maxcycle=200)', 'opt=(RFO)'])]:
+            methods, options = self.troubleshoot_and_write(name, ['MaxOptCycles'], list(ess_trsh_methods))
+            self.assertNotIn('cartesian', methods)
+            self.assertNotIn('cartesian', options)
+
+    def test_cartesian_kept_for_every_optimising_job_type(self):
+        """A MaxOptCycles round after cartesian was added keeps cartesian in the route and the log of each optimising job type."""
+        for job_type in ['conf_opt', 'optfreq', 'composite']:
+            with self.subTest(job_type=job_type):
+                methods, remedies, _, route, log = self.troubleshoot_and_write_route(
+                    f'kept_{job_type}', ['MaxOptCycles'],
+                    ['cartesian', 'opt=(maxcycle=200)', 'int=(Acc2E=14)'], job_type=job_type)
+                self.assertIn('opt=(recalcfc=5)', methods)
+                self.assertIn('cartesian', opt_options(route), msg=route)
+                self.assertIn('recalcfc=5', opt_options(route), msg=route)
+                self.assertIn('using opt=cartesian', log)
+
+    def test_scan_never_gets_cartesian_after_a_maxcycle_round(self):
+        """A scan that fails in l103 after a MaxOptCycles round keeps modredundant and gets no cartesian."""
+        methods, remedies, _, route, log = self.troubleshoot_and_write_route(
+            'scan_after_maxcycle', ['InternalCoordinateError'], ['opt=(maxcycle=200)'], job_type='scan')
+        options = opt_options(route)
+        self.assertIn('maxcycle=200', options, msg=route)
+        self.assertEqual(sorted(options), ['calcfc', 'maxcycle=200', 'maxstep=5', 'modredundant', 'noeigentest'],
+                         msg=route)
+        self.assertFalse(any('cartesian' in option.lower() for option in remedies.opt), msg=remedies)
+        self.assertNotIn('cartesian', methods)
+        self.assertNotIn('opt=cartesian', log)
+
+    def test_opt_scf_failure_keeps_an_earlier_maxcycle(self):
+        """An opt job that fails on SCF after a MaxOptCycles round keeps maxcycle=200 in its route."""
+        methods, _, _, route, _ = self.troubleshoot_and_write_route(
+            'opt_scf_after_maxcycle', ['SCF'], ['opt=(maxcycle=200)'], job_type='opt')
+        self.assertIn('scf=(qc)', methods)
+        self.assertIn('maxcycle=200', opt_options(route), msg=route)
+
+    def test_non_optimising_job_types_get_no_opt_keyword_after_an_scf_round(self):
+        """A freq or sp job that fails on SCF after a MaxOptCycles round is not given an opt keyword."""
+        for job_type in ['freq', 'sp']:
+            with self.subTest(job_type=job_type):
+                methods, remedies, _, route, _ = self.troubleshoot_and_write_route(
+                    f'no_opt_{job_type}', ['SCF'], ['opt=(maxcycle=200)'], job_type=job_type)
+                self.assertIn('scf=(qc)', methods)
+                self.assertEqual(remedies.opt, (), msg=remedies)
+                self.assertNotIn('opt=', route.lower(), msg=route)
+
+    def test_opt_keyword_job_types(self):
+        """Earlier opt remedies are appended only for job types whose route carries an opt keyword."""
+        self.assertEqual(set(trsh.GAUSSIAN_OPT_JOB_TYPES), {'opt', 'conf_opt', 'optfreq', 'composite', 'scan'})
+
+    def test_scan_internal_coordinate_error_adds_no_cartesian(self):
+        """A scan whose first failure is an internal coordinate error is not given cartesian."""
+        methods, remedies, _, route, log = self.troubleshoot_and_write_route(
+            'scan_first', ['InternalCoordinateError'], [], job_type='scan')
+        self.assertFalse(any('cartesian' in option.lower() for option in remedies.opt), msg=remedies)
+        self.assertNotIn('cartesian', methods)
+        self.assertIn('modredundant', opt_options(route), msg=route)
+        self.assertNotIn('cartesian', opt_options(route), msg=route)
+        self.assertNotIn('opt=cartesian', log)
+
+    def test_scan_with_a_recorded_cartesian_gets_no_cartesian(self):
+        """A scan whose recorded methods already hold cartesian (e.g., from an older restart) neither writes nor logs it."""
+        methods, remedies, _, route, log = self.troubleshoot_and_write_route(
+            'scan_recorded', ['MaxOptCycles'], ['cartesian', 'opt=(maxcycle=200)'], job_type='scan')
+        self.assertIn('opt=(recalcfc=5)', methods)
+        self.assertFalse(any('cartesian' in option.lower() for option in remedies.opt), msg=remedies)
+        self.assertIn('modredundant', opt_options(route), msg=route)
+        self.assertNotIn('cartesian', opt_options(route), msg=route)
+        self.assertNotIn('opt=cartesian', log)
+
+    def test_cartesian_job_types(self):
+        """Only the optimising job types the Gaussian adapter writes a plain opt keyword for get cartesian."""
+        self.assertEqual(set(trsh.GAUSSIAN_CARTESIAN_JOB_TYPES), {'opt', 'conf_opt', 'optfreq', 'composite'})
+
+
+def opt_options(route: str) -> list[str]:
+    """
+    Get the options of the ``opt=(...)`` keyword of a Gaussian route line.
+
+    Args:
+        route (str): The route line.
+
+    Returns:
+        list[str]: The lowercased options.
+    """
+    options = re.search(r'opt=\(([^)]*)\)', route).group(1)
+    return [option.strip().lower() for option in options.split(',')]
 
 
 if __name__ == "__main__":

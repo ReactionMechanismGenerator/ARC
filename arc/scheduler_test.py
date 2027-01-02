@@ -86,7 +86,7 @@ from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
-from arc.species.converter import str_to_xyz, xyz_from_data, xyz_to_str
+from arc.species.converter import compare_confs, str_to_xyz, xyz_from_data, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 from arc.species.vectors import calculate_dihedral_angle, project_onto_best_fit_line
 from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED
@@ -10580,6 +10580,156 @@ H       1.07909286   -1.35116195   -0.33912189""")
                 self.sched1.troubleshoot_ess(label=label, job=job, level_of_theory='dlpno-ccsd(t)/def2-svp')
             self.assertEqual(mock_trsh.call_args.kwargs['is_h'], expected)
 
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_changed_ts_conformer_is_not_covered_by_the_checks_of_the_previous_geometry(self, mock_run_job):
+        """
+        A validated TS whose rotor scan found a lower conformer has its checks reset, so if the optimization of the
+        new conformer fails for good, the next TS guess is optimized.
+        """
+        label = 'TS_changed'
+        xyzs = [str_to_xyz(f"""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    {z}""") for z in (0.72426890, 0.90000000, 1.30000000)]
+        first_xyz, changed_xyz, second_guess_xyz = xyzs
+        ts_spc = ARCSpecies(label=label, is_ts=True, xyz=first_xyz, multiplicity=1, charge=0, compute_thermo=False)
+        ts_spc.ts_guesses = [TSGuess(index=index, method='heuristics', success=True, energy=100.0 + index, xyz=xyz,
+                                     execution_time='0:00:01') for index, xyz in enumerate([first_xyz, second_guess_xyz])]
+        for tsg, xyz in zip(ts_spc.ts_guesses, [first_xyz, second_guess_xyz]):
+            tsg.opt_xyz = xyz
+        ts_spc.chosen_ts, ts_spc.chosen_ts_list, ts_spc.ts_guesses_exhausted = 0, [0], False
+        project_directory = tempfile.mkdtemp(prefix='test_changed_ts_conformer_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='test_changed_ts_conformer', ess_settings=self.ess_settings, species_list=[ts_spc],
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=project_directory, testing=True, job_types=self.job_types1)
+        sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+        ts_spc.initial_xyz = ts_spc.final_xyz = first_xyz
+        ts_spc.rotors_dict = {0: {'pivots': [1, 2], 'scan': [3, 1, 2, 4], 'scan_path': '',
+                                  'invalidation_reason': '', 'success': None, 'symmetry': None,
+                                  'times_dihedral_set': 0, 'trsh_methods': [], 'trsh_counter': 0}}
+        ts_spc.ts_checks = {'E0': True, 'e_elect': True, 'IRC': True, 'freq': True, 'NMD': True, 'warnings': 'old; '}
+
+        scan_job = SimpleNamespace(species_label=label, rotor_index=0, torsions=[[3, 1, 2, 4]], job_name='scan_a200')
+        success, _ = sched.troubleshoot_scan_job(job=scan_job, methods={'change conformer': changed_xyz})
+        self.assertTrue(success)
+        self.assertEqual(ts_spc.final_xyz, changed_xyz)
+        mock_run_job.assert_called_once()
+        self.assertEqual(mock_run_job.call_args.kwargs['xyz'], changed_xyz)
+        self.assertEqual(ts_spc.ts_checks,
+                         {'E0': None, 'e_elect': None, 'IRC': None, 'freq': None, 'NMD': None, 'warnings': ''})
+
+        mock_run_job.reset_mock()
+        opt_job = SimpleNamespace(job_adapter='gaussian', job_type='opt', job_name='opt_a201', server='server1',
+                                  job_status=['done', {'status': 'errored', 'keywords': ['Syntax'], 'error': 'e',
+                                                       'line': 'l'}],
+                                  ess_trsh_methods=list(), fine=False, job_memory_gb=14, cpu_cores=8, checkfile=None,
+                                  torsions=None, dihedrals=None, directed_scan_type=None, rotor_index=None,
+                                  args=dict(), constraints=None)
+        sched.troubleshoot_ess(label=label, job=opt_job, level_of_theory=Level(method='wb97xd', basis='def2tzvp'))
+        self.assertEqual(ts_spc.chosen_ts, 1)
+        mock_run_job.assert_called_once()
+        self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'opt')
+        self.assertEqual(mock_run_job.call_args.kwargs['xyz'], second_guess_xyz)
+
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_a_changed_conformer_does_not_keep_the_stability_verdict_of_the_previous_one(self, mock_run_opt_job):
+        """
+        After a change of conformer, a verdict that does not decide the reference is dropped and the new conformer is
+        analyzed in its turn, while an instability adopted for a TS is carried. A refused change leaves the verdict.
+        """
+        label = 'C2H6'
+        sched, spc = self.sched1, self.sched1.species_dict['C2H6']
+        old_xyz = spc.get_xyz()
+        spc_copy = spc.copy()
+        spc_copy.set_dihedral(scan=[3, 1, 2, 6], deg_increment=60, count=False, chk_rotor_list=False, xyz=old_xyz)
+        new_xyz = spc_copy.initial_xyz
+        stable = {'verdict': 'stable', 'restricted': True, 'relaxations': [], 'log': 'stability_a5/output.out'}
+        unstable = {'verdict': 'external_instability', 'restricted': True, 'relaxations': ['RHF -> UHF'],
+                    'negative_eigenvectors': [], 'lowest_eigenvalue': -0.0642, 'log': 'stability_a5/output.out'}
+        carried = {'verdict': 'external_instability', 'restricted': True, 'relaxations': ['RHF -> UHF'],
+                   'measured_on_ts_guess': 3, 'log': 'stability_a5/output.out'}
+        for name in ['initial_xyz', 'final_xyz', 'rotors_dict', 'ts_checks', 'stability_analysis_ran']:
+            self.addCleanup(setattr, spc, name, getattr(spc, name))
+        for name in ['trsh_ess_jobs', 'trsh_rotors']:
+            self.addCleanup(setattr, sched, name, getattr(sched, name))
+        self.addCleanup(sched.output[label].pop, 'wavefunction_stability', None)
+        sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+        for is_ts, verdict, refused, expected_verdict, expected_ran in [(True, stable, False, None, False),
+                                                                        (True, unstable, False, carried, True),
+                                                                        (True, {**carried, 'measured_on_ts_guess': 1},
+                                                                         False, {**carried, 'measured_on_ts_guess': 1},
+                                                                         True),
+                                                                        (False, stable, False, None, False),
+                                                                        (False, unstable, False, None, False),
+                                                                        (True, stable, True, stable, True)]:
+            with self.subTest(is_ts=is_ts, verdict=verdict['verdict'], refused=refused):
+                self._prepare_verdict_for_switch(dict(verdict), label=label)
+                spc.is_ts, spc.stability_analysis_ran = is_ts, True
+                spc.initial_xyz = spc.final_xyz = old_xyz
+                used = [{'change conformer': new_xyz}] if refused else []
+                spc.rotors_dict = {0: {'pivots': [1, 2], 'scan': [3, 1, 2, 6], 'scan_path': '',
+                                       'invalidation_reason': '', 'success': None, 'symmetry': None,
+                                       'times_dihedral_set': 0, 'trsh_methods': used, 'trsh_counter': 0}}
+                scan_job = SimpleNamespace(species_label=label, rotor_index=0, torsions=[[3, 1, 2, 6]],
+                                           job_name='scan_a200')
+                with patch.object(sched, 'delete_all_species_jobs'):
+                    success, _ = sched.troubleshoot_scan_job(job=scan_job, methods={'change conformer': new_xyz})
+                self.assertEqual(success, not refused)
+                self.assertEqual(spc.derived_stability_verdict, expected_verdict)
+                self.assertEqual(spc.stability_analysis_ran, expected_ran)
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_changed_conformer_is_the_one_that_is_optimized(self, mock_run_job):
+        """
+        The optimization after a change of conformer starts from the new conformer, not from the geometry the species
+        was first optimized from, for a species and for a TS, and so does its resubmission after a memory failure.
+        """
+        for is_ts in (False, True):
+            with self.subTest(is_ts=is_ts):
+                mock_run_job.reset_mock()
+                label = 'TS_HOOH' if is_ts else 'HOOH'
+                spc = ARCSpecies(label=label, smiles='OO', compute_thermo=False) if not is_ts \
+                    else ARCSpecies(label=label, is_ts=True, multiplicity=1, charge=0, compute_thermo=False,
+                                    xyz=ARCSpecies(label='HOOH', smiles='OO').get_xyz())
+                old_xyz = spc.get_xyz()
+                spc.set_dihedral(scan=[3, 1, 2, 4], deg_increment=60, count=False, chk_rotor_list=False, xyz=old_xyz)
+                new_xyz = spc.initial_xyz
+                self.assertFalse(compare_confs(old_xyz, new_xyz))
+                project_directory = tempfile.mkdtemp(prefix='test_changed_conformer_')
+                self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+                sched = Scheduler(project='test_changed_conformer', ess_settings=self.ess_settings, species_list=[spc],
+                                  opt_level=Level(repr=default_levels_of_theory['opt']),
+                                  freq_level=Level(repr=default_levels_of_theory['freq']),
+                                  sp_level=Level(repr=default_levels_of_theory['sp']),
+                                  project_directory=project_directory, testing=True, job_types=self.job_types1)
+                sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+                spc.initial_xyz = spc.final_xyz = old_xyz
+                spc.rotors_dict = {0: {'pivots': [1, 2], 'scan': [3, 1, 2, 4], 'scan_path': '',
+                                       'invalidation_reason': '', 'success': None, 'symmetry': None,
+                                       'times_dihedral_set': 0, 'trsh_methods': [], 'trsh_counter': 0}}
+                scan_job = SimpleNamespace(species_label=label, rotor_index=0, torsions=[[3, 1, 2, 4]],
+                                           job_name='scan_a200')
+                success, _ = sched.troubleshoot_scan_job(job=scan_job, methods={'change conformer': new_xyz})
+                self.assertTrue(success)
+                mock_run_job.assert_called_once()
+                self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'opt')
+                self.assertEqual(mock_run_job.call_args.kwargs['xyz'], new_xyz)
+
+                opt_job = SimpleNamespace(job_adapter='gaussian', job_type='opt', job_name='opt_a201', server='server1',
+                                          job_status=['done', {'status': 'errored', 'keywords': ['Memory'],
+                                                               'error': 'Insufficient job memory.', 'line': 'l'}],
+                                          ess_trsh_methods=list(), fine=False, job_memory_gb=14, cpu_cores=8,
+                                          checkfile=None, torsions=None, dihedrals=None, directed_scan_type=None,
+                                          rotor_index=None, irc_direction=None, run_multi_species=False, args=dict(),
+                                          constraints=None, xyz=mock_run_job.call_args.kwargs['xyz'])
+                sched.troubleshoot_ess(label=label, job=opt_job, level_of_theory=Level(method='wb97xd', basis='def2tzvp'))
+                self.assertEqual(mock_run_job.call_count, 2)
+                self.assertEqual(mock_run_job.call_args.kwargs['xyz'], new_xyz)
+
 
 class StubJob(object):
     """
@@ -18877,6 +19027,87 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
         for job_type in ('scan', 'sp', 'conf_sp', 'irc'):
             self.troubleshoot(job_type, couldnt_trsh=True)
         self.sched.switch_ts.assert_not_called()
+
+    def test_a_failure_unrelated_to_the_geometry_keeps_the_geometry_of_the_job(self):
+        """
+        An optimization that was restarted from a later geometry and then ran out of memory is resubmitted from that
+        geometry, while a job that does not optimize, and a failure that depends on the geometry, use the species' one.
+        """
+        later_xyz = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.5),)}
+        results = ([], list(), False, Level(method='wb97xd', basis='def2tzvp'), 'gaussian', 'opt', False, list(),
+                   28, None, 8, False)
+        cases = [(job_type, [keyword], 'gaussian', False, later_xyz)
+                 for job_type in ('opt', 'conf_opt', 'optfreq', 'composite')
+                 for keyword in ('Memory', 'GaussianMemoryAllocation', 'CheckFile')]
+        cases += [(job_type, ['Memory'], 'gaussian', False, self.ts.initial_xyz)
+                  for job_type in ('sp', 'freq', 'scan', 'irc')]
+        cases += [('opt', ['InternalCoordinateError', 'GL103'], 'gaussian', False, self.ts.initial_xyz),
+                  ('opt', ['Memory'], 'orca', False, self.ts.initial_xyz),
+                  ('opt', ['Memory'], 'gaussian', True, self.ts.initial_xyz)]
+        for job_type, keywords, adapter, multi_species, expected_xyz in cases:
+            with self.subTest(job_type=job_type, keywords=keywords, adapter=adapter, multi_species=multi_species):
+                job = self.job(job_type)
+                job.job_adapter, job.run_multi_species, job.xyz = adapter, multi_species, later_xyz
+                job.job_status[1]['keywords'] = keywords
+                job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'no_such_log.out')
+                with patch('arc.scheduler.trsh_ess_job', return_value=results):
+                    self.troubleshoot_with(job)
+                self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], expected_xyz)
+
+    def test_a_job_without_a_geometry_is_resubmitted_from_the_geometry_of_the_species(self):
+        """A job that holds no input geometry is resubmitted from the geometry of the species."""
+        job = self.job('opt')
+        job.job_adapter, job.run_multi_species, job.xyz = 'gaussian', False, None
+        job.job_status[1]['keywords'] = ['Memory']
+        results = ([], list(), False, Level(method='wb97xd', basis='def2tzvp'), 'gaussian', 'opt', False, list(),
+                   28, None, 8, False)
+        with patch('arc.scheduler.trsh_ess_job', return_value=results):
+            self.troubleshoot_with(job)
+        self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], self.ts.initial_xyz)
+
+    def test_a_disk_space_failure_is_not_resubmitted(self):
+        """A job that ran out of disk space is not resubmitted, whichever job type and ESS it is."""
+        for adapter in ('gaussian', 'orca', 'qchem', 'molpro'):
+            for job_type in ('opt', 'conf_opt', 'optfreq', 'composite', 'sp', 'freq', 'directed_scan'):
+                with self.subTest(adapter=adapter, job_type=job_type):
+                    job = self.job(job_type)
+                    job.job_adapter = adapter
+                    job.job_status[1]['keywords'] = ['DiskSpace']
+                    self.troubleshoot_with(job)
+                    self.sched.run_job.assert_not_called()
+
+    def test_a_failed_directed_scan_point_is_resubmitted_at_its_own_dihedral(self):
+        """
+        A directed scan point is resubmitted from its own input geometry, which has the scanned dihedral, after any
+        failure and in any ESS, and from the geometry of the species only if the job holds none.
+        """
+        rotated_xyz = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.5),)}
+        results = ([], list(), False, Level(method='wb97xd', basis='def2tzvp'), 'gaussian', 'directed_scan', False,
+                   list(), 28, None, 8, False)
+        for adapter, keywords, job_xyz, expected_xyz in [
+                ('gaussian', ['Memory'], rotated_xyz, rotated_xyz),
+                ('gaussian', ['InaccurateQuadrature', 'GL502'], rotated_xyz, rotated_xyz),
+                ('gaussian', ['InternalCoordinateError', 'GL103'], rotated_xyz, rotated_xyz),
+                ('orca', ['Memory'], rotated_xyz, rotated_xyz),
+                ('qchem', ['SCF'], rotated_xyz, rotated_xyz),
+                ('gaussian', ['Memory'], None, self.ts.initial_xyz)]:
+            with self.subTest(adapter=adapter, keywords=keywords, job_xyz=job_xyz):
+                job = self.job('directed_scan')
+                job.job_adapter, job.run_multi_species, job.xyz = adapter, False, job_xyz
+                job.job_status[1]['keywords'], job.dihedrals = keywords, [-120.0]
+                with patch('arc.scheduler.trsh_ess_job', return_value=results):
+                    self.troubleshoot_with(job)
+                self.assertEqual(self.sched.run_job.call_args.kwargs['dihedrals'], [-120.0])
+                self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], expected_xyz)
+
+    def test_a_ts_kept_without_a_single_point_is_reported_as_one_that_will_not_converge(self):
+        """The warning for a failed single point states that the TS keeps its guess and what it will lack."""
+        for job_type in ('sp', 'irc'):
+            with self.subTest(job_type=job_type), self.assertLogs('arc', level='WARNING') as captured:
+                self.troubleshoot(job_type, couldnt_trsh=True)
+                message = next(line for line in captured.output if 'Keeping the current TS guess' in line)
+                consequence = 'TS0 will not converge, and no rate coefficient will be computed for its reaction'
+                self.assertEqual(consequence in message, job_type == 'sp')
 
 
 class TestSpReusesOptOutput(unittest.TestCase):

@@ -805,8 +805,9 @@ In ``GaussianTroubleshooter.apply_remedies()``:
 * ``couldnt_trsh`` is set to ``True`` first. Each remedy that applies sets it to
   ``False``, and the remedies that find nothing left to do set it to ``True``
   (``remedy_memory_headroom`` when its fraction ladder is exhausted,
-  ``remedy_memory`` at the node-memory cap). The remedies run in a fixed order, so
-  the last one that sets it decides the outcome.
+  ``remedy_memory`` when Gaussian requires more memory than the node-memory cap,
+  or when no memory within the cap raises the job's ``%mem``). The remedies run in
+  a fixed order, so the last one that sets it decides the outcome.
 * The remedies of the pass are rebuilt from empty on every pass, and the
   scheduler replaces the ``trsh`` argument of the next job with the remedies of
   this pass. A remedy that must stay in the input of later retries therefore has

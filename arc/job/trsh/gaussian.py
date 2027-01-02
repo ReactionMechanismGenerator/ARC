@@ -8,7 +8,8 @@ import re
 from statistics import median
 from typing import ClassVar
 
-from arc.common import (DEFAULT_JOB_MEMORY_OVERHEAD,
+from arc.common import (CAPPED_JOB_MEMORY_OVERHEAD,
+                        DEFAULT_JOB_MEMORY_OVERHEAD,
                         MEMORY_GB_TO_MIB,
                         get_logger,
                         get_memory_headroom_fraction,
@@ -666,6 +667,47 @@ def get_scf_route_parameters(ess_trsh_methods: list[str]) -> list[str]:
     return parameters
 
 
+def cap_gaussian_memory_gb(memory_gb: float, max_memory_gb: float) -> float:
+    """
+    Limit the queue memory of a Gaussian job so that its submit script requests no more than that of a capped job.
+
+    A job of ``max_memory_gb`` or more is capped, and its submit-script memory gets ``CAPPED_JOB_MEMORY_OVERHEAD``.
+    A smaller job gets the larger ``DEFAULT_JOB_MEMORY_OVERHEAD``, so just below ``max_memory_gb`` its submit script
+    would request more than that of a capped job. Such a job is given ``max_memory_gb``.
+
+    Args:
+        memory_gb (float): The queue memory in GB.
+        max_memory_gb (float): The most queue memory, in GB, a job may request.
+
+    Returns:
+        float: The queue memory in GB, which is at most ``max_memory_gb``.
+    """
+    if memory_gb >= max_memory_gb \
+            or submit_script_memory_mib(memory_gb) > submit_script_memory_mib(max_memory_gb, capped=True):
+        return max_memory_gb
+    return memory_gb
+
+
+def get_gaussian_input_memory_mib(memory_gb: float, max_memory_gb: float, ess_trsh_methods: list[str]) -> int:
+    """
+    Compute the ``%mem`` of a Gaussian job from its queue memory.
+
+    The ``%mem`` is the submit-script memory times the headroom fraction of the attempted methods. A job of
+    ``max_memory_gb`` or more is capped at ``max_memory_gb``, and its submit-script memory gets
+    ``CAPPED_JOB_MEMORY_OVERHEAD``.
+
+    Args:
+        memory_gb (float): The queue memory in GB.
+        max_memory_gb (float): The most queue memory, in GB, a job may request.
+        ess_trsh_methods (list[str]): The troubleshooting methods tried, which fix the headroom fraction.
+
+    Returns:
+        int: The ``%mem`` in MiB.
+    """
+    script_memory_mib = submit_script_memory_mib(min(memory_gb, max_memory_gb), capped=memory_gb >= max_memory_gb)
+    return math.floor(script_memory_mib * get_memory_headroom_fraction(ess_trsh_methods))
+
+
 def get_gaussian_requested_memory_gb(error: str,
                                      ess_trsh_methods: list[str],
                                      max_memory_gb: float | None = None,
@@ -677,8 +719,10 @@ def get_gaussian_requested_memory_gb(error: str,
     ``MEMORY_GB_TO_MIB`` times the default job memory overhead. The input's ``%mem`` is the
     submit-script memory times the headroom fraction of the attempted methods. A megaword is 8 MiB.
 
-    If the whole-GB queue memory is above ``max_memory_gb`` but the ``%mem`` of a job that requests exactly
-    ``max_memory_gb`` still covers the request, ``max_memory_gb`` is returned.
+    If ``max_memory_gb`` is given, the largest ``%mem`` is that of a job that requests exactly ``max_memory_gb``,
+    whose submit-script memory gets ``CAPPED_JOB_MEMORY_OVERHEAD``. A request above it gives the whole-GB memory
+    that would cover it with that overhead, which is above ``max_memory_gb``. A request it covers gives
+    ``max_memory_gb`` if the whole-GB memory would exceed the submit-script memory of the capped job.
 
     Args:
         error (str): The ``Memory`` error description, which names the request as ``%mem=<N>MW``.
@@ -694,13 +738,15 @@ def get_gaussian_requested_memory_gb(error: str,
         return None
     needed_mib = int(match.group(1)) * MEGAWORD_MIB
     headroom = get_memory_headroom_fraction(ess_trsh_methods)
-    memory_gb = max(1, math.ceil(needed_mib / (headroom * DEFAULT_JOB_MEMORY_OVERHEAD * MEMORY_GB_TO_MIB)))
-    while math.floor(submit_script_memory_mib(memory_gb) * headroom) < needed_mib:
+    beyond_cap = max_memory_gb is not None \
+        and get_gaussian_input_memory_mib(max_memory_gb, max_memory_gb, ess_trsh_methods) < needed_mib
+    overhead = CAPPED_JOB_MEMORY_OVERHEAD if beyond_cap else DEFAULT_JOB_MEMORY_OVERHEAD
+    memory_gb = max(1, math.ceil(needed_mib / (headroom * overhead * MEMORY_GB_TO_MIB)))
+    while math.floor(submit_script_memory_mib(memory_gb, capped=beyond_cap) * headroom) < needed_mib:
         memory_gb += 1
-    if max_memory_gb is not None and memory_gb > max_memory_gb \
-            and math.floor(submit_script_memory_mib(max_memory_gb) * headroom) >= needed_mib:
-        return max_memory_gb
-    return memory_gb
+    if max_memory_gb is None or beyond_cap:
+        return memory_gb
+    return cap_gaussian_memory_gb(memory_gb, max_memory_gb)
 
 
 def gaussian_memory_raises_input_memory(memory_gb: float,
@@ -712,10 +758,8 @@ def gaussian_memory_raises_input_memory(memory_gb: float,
     Check whether a Gaussian job with ``new_memory_gb`` of queue memory gets a larger ``%mem`` than a job that ran
     with ``memory_gb``.
 
-    A job that ran with at least ``max_memory_gb`` is taken to have been capped at ``max_memory_gb``, so its
-    submit-script memory is that of ``max_memory_gb`` with ``CAPPED_JOB_MEMORY_OVERHEAD``. A job of
-    ``new_memory_gb`` above ``max_memory_gb`` is capped as well. The ``%mem`` is the submit-script memory times the
-    headroom fraction of the attempted methods.
+    Either job is capped if its queue memory is ``max_memory_gb`` or more (see ``get_gaussian_input_memory_mib``),
+    so no memory raises the ``%mem`` of a job that ran with ``max_memory_gb``.
 
     Args:
         memory_gb (float): The queue memory, in GB, of the job that failed.
@@ -726,13 +770,8 @@ def gaussian_memory_raises_input_memory(memory_gb: float,
     Returns:
         bool: Whether the next job's ``%mem`` is larger.
     """
-    headroom = get_memory_headroom_fraction(ess_trsh_methods)
-    ran_capped = memory_gb >= max_memory_gb
-    input_memory_mib = math.floor(
-        submit_script_memory_mib(min(memory_gb, max_memory_gb), capped=ran_capped) * headroom)
-    new_input_memory_mib = math.floor(
-        submit_script_memory_mib(min(new_memory_gb, max_memory_gb), capped=new_memory_gb > max_memory_gb) * headroom)
-    return new_input_memory_mib > input_memory_mib
+    return get_gaussian_input_memory_mib(new_memory_gb, max_memory_gb, ess_trsh_methods) \
+        > get_gaussian_input_memory_mib(memory_gb, max_memory_gb, ess_trsh_methods)
 
 
 def prioritize_opt_methods(opt_methods, analytic_hessian: bool = True):
@@ -1266,7 +1305,8 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         Rungs 3 and 4 are skipped for methods without analytic second derivatives
         (``gaussian_method_has_analytic_hessian``), for which the adapter requests no ``calcfc``, and the Hessian
         options of earlier attempts are dropped when the attempted rungs are merged into a single ``opt=(...)``
-        keyword.
+        keyword. The merged options of the attempted rungs are the ``opt`` remedy of every pass whose job type the
+        ladder applies to, whatever the error of that pass.
         """
         context = self.context
         methods = self.ess_trsh_methods
@@ -1426,7 +1466,7 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         The new memory is the amount Gaussian asked for, or twice the current memory, capped at the node memory
         times ``job_max_server_node_memory_allocation``. The node memory is the ``memory`` entry of the server,
         which is 64 GB when it is not specified. The job cannot be troubleshooted when the request exceeds
-        the cap, or when the cap leaves no increase.
+        the cap, or when no memory within the cap raises the ``%mem`` of the input.
         """
         context = self.context
         job_status = context.job_status
@@ -1449,13 +1489,12 @@ class GaussianTroubleshooter(ESSTroubleshooter):
                              f'{context.label}. Gaussian requires about {requested_memory_gb} GB, above the '
                              f'node-memory cap ({max_mem_allocation:.2f} GB).')
             else:
-                self.memory = min(memory_gb * 2, max_mem_allocation)
-                memory_raised = self.memory > memory_gb
+                self.memory = cap_gaussian_memory_gb(memory_gb * 2, max_mem_allocation)
                 if requested_memory_gb is not None and gaussian_memory_raises_input_memory(
                         memory_gb, requested_memory_gb, max_mem_allocation, self.ess_trsh_methods):
-                    self.memory = max_mem_allocation if memory_gb >= max_mem_allocation else requested_memory_gb
-                    memory_raised = True
-                if memory_raised:
+                    self.memory = requested_memory_gb
+                if gaussian_memory_raises_input_memory(
+                        memory_gb, self.memory, max_mem_allocation, self.ess_trsh_methods):
                     logger.info(f'Troubleshooting {context.job_type} job in {context.software} for {context.label} '
                                 f'using more memory: {self.memory} GB instead of {memory_gb} GB')
                     self.ess_trsh_methods.append('memory')
@@ -1463,14 +1502,15 @@ class GaussianTroubleshooter(ESSTroubleshooter):
                     self.couldnt_trsh = True
                     self.output_errors.append(
                         f'Error: Could not troubleshoot {context.job_type} for {context.label}! Gaussian exhausted '
-                        f'memory even after ARC reached the configured node-memory cap '
-                        f'({max_mem_allocation:.2f} GB total allocation) while still reserving scheduler headroom. '
-                        f'Use a higher-memory node or lower the job cost; '
+                        f'the memory of a {memory_gb:.2f} GB job, and no job within the configured node-memory cap '
+                        f'({max_mem_allocation:.2f} GB total allocation) would give it more while still reserving '
+                        f'scheduler headroom. Use a higher-memory node or lower the job cost; '
                     )
                     logger.error(
                         f'Could not troubleshoot {context.job_type} job in {context.software} for {context.label}. '
-                        f'ARC already reached the configured node-memory cap ({max_mem_allocation:.2f} GB total '
-                        f'allocation) and still preserved Gaussian headroom.'
+                        f'No job within the configured node-memory cap ({max_mem_allocation:.2f} GB total '
+                        f'allocation) would give Gaussian more memory than this {memory_gb:.2f} GB job did while '
+                        f'still preserving its headroom.'
                     )
 
 

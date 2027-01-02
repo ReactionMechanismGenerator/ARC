@@ -1890,6 +1890,92 @@ class TestGaussianAdapterAcc2E(unittest.TestCase):
         self.assertNotIn('ultrafine', routes[1])
 
 
+class TestGaussianAdapterGridRemedy(unittest.TestCase):
+    """
+    Contains unit tests showing that a recorded int=grid=300590 remedy is written in the route of every job type.
+    """
+
+    def render(self, job_type, fine, trsh_methods, keyword=None):
+        """
+        Write the input of a job whose troubleshooting recorded the given methods, and return its route line.
+
+        Args:
+            job_type (str): The job type.
+            fine (bool): Whether the job uses the fine grid.
+            trsh_methods (list[str]): The troubleshooting methods, also given as the troubleshooting keywords.
+            keyword (str, optional): A route keyword given by the user.
+
+        Returns:
+            str: The route line of the written input file.
+        """
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterGridRemedy_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        level = Level(method='cbs-qb3') if job_type == 'composite' else Level(method='wb97xd', basis='def2tzvp')
+        species = ARCSpecies(label='ethanol', smiles='CCO')
+        kwargs = dict()
+        if job_type == 'scan':
+            species.determine_rotors()
+            kwargs['rotor_index'] = 0
+        elif job_type == 'directed_scan':
+            kwargs.update(torsions=[[0, 1, 2, 8]], dihedrals=[60.0], directed_scan_type='brute_force_opt')
+        elif job_type == 'irc':
+            kwargs['irc_direction'] = 'forward'
+        job = GaussianAdapter(execution_type='incore', job_type=job_type, level=level, project='test',
+                              project_directory=project_directory, species=[species], testing=True, fine=fine,
+                              ess_trsh_methods=list(trsh_methods),
+                              args={'trsh': {'trsh': list(trsh_methods)},
+                                    'keyword': {'general': keyword} if keyword else dict()}, **kwargs)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_the_grid_remedy_is_written_once_for_every_job_type(self):
+        """The remedy grid, and the Acc2E=14 remedy if there is one, are written once, in one integral keyword."""
+        for job_type in ('opt', 'conf_opt', 'optfreq', 'composite', 'freq', 'sp', 'conf_sp', 'stability', 'scan',
+                         'directed_scan', 'irc'):
+            for fine in (False, True):
+                for trsh_methods in (['int=grid=300590'], ['int=(Acc2E=14)', 'int=grid=300590']):
+                    with self.subTest(job_type=job_type, fine=fine, trsh_methods=trsh_methods):
+                        route = self.render(job_type=job_type, fine=fine, trsh_methods=trsh_methods)
+                        self.assertEqual(route.count('grid='), 1, msg=route)
+                        self.assertEqual(route.count('grid=300590'), 1, msg=route)
+                        self.assertEqual(len(re.findall(r'\bint(?:egral)?=', route)), 1, msg=route)
+                        self.assertEqual(route.count('Acc2E='), 1, msg=route)
+                        self.assertEqual(route.count('Acc2E=14'), len(trsh_methods) - 1, msg=route)
+
+    def test_a_directed_scan_without_an_integral_remedy_has_no_integral_keyword(self):
+        """A directed scan writes an integral keyword only for a remedy."""
+        self.assertNotIn('int', self.render(job_type='directed_scan', fine=False, trsh_methods=[]))
+        route = self.render(job_type='directed_scan', fine=False, trsh_methods=['int=(Acc2E=14)'])
+        self.assertIn('integral=(Acc2E=14)', route)
+        self.assertNotIn('grid=', route)
+
+    def test_the_remedies_of_a_directed_scan_are_merged_into_the_integral_keyword_of_the_user(self):
+        """
+        The route of a directed scan has one integral keyword. A remedy replaces the grid or the accuracy the user gave,
+        and the other options of the user are kept. Without a remedy the keyword of the user is written as given.
+        """
+        grid, acc2e = 'int=grid=300590', 'int=(Acc2E=14)'
+        for keyword, trsh_methods, expected in [
+                ('integral=(grid=superfinegrid)', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('integral=(grid=superfinegrid)', [acc2e, grid], {'grid=300590', 'Acc2E=14'}),
+                ('int=superfine', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('int=grid=99590', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('int=grid=-96032', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('Int(Grid=UltraFine, Acc2E=11)', [grid], {'grid=300590', 'Acc2E=11'}),
+                ('Integral=(SG1Grid,Acc2E=11,DKH2)', [acc2e, grid], {'grid=300590', 'Acc2E=14', 'DKH2'}),
+                ('integral=(grid=superfinegrid)', [acc2e], {'grid=superfinegrid', 'Acc2E=14'}),
+                ('integral=(grid=superfinegrid)', [], {'grid=superfinegrid'})]:
+            with self.subTest(keyword=keyword, trsh_methods=trsh_methods):
+                route = self.render(job_type='directed_scan', fine=False, trsh_methods=trsh_methods,
+                                    keyword=f'{keyword} pop=full')
+                clauses = re.findall(r'(?i)\bint(?:egral)?=?\((.*?)\)', route)
+                self.assertEqual(len(re.findall(r'(?i)\bint(?:egral)?[=(]', route)), 1, msg=route)
+                self.assertEqual(len(clauses), 1, msg=route)
+                self.assertEqual(sorted(option.strip() for option in clauses[0].split(',')), sorted(expected))
+                self.assertIn('pop=full', route)
+
+
 class TestGaussianAdapterOptLadder(unittest.TestCase):
     """
     P3: the opt=() clause the adapter renders from the MaxOptCycles remedy ladder must carry a
@@ -2517,12 +2603,12 @@ class TestGaussianAdapterAnalyticHessianGate(unittest.TestCase):
 
     def test_a_ts_optimization_without_an_analytic_hessian_logs_one_warning(self):
         """The estimated starting Hessian of a TS optimization is reported once per written input."""
-        with self.assertLogs(level='WARNING') as logs:
+        with self.assertLogs('arc', level='WARNING') as logs:
             self.render('ccsd(t)', basis='cc-pvdz', is_ts=True, rewrite=False)
         warnings = [record for record in logs.records if 'no analytic Hessian' in record.getMessage()]
         self.assertEqual(len(warnings), 1)
         self.assertIn('estimated Hessian', warnings[0].getMessage())
-        with self.assertNoLogs(level='WARNING'):
+        with self.assertNoLogs('arc', level='WARNING'):
             self.render('ccsd(t)', basis='cc-pvdz')
             self.render('wb97xd', basis='def2tzvp', is_ts=True)
 

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import ModuleType
 from unittest.mock import patch
 
 import arc.settings.settings as arc_settings
@@ -70,7 +71,9 @@ class TestLocalOverlaysDisabled(unittest.TestCase):
     def test_imported_pytest_is_not_a_session(self):
         """Having pytest in sys.modules, as a program that merely imports it does, does not skip the overlays."""
         self.environment()
-        self.assertIn('pytest', sys.modules)
+        modules_patch = patch.dict(sys.modules, {'pytest': sys.modules.get('pytest', ModuleType('pytest'))})
+        modules_patch.start()
+        self.addCleanup(modules_patch.stop)
         self.assertFalse(_local_overlays_disabled())
 
 
