@@ -10164,8 +10164,11 @@ H       1.07909286   -1.35116195   -0.33912189""")
             sched.run_job(label='iC3H7', job_type=job_type, level_of_theory=level, job_adapter='gaussian')
             return list(sched.job_dict['iC3H7'][job_type].values())[-1]
 
-        with patch.object(JobAdapter, '_dispatch_execution'), \
-                patch('arc.job.adapter.get_default_pool'), \
+        ssh = MagicMock()
+        ssh.submit_job.return_value = ('running', '123')
+        pool = MagicMock()
+        pool.borrow.return_value.__enter__.return_value = ssh
+        with patch('arc.job.adapter.get_default_pool', return_value=pool), \
                 patch.object(JobAdapter, 'write_initiated_job_to_csv_file'), \
                 patch.object(Scheduler, 'check_max_simultaneous_jobs_limit', return_value=SUBMIT):
             with patch('arc.job.adapter.get_arc_release', return_value=old):

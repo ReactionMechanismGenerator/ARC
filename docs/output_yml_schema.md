@@ -231,12 +231,16 @@ job_arc_releases:
   calcs/Species/CH4/sp_a8/output.out: null
 ```
 
-The keys are the log paths exactly as the records state them: `opt_log`, `coarse_opt_log`, `freq_log`, `sp_log`,
-`composite_log`, `neb_log`, `gsm_log`, each entry of `irc_logs`, and the `source_log` of each rotor scan. Two records or
-fields that name the same log share one entry. Screened conformers have no log path in the document, so
-`conformer_arc_releases` and `conformer_energy_arc_releases` of each record state theirs, in lockstep with `conformers`.
+The keys are the log paths exactly as the species and TS records state them: `opt_log`, `coarse_opt_log`, `freq_log`,
+`sp_log`, `composite_log`, `neb_log`, `gsm_log`, each entry of `irc_logs` and `ess_native_logs`, the `source_log` of each
+rotor scan and of each of `statmech.rejected_torsions` and `statmech.unresolved_torsions` (where directed scans appear),
+and the `log` of `wavefunction_stability`, `scf_reference` and the spin diagnostics. Two records or fields that name the
+same log share one entry. Jobs whose log the document does not name have no entry: the TS guesses that were not chosen and
+the single jobs of a directed scan. `conformer_ess_native_log` has none either, because a conformer that is run again
+replaces the logs in its folder: `conformer_arc_releases` and `conformer_energy_arc_releases` of each record state theirs, in lockstep with `conformers`.
 
-ARC writes `arc_release.yml` into a job's local folder when it submits or runs the job. A restarted ARC does not rewrite
+ARC writes `arc_release.yml` into a job's local folder when it submits or starts the job; a job that its adapter
+refuses, e.g. for a missing program, leaves the folder as it was. A restarted ARC does not rewrite
 the file of a job it only resumes tracking, and a pipe worker writes its own. A conformer that is run again reuses
 its folder, so ARC reads the file when it parses the conformer and keeps the result with the geometry and the energy.
 The value is `null` when the folder has no such file, which is so for every job run by an ARC that did not write it or

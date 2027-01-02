@@ -294,7 +294,6 @@ class GCNAdapter(JobAdapter):
         reason = engine_unavailable_reason()
         if reason:
             raise DependencyError(f'GCN is not available: {reason} (see {self.url}).')
-        self._log_job_execution()
         rxn = self.reactions[0]
         if not rxn.is_isomerization():
             return
@@ -319,6 +318,7 @@ class GCNAdapter(JobAdapter):
             save_yaml_file(path=self.yml_in_path, content=input_dict)
             self.legacy_queue_execution()
         elif exe_type == 'incore':
+            self._log_job_execution()
             for repetition in range(self.repetitions):
                 seed = TS_SEARCH_RANDOM_SEED + repetition
                 run_subprocess_locally(direction='F',

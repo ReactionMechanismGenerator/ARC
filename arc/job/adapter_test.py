@@ -718,7 +718,6 @@ class _MinimalAdapter(JobAdapter):
     def set_input_file_memory(self): pass
     def upload_during_execution(self): pass
     def _log_job_execution(self): pass
-    def write_arc_release_file(self): pass
 
 
 class TestWriteArcReleaseFile(unittest.TestCase):
@@ -749,6 +748,44 @@ class TestWriteArcReleaseFile(unittest.TestCase):
                 self.write('b' * 40)
         self.assertIn('Disk quota exceeded', logs.output[0])
         self.assertFalse(os.path.exists(self.path))
+
+    def make_job(self, execution_type):
+        """A Gaussian sp of the local server, with the record of an earlier job in its folder."""
+        job = GaussianAdapter(execution_type=execution_type, job_type='sp', level=Level(repr='hf/sto-3g'),
+                              project='test', project_directory=self.adapter.local_path, server='local',
+                              species=[ARCSpecies(label='H2O', smiles='O')], testing=True)
+        job.restarted = True
+        self.adapter.local_path = job.local_path
+        self.path = os.path.join(job.local_path, ARC_RELEASE_FILENAME)
+        self.write('a' * 40)
+        os.utime(self.path, (1000, 1000))
+        return job
+
+    def test_a_refused_job_keeps_the_record_of_the_earlier_job(self):
+        """Test that a job whose program is missing leaves the earlier record, and its file time, as they were"""
+        job = self.make_job('incore')
+        with patch('arc.job.adapters.gaussian.which', side_effect=ModuleNotFoundError('no Gaussian')):
+            with self.assertRaises(ModuleNotFoundError):
+                job.execute()
+        self.assertEqual(read_yaml_file(self.path)['arc_git_commit'], 'a' * 40)
+        self.assertEqual(os.path.getmtime(self.path), 1000)
+
+    def test_the_record_exists_before_the_job_can_run(self):
+        """Test that the record is that of the running ARC when a job is submitted and when an incore job starts"""
+        for execution_type, runner in [('queue', 'arc.job.adapter.submit_job'),
+                                       ('incore', 'arc.job.adapters.gaussian.execute_command')]:
+            with self.subTest(execution_type=execution_type):
+                job, seen = self.make_job(execution_type), list()
+
+                def run(*args, **kwargs):
+                    seen.append(read_yaml_file(self.path)['arc_git_commit'])
+                    return 'running', 1
+
+                with patch('arc.job.adapters.gaussian.which', return_value='/opt/g16'), patch(runner, side_effect=run), \
+                        patch('arc.job.adapter.get_arc_release',
+                              return_value={'arc_version': '1.1.0', 'arc_git_commit': 'b' * 40}):
+                    job.execute()
+                self.assertEqual(seen, ['b' * 40])
 
 
 class TestJobStatusWhenTheQueueCannotBeRead(unittest.TestCase):

@@ -28,7 +28,7 @@ from jsonschema.validators import validator_for
 
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, IRC_NOT_CONFIRMED_CAUSES, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_caution)
-from arc.common import ARC_PATH, ARC_TESTING_PATH, get_logger, read_yaml_file
+from arc.common import ARC_PATH, ARC_TESTING_PATH, get_logger, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
@@ -45,6 +45,7 @@ SCAN_LOG = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out')
 ORCA_SCAN_LOG = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'cc.txt')
 RESTART_YML = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'restart.yml')
 OPT_LOG = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+STABILITY_LOG = os.path.join(ARC_TESTING_PATH, 'stability', 'stable_unrestricted_doublet_ts.out')
 FREQ_LOG = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
 DOCUMENTS_WITHOUT_RING_AND_ROTOR_KEYS = os.path.join(ARC_TESTING_PATH, 'output_yml')
 ARKANE_PROVENANCE = ArkaneProvenance('3.3.0', '6b1368de6c19204c7ce4fda6fbecb05da4a0fe0e')
@@ -2005,6 +2006,61 @@ class TestArkaneAppliedExportsValidate(SchemaAssertionMixin, unittest.TestCase):
         self.assertNotIn('freq_frequencies_cm1_ess_order', document['species'][0])
         self.assertNotIn('reaction_coordinate_mode_index', document['species'][0])
         self.assert_valid(document)
+
+
+class TestEveryStatedLogHasAnArcRelease(unittest.TestCase):
+    """``job_arc_releases`` has a key for every log the document names, wherever it names it."""
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def add_log(self, name: str, source: str = OPT_LOG) -> str:
+        """Copy a log into a job folder of its own and return its path."""
+        path = os.path.join(self.project_directory, 'calcs', name, 'output.out')
+        os.makedirs(os.path.dirname(path))
+        save_yaml_file(os.path.join(os.path.dirname(path), 'arc_release.yml'),
+                       {'arc_version': '1.1.0', 'arc_git_commit': 'a' * 40})
+        shutil.copyfile(source, path)
+        return path
+
+    def stated_files(self, node: Any) -> set[str]:
+        """Every string in a part of the document, whatever its key, that is the path of a file of the run."""
+        if isinstance(node, dict):
+            return set().union(*(self.stated_files(value) for value in node.values()))
+        if isinstance(node, list):
+            return set().union(*(self.stated_files(value) for value in node))
+        return {node} if isinstance(node, str) and node \
+            and os.path.isfile(os.path.join(self.project_directory, node)) else set()
+
+    def test_every_log_path_in_the_document_is_a_key(self):
+        """Logs of jobs, IRCs, used, rejected and unresolved scans, and the stability analysis are all keys."""
+        species, ts = make_rich_species(), make_transition_state()
+        rotors = species.rotors_dict
+        rotors[0]['scan_path'] = self.add_log('scan_used', SCAN_LOG)
+        rotors[2]['scan_path'] = self.add_log('scan_rejected', SCAN_LOG)
+        rotors[3] = {'success': None, 'scan': [4, 5, 6, 7], 'pivots': [5, 6], 'symmetry': None, 'type': 'HinderedRotor',
+                     'scan_path': self.add_log('scan_unresolved', SCAN_LOG), 'dimensions': 1, 'invalidation_reason': ''}
+        for guess in ts.ts_guesses:
+            guess.log_path = self.add_log('gsm')
+        logs = {key: self.add_log(f'species_{key}', FREQ_LOG if key == 'freq' else OPT_LOG)
+                for key in ('geo', 'geo_coarse', 'freq', 'sp', 'composite')}
+        logs['stability'] = self.add_log('stability', STABILITY_LOG)
+        ts_logs = {'geo': self.add_log('ts_opt'), 'irc': [self.add_log('irc_f'), self.add_log('irc_r')],
+                   'irc_directions': ['forward', 'reverse']}
+        document = build_output_document(
+            project_directory=self.project_directory, species_dict={'sBuOH': species, 'TS0': ts},
+            output_dict={'sBuOH': {'convergence': True, 'paths': logs, 'job_types': {'opt': True, 'rotors': True}},
+                         'TS0': {'convergence': True, 'paths': ts_logs, 'job_types': {'opt': True, 'irc': True}}},
+            reactions=[make_reaction()], opt_level=Level(method='wb97xd', basis='def2tzvp', software='gaussian'))
+        releases = document.pop('job_arc_releases')
+        record = document['species'][0]
+        self.assertIn('source_log', record['statmech']['rejected_torsions'][0])
+        self.assertIn('source_log', record['statmech']['unresolved_torsions'][0])
+        self.assertIsNotNone(record['wavefunction_stability']['log'])
+        self.assertEqual(len(self.stated_files(document)), 13)
+        self.assertEqual(self.stated_files(document) - set(releases), set())
+        self.assertNotIn(None, releases.values())
 
 
 class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase):

@@ -279,7 +279,6 @@ class JobAdapter(ABC):
         ``arc/job/pipe/pipe_coordinator.py:77``); the pool is the
         leverage available short of full remote-pipe support.
         """
-        self.write_arc_release_file()
         execution_type = JobExecutionTypeEnum(self.execution_type)
         use_shared_ssh = (
             execution_type == JobExecutionTypeEnum.queue
@@ -306,9 +305,10 @@ class JobAdapter(ABC):
     def write_arc_release_file(self) -> None:
         """
         Record the version and git commit of the running ARC, which wrote the job's input, in the job's local folder
-        (``ARC_RELEASE_FILENAME``). Called when the job is executed, so a job that a restarted ARC only resumes
-        tracking keeps the record of the ARC that submitted it. A record of an earlier job in the same folder is
-        removed first. A failure is logged as a warning and does not stop the job, which then has no record.
+        (``ARC_RELEASE_FILENAME``). Called when the job is submitted or started, so a job that a restarted ARC only
+        resumes tracking keeps the record of the ARC that submitted it, and a job that its adapter refuses leaves the
+        folder as it was. A record of an earlier job in the same folder is removed first. A failure is logged as a
+        warning and does not stop the job, which then has no record.
         """
         path = os.path.join(self.local_path, ARC_RELEASE_FILENAME)
         try:
@@ -1200,8 +1200,10 @@ class JobAdapter(ABC):
 
     def _log_job_execution(self):
         """
-        Log executing this job.
+        Log executing this job and record the ARC that runs it, see :meth:`write_arc_release_file`. An adapter calls it
+        once it can no longer refuse the job, before the job is submitted or writes any output.
         """
+        self.write_arc_release_file()
         info = ''
         if self.fine:
             info += ' (fine opt)'

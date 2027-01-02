@@ -57,7 +57,7 @@
       ]
     },
     "job_arc_releases": {
-      "description": "Which ARC ran each job, keyed by the run-relative log path as the records of species and transition_states state it: opt_log, coarse_opt_log, freq_log, sp_log, composite_log, neb_log, gsm_log, every entry of irc_logs and the source_log of every rotor scan. The header's arc_version and arc_git_commit name the ARC that wrote this document, which after a restart may be another one. A value is null when the job has no record of the ARC that ran it (e.g. a job run by an ARC that did not record it, a log older than the record in its folder, or a log given by the user). Absent from documents of earlier 1.4 writers, where nothing is known about any job.",
+      "description": "Which ARC ran each job, keyed by the run-relative log path as the records of species and transition_states state it: every log path in them, which are opt_log, coarse_opt_log, freq_log, sp_log, composite_log, neb_log, gsm_log, every entry of irc_logs and ess_native_logs, every source_log (rotor scans, rejected and unresolved torsions) and every log (wavefunction_stability, scf_reference, spin diagnostics). conformer_ess_native_log is not included: see conformer_arc_releases. The header's arc_version and arc_git_commit name the ARC that wrote this document, which after a restart may be another one. A value is null when the job has no record of the ARC that ran it (e.g. a job run by an ARC that did not record it, a log older than the record in its folder, or a log given by the user). Absent from documents of earlier 1.4 writers, where nothing is known about any job.",
       "type": "object",
       "additionalProperties": {
         "anyOf": [

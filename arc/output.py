@@ -91,7 +91,6 @@ from arc.parser_evidence import (
 
 logger = get_logger()
 
-JOB_LOG_KEYS = ('opt_log', 'coarse_opt_log', 'freq_log', 'sp_log', 'composite_log', 'neb_log', 'gsm_log')
 LEVEL_JOB_KEYS = ('opt', 'freq', 'sp', 'composite', 'irc')
 INPUT_OPTIONS_JOB_KEYS = ('opt', 'freq', 'sp', 'composite')
 LEVEL_DICT_STRIPPED_KEYS = ('repr', 'compatible_ess')
@@ -420,18 +419,37 @@ GSM_XTB_SCAN_LINE_LIMIT = 800
 
 def _get_job_arc_releases(records: list[dict], project_directory: str) -> dict[str, dict | None]:
     """
-    Which ARC ran each job whose log the species and TS records name (``JOB_LOG_KEYS``, ``irc_logs`` and the
-    ``source_log`` of each rotor scan), keyed by the run-relative log path as the records state it.
+    Which ARC ran each job whose log the species and TS records name (see ``_get_stated_logs``), keyed by the
+    run-relative log path as the records state it.
 
     A value is the ``arc_version`` and ``arc_git_commit`` recorded in the job's folder (``read_arc_release``), or
     ``None`` for a job with no record.
     """
+    return {log: read_arc_release(os.path.join(project_directory, log)) for log in _get_stated_logs(records)}
+
+
+def _get_stated_logs(node: Any) -> list[str]:
+    """
+    The log paths stated anywhere in a part of the document: the values of every ``log`` key and of every key that
+    ends with ``_log`` or ``_logs``, a list or a mapping of paths included.
+
+    ``conformer_ess_native_log`` is left out. A later job of a conformer replaces the logs in its folder, so the ARC
+    of the log on disk need not be that of the conformer, which ``conformer_arc_releases`` states.
+    """
+    if isinstance(node, (list, tuple)):
+        return [log for item in node for log in _get_stated_logs(item)]
+    if not isinstance(node, dict):
+        return list()
     logs = list()
-    for record in records:
-        logs.extend(record.get(key) for key in JOB_LOG_KEYS)
-        logs.extend(record.get('irc_logs') or list())
-        logs.extend(scan.get('source_log') for scan in record.get('rotor_scans') or list())
-    return {log: read_arc_release(os.path.join(project_directory, log)) for log in logs if log}
+    for key, value in node.items():
+        if key == 'conformer_ess_native_log':
+            continue
+        if key == 'log' or str(key).endswith(('_log', '_logs')):
+            paths = value.values() if isinstance(value, dict) else value if isinstance(value, list) else [value]
+            logs.extend(path for path in paths if isinstance(path, str) and path)
+        else:
+            logs.extend(_get_stated_logs(value))
+    return logs
 
 
 def _gsm_xtbout_paths(gsm_log: str | None, project_directory: str) -> list[str]:

@@ -260,6 +260,7 @@ class MockAdapter(JobAdapter):
         """
         Execute a job incore.
         """
+        self._log_job_execution()
         input = read_yaml_file(os.path.join(self.local_path, input_filenames[self.job_adapter]))
         xyz = str_to_xyz(input['xyz'])
         e_elect = 0.0 if not self.species[0].is_ts else 50
