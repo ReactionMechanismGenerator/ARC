@@ -62,6 +62,7 @@ from arc.statmech.arkane import (
     count_harmonic_fallback_torsions, find_best_across_files, get_harmonic_fallback_torsions,
     get_qm_corrections_files, normalize_statmech_failure, STATMECH_FAILURE_KEY,
 )
+from arc.statmech.bac_report import write_bac_report
 from arc.parser_evidence import (
     EVIDENCE_FILENAME,
     EVIDENCE_SCHEMA_NAME,
@@ -136,6 +137,7 @@ def write_output_yml(
 ) -> None:
     """
     Write the consolidated output.yml to <project_directory>/output/output.yml.
+    The BAC report is written after it, from the same corrections.
 
     Non-converged species appear with ``converged: false`` and null result fields.
     Monoatomic species have null for all freq/statmech fields (not absent).
@@ -312,6 +314,8 @@ def write_output_yml(
             logger.debug(f'Failed to remove temporary output file {tmp_path}', exc_info=True)
         raise
     logger.info(f'Wrote consolidated results to {out_path}')
+    write_bac_report(species_dict=species_dict, species_records=doc['species'],
+                     species_corrections=species_corrections, bac_type=bac_type, output_directory=out_dir)
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
