@@ -252,8 +252,6 @@ class OpenbabelAdapter(JobAdapter):
         """
         Execute a job incore.
         """
-        self._log_job_execution()
-
         if "freq" in self.job_type:
             raise NotImplementedError("Openbabel does not contain a frequency calculation option.\n"
                                       "Use another ESS from the available options.")
@@ -264,6 +262,7 @@ class OpenbabelAdapter(JobAdapter):
             raise ValueError(f'Given wrong settings in input: {ob_default_settings}\n'
                              f'Fix input file or settings and try again.')
 
+        self._log_job_execution()
         self.write_input_file(ob_default_settings)
         # BABEL_LIBDIR/BABEL_DATADIR are set by arc.settings.settings at import time
         output = subprocess.run(

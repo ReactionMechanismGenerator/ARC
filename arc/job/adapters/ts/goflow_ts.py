@@ -287,7 +287,6 @@ class GoFlowAdapter(JobAdapter):
 
     def execute_incore(self):
         """Execute the GoFlow job locally (in-process subprocess)."""
-        self._log_job_execution()
         self.initial_time = self.initial_time if self.initial_time else datetime.datetime.now()
         self.execute_goflow()
         self.final_time = datetime.datetime.now()
@@ -376,6 +375,7 @@ class GoFlowAdapter(JobAdapter):
                 self.legacy_queue_execution()
                 continue
 
+            self._log_job_execution()
             cmd = [GOFLOW_PYTHON, GOFLOW_SCRIPT_PATH, '--yml_in_path', self.yml_in_path]
             try:
                 result = run_with_timeout(cmd, shell=False, executable=None, timeout=timeout_s, capture=False)

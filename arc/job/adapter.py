@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, ContextManager
 import numpy as np
 
 from arc.checks.common import get_conformer_job_name
-from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
+from arc.common import (ARC_PATH, ARC_RELEASE_FILENAME, convert_to_hours, get_arc_release, get_logger, read_yaml_file,
+                        save_yaml_file)
 from arc.exceptions import JobError, QueueQueryError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
@@ -278,6 +279,23 @@ class JobAdapter(ABC):
             self._dispatch_execution(execution_type)
         if not self.restarted:
             self.write_initiated_job_to_csv_file()
+
+    def write_arc_release_file(self) -> None:
+        """
+        Record the version and git commit of the running ARC, which wrote the job's input, in the job's local folder
+        (``ARC_RELEASE_FILENAME``). Called when the job is submitted or started, so a job that a restarted ARC only
+        resumes tracking keeps the record of the ARC that submitted it, and a job that its adapter refuses leaves the
+        folder as it was. A record of an earlier job in the same folder is removed first. A failure is logged as a
+        warning and does not stop the job, which then has no record.
+        """
+        path = os.path.join(self.local_path, ARC_RELEASE_FILENAME)
+        try:
+            if os.path.lexists(path):
+                os.remove(path)
+            save_yaml_file(path=path, content=get_arc_release())
+        except OSError as e:
+            logger.warning(f'Could not record the ARC release of job {self.job_name} in {path}: '
+                           f'{type(e).__name__}: {e}')
 
     def _open_or_borrow_ssh(self) -> ContextManager[SSHClient]:
         """Return a context manager yielding an :class:`SSHClient` for ``self.server``,
@@ -1136,8 +1154,10 @@ class JobAdapter(ABC):
 
     def _log_job_execution(self):
         """
-        Log executing this job.
+        Log executing this job and record the ARC that runs it, see :meth:`write_arc_release_file`. An adapter calls it
+        once it can no longer refuse the job, before the job is submitted or writes any output.
         """
+        self.write_arc_release_file()
         info = ''
         if self.fine:
             info += ' (fine opt)'

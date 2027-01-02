@@ -14,6 +14,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from arc.common import read_arc_release
 from arc.job.pipe.pipe_state import (
     TaskOwnershipError,
     TaskState,
@@ -164,6 +165,18 @@ class TestRunTask(unittest.TestCase):
             result = json.load(f)
         self.assertEqual(result['status'], 'FAILED')
         self.assertIsNotNone(result['failure_class'])
+
+    def test_the_worker_records_its_own_arc_release_beside_the_output(self):
+        """The attempt's output folder names the ARC that the worker ran, which wrote the task's input."""
+        spec = _make_h2o_spec('sp_release')
+        initialize_task(self.tmpdir, spec)
+        state, token = self._claim('sp_release')
+        release = {'arc_version': '1.1.0', 'arc_git_commit': 'c' * 40}
+        with patch('arc.job.adapter.get_arc_release', return_value=release):
+            run_task(self.tmpdir, 'sp_release', state, 'test-worker', token)
+        with open(os.path.join(get_task_attempt_dir(self.tmpdir, 'sp_release', 0), 'result.json')) as f:
+            output_path = json.load(f)['canonical_output_path']
+        self.assertEqual(read_arc_release(output_path), release)
 
     def test_output_preservation(self):
         spec = _make_h2o_spec('sp_h2o_out')

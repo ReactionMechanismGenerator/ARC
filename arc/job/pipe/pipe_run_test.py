@@ -24,7 +24,7 @@ from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, T
 from arc.job.pipe.pipe_run import (PipeRun, build_rotor_scan_1d_tasks, local_cpu_budget,
                                    local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_RELEASE_FILENAME, ARC_TESTING_PATH, save_yaml_file
 from arc.level import Level
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
@@ -973,6 +973,24 @@ class TestIngestConformerProvenance(unittest.TestCase):
             json.dump({'canonical_output_path': log or self.log, 'input_options': input_options}, f)
         ingest_function('run_0', self.pipe_root, spec, state, {'methylamine': self.species}, 'methylamine',
                         conformer_index)
+
+    def test_conformer_tasks_record_the_arc_release_of_their_worker(self):
+        """Test that a piped conf_opt records the ARC beside its log for both values, a conf_sp for the energy only"""
+        log = os.path.join(self.pipe_root, 'output.out')
+        shutil.copy(self.log, log)
+        self.ingest(pipe_run_module._ingest_conf_opt, 'conf_opt', self.CONF_OPT, 1, log=log)
+        self.assertEqual(self.species.conformer_arc_releases, [None, None])
+        self.assertNotIn('arc_release', self.species.conformer_energy_sources[1])
+        for ingest_function, family, level, commit in [
+                (pipe_run_module._ingest_conf_opt, 'conf_opt', self.CONF_OPT, 'a' * 40),
+                (pipe_run_module._ingest_conf_sp, 'conf_sp', self.CONF_SP, 'b' * 40)]:
+            release = {'arc_version': '1.1.0', 'arc_git_commit': commit}
+            save_yaml_file(os.path.join(self.pipe_root, ARC_RELEASE_FILENAME), release)
+            shutil.copy(self.log, log)
+            self.ingest(ingest_function, family, level, 1, log=log)
+            self.assertEqual(self.species.conformer_energy_sources[1]['arc_release'], release)
+        self.assertEqual(self.species.conformer_arc_releases,
+                         [None, {'arc_version': '1.1.0', 'arc_git_commit': 'a' * 40}])
 
     def test_conformer_tasks_record_the_options_their_worker_reported(self):
         """Test that a piped conf_opt states its options for the geometry and energy, a conf_sp for the energy only"""
