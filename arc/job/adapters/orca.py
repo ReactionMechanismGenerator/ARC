@@ -19,7 +19,7 @@ from arc.common import (count_electrons,
                         )
 from arc.exceptions import InputError
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter, constraint_type_dict
+from arc.job.adapter import JobAdapter, SolvationSupport, constraint_type_dict
 from arc.job.adapters.common import (_initialize_adapter,
                                      adopted_reference_is_unrestricted,
                                      derived_instability_breaks_spin_symmetry,
@@ -174,6 +174,9 @@ class OrcaAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.models
+    solvation_models = ('smd', 'cpcm')
 
     check_file_name = 'input.gbw'
     guess_file_name = 'guess.gbw'
@@ -608,7 +611,7 @@ end
 end
 """,
                                 key1='block')
-            elif self.level.solvation_method.lower() in ['pcm', 'cpcm']:
+            elif self.level.solvation_method.lower() == 'cpcm':
                 self.add_to_args(val=f"""
 !CPCM({self.level.solvent})
 """,

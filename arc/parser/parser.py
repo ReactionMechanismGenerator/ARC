@@ -213,6 +213,12 @@ parse_e_elect = make_parser(
     error_message='Could not parse e_elect from {path}',
 )
 
+explain_missing_e_elect = make_parser(
+    parse_method='explain_missing_e_elect',
+    return_type=str | None,
+    error_message='Could not explain a missing e_elect in {path}',
+)
+
 parse_zpe_correction = make_parser(
     parse_method='parse_zpe_correction',
     return_type=float | None,

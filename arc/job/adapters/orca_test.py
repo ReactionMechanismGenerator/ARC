@@ -204,6 +204,28 @@ end
 """
         self.assertEqual(content_3, job_3_expected_input_file)
 
+    def test_an_unsupported_solvation_model_is_refused(self):
+        """A solvation model ORCA cannot apply raises instead of writing an input without it."""
+        for model in ['cosmo', 'alpb', 'pcm', 'iefpcm', 'made_up_model']:
+            with self.subTest(model=model):
+                project_directory = os.path.join(self.scratch_dir, f'test_OrcaAdapter_solv_{model}')
+                with self.assertRaises(InputError) as raised:
+                    OrcaAdapter(execution_type='queue',
+                                job_type='sp',
+                                level=Level(method='wb97x-d3', basis='def2-tzvp',
+                                            solvation_method=model, solvent='water'),
+                                project='test_solv',
+                                project_directory=project_directory,
+                                species=[ARCSpecies(label='OH', smiles='[OH]')],
+                                testing=True,
+                                )
+                message = str(raised.exception)
+                self.assertIn(model, message)
+                self.assertIn('orca', message.lower())
+                written = [name for _, _, names in os.walk(project_directory) for name in names
+                           if name == input_filenames['orca']]
+                self.assertEqual(written, [])
+
     def test_write_input_file_f12_with_cabs(self):
         """F12 sp_level with a cabs basis emits the CABS token on the ! line."""
         job_f12 = OrcaAdapter(execution_type='queue',

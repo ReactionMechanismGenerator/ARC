@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.schema module
 """
 
+import ast
 import copy
 import glob
 import importlib
@@ -13,17 +14,19 @@ import logging
 import os
 import shutil
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
 import yaml
 from pydantic import ValidationError
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_PATH, VERSION, get_logger, read_yaml_file
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_PATH, VERSION, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.main import ARC, check_rotor_scan_resolution
 from arc.reaction import ARCReaction
+from arc.scheduler import Scheduler, get_level_name
 from arc.schema import (ARCInput, BACTypeEnum, JobTypes, Reaction, Species, get_arc_input_keys,
                         validate_input_dict)
 from arc.settings.settings import default_job_types
@@ -99,6 +102,23 @@ def _normalize_transient_mol_atom_ids(obj):
     if isinstance(obj, list):
         return [_normalize_transient_mol_atom_ids(v) for v in obj]
     return obj
+
+
+def _get_written_keys(method, dict_name: str) -> set[str]:
+    """
+    Get every constant key that a method assigns into a dictionary, including conditionally written keys.
+
+    Args:
+        method: The method whose source is read.
+        dict_name (str): The dictionary as it is spelled in the source, e.g., ``'self.restart_dict'``.
+
+    Returns:
+        set[str]: The written keys.
+    """
+    tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
+    return {node.slice.value for node in ast.walk(tree)
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+            and isinstance(node.slice, ast.Constant) and ast.unparse(node.value) == dict_name}
 
 
 class TmpDirTestCase(unittest.TestCase):
@@ -462,6 +482,27 @@ class TestARCInput(TmpDirTestCase):
         self.assertIsNone(restart_dict['e_confs'])
         validated = validate_input_dict(copy.deepcopy(restart_dict))
         self.assertIsNone(validated['e_confs'])
+
+    def test_keep_failed_irc_rates_defaults_to_false_and_round_trips_through_arcs_own_restart(self):
+        """Test that keep_failed_irc_rates is off by default, strict, and survives ARC's restart file."""
+        tmp_dir = self.make_tmp_dir()
+        self.assertIs(ARCInput(project='p').keep_failed_irc_rates, False)
+        self.assertIs(ARCInput(project='p', keep_failed_irc_rates=True).keep_failed_irc_rates, True)
+        with self.assertRaises(ValidationError):
+            ARCInput(project='p', keep_failed_irc_rates='yes')
+
+        default_arc = ARC(project='keep_default', project_directory=os.path.join(tmp_dir, 'default'))
+        self.assertIs(default_arc.keep_failed_irc_rates, False)
+        self.assertNotIn('keep_failed_irc_rates', default_arc.as_dict())
+
+        arc_object = ARC(project='keep_round_trip', keep_failed_irc_rates=True,
+                         project_directory=os.path.join(tmp_dir, 'first'))
+        restart_dict = arc_object.as_dict()
+        self.assertIs(restart_dict['keep_failed_irc_rates'], True)
+        validated = validate_input_dict(copy.deepcopy(restart_dict))
+        self.assertIs(validated['keep_failed_irc_rates'], True)
+        validated['project_directory'] = os.path.join(tmp_dir, 'second')
+        self.assertIs(ARC(**validated).keep_failed_irc_rates, True)
 
     def test_specific_job_type_must_be_a_known_job_type(self):
         """Test that specific_job_type is validated against the job-type vocabulary at load time.
@@ -914,11 +955,10 @@ class TestSchemaDrift(unittest.TestCase):
     def test_species_as_dict_keys_are_modeled(self):
         """Drift guard: every key ARCSpecies.as_dict() writes must be modeled by Species.
 
-        ``ARCSpecies.as_dict()`` emits most keys conditionally, so a default-valued species exercises
-        only part of the restart shape. The stability attributes below are therefore populated before
-        collecting the keys: left at their defaults they are omitted, and the guard would pass while
-        the schema silently failed to model them.
+        ``ARCSpecies.as_dict()`` writes most keys conditionally, so the keys are read from its source.
+        The keys that populated species emit must all be among them.
         """
+        written_keys = _get_written_keys(ARCSpecies.as_dict, 'species_dict')
         spc = ARCSpecies(label='vinoxy', smiles='C=C[O]')
         spc.derived_stability_verdict = {'stable': False}
         spc.scf_references = {'opt_a1234': 'uhf'}
@@ -926,10 +966,10 @@ class TestSchemaDrift(unittest.TestCase):
         spc.stability_pending_opt_job = 'opt_a1234'
         spc.stability_reoptimized = True
         ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0')
-        emitted_keys = set(spc.as_dict().keys()) | set(ts.as_dict().keys())
-        self.assertTrue(emitted_keys.issubset(set(Species.model_fields)),
-                        (f'ARC writes a species key the schema does not model — add it to arc/schema.py or '
-                         f'restarts will break. Unmodeled: {sorted(emitted_keys - set(Species.model_fields))}'))
+        self.assertLessEqual(set(spc.as_dict()) | set(ts.as_dict()), written_keys)
+        self.assertEqual(written_keys - set(Species.model_fields), set(),
+                         'ARC writes a species key the schema does not model; add it to arc/schema.py or '
+                         'restarts will break.')
 
     def test_the_deduced_state_of_a_ts_survives_validation(self):
         """Test that a restarted TS still knows, after validation, which of its values the user did not state"""
@@ -951,10 +991,19 @@ class TestSchemaDrift(unittest.TestCase):
                            p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
         tied_keys = set(tied.as_dict().keys())
         self.assertIn('family_tie', tied_keys)
-        emitted_keys = set(rxn.as_dict().keys()) | tied_keys
-        self.assertTrue(emitted_keys.issubset(set(Reaction.model_fields)),
-                        (f'ARC writes a reaction key the schema does not model — add it to arc/schema.py or '
-                         f'restarts will break. Unmodeled: {sorted(emitted_keys - set(Reaction.model_fields))}'))
+        written_keys = _get_written_keys(ARCReaction.as_dict, 'reaction_dict')
+        self.assertLessEqual(set(rxn.as_dict()) | tied_keys, written_keys)
+        self.assertEqual(written_keys - set(Reaction.model_fields), set(),
+                         'ARC writes a reaction key the schema does not model; add it to arc/schema.py or '
+                         'restarts will break.')
+
+    def test_restart_file_keys_are_modeled(self):
+        """Drift guard: every top-level key ARC and the Scheduler write into restart.yml must be modeled by ARCInput"""
+        arc_keys = _get_written_keys(ARC.as_dict, 'restart_dict')
+        scheduler_keys = _get_written_keys(Scheduler.save_restart_dict, 'self.restart_dict')
+        self.assertIn('project', arc_keys)
+        self.assertIn('running_jobs', scheduler_keys)
+        self.assertEqual((arc_keys | scheduler_keys) - set(ARCInput.model_fields), set())
 
     def test_rotor_scan_resolution_schema_matches_arcs_own_check(self):
         """Test that the schema and arc.main.check_rotor_scan_resolution() agree on every value, incl. non-numbers"""
@@ -1016,6 +1065,24 @@ class TestRoundTrip(TmpDirTestCase):
         self.assertEqual(validated['species'][0]['skipped_methods'], {'autotst': 'AUTOTST_PYTHON is not set'})
         restored = ARCSpecies(species_dict=validated['species'][0])
         self.assertEqual(restored.skipped_methods, {'autotst': 'AUTOTST_PYTHON is not set'})
+
+    def test_a_restart_species_with_a_final_energy_validates(self):
+        """Test that a species and a TS with an sp_level survive a round trip through a restart file"""
+        failure = {'adapter': 'heuristics', 'exception_type': 'KeyError', 'message': 'None'}
+        spc = ARCSpecies(label='H2', smiles='[H][H]')
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0')
+        ts.ts_adapter_failures.append(failure)
+        for species in (spc, ts):
+            species.e_elect = -3000.5
+            species.sp_level = get_level_name('ccsd(t)-f12/cc-pvtz-f12')
+        restart_path = os.path.join(self.make_tmp_dir(), 'restart.yml')
+        save_yaml_file(path=restart_path, content={'project': 'p', 'species': [spc.as_dict(), ts.as_dict()]})
+        validated = validate_input_dict(read_yaml_file(restart_path))
+        restored_spc, restored_ts = [ARCSpecies(species_dict=species) for species in validated['species']]
+        for species in (restored_spc, restored_ts):
+            self.assertEqual(species.sp_level, 'ccsd(t)-f12/cc-pvtz-f12')
+            self.assertEqual(species.e_elect, -3000.5)
+        self.assertEqual(restored_ts.ts_adapter_failures, [failure])
 
     def test_restart_thermo_runtime_keys_preserved(self):
         """Test that runtime restart keys survive validation as modeled fields"""

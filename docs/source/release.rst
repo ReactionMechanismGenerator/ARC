@@ -3,6 +3,21 @@
 Release notes
 =============
 
+ARC 2.0.0
+^^^^^^^^^
+
+- Changes to reported energies, compared with development versions since August 2025:
+
+  - For Molpro CCSD(T)-F12 with a double or triple zeta basis set, ARC now always reports the F12a
+    energy, as Arkane does, and not the F12b energy. F12a is lower, by 8 to 51 kJ/mol in the outputs we
+    compared.
+    See :ref:`Which energy ARC reads from a Molpro output <molpro_energies>`. #1181
+  - For Molpro MRCI, ARC now reports the Davidson-corrected energy wherever the output has one, as
+    Arkane does. It is lower than the MRCI energy, by 66.93 kJ/mol for hydrazine. #1181
+  - If the single-point and optimization levels are the same Molpro level, ARC now runs a separate
+    single-point job for each species. #1181
+
+
 ARC 1.1.0
 ^^^^^^^^^
 

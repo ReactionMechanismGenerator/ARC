@@ -25,7 +25,7 @@ import numpy as np
 
 from arc.checks.common import get_conformer_job_name
 from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
-from arc.exceptions import JobError, QueueQueryError
+from arc.exceptions import InputError, JobError, QueueQueryError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
                            check_job_status,
@@ -41,6 +41,7 @@ from arc.job.trsh import determine_ess_status
 from arc.species.vectors import calculate_dihedral_angle
 
 if TYPE_CHECKING:
+    from arc.level import Level
     from arc.species import ARCSpecies
 
 logger = get_logger()
@@ -156,6 +157,21 @@ class JobExecutionTypeEnum(str, Enum):
     pipe = 'pipe'
 
 
+class SolvationSupport(str, Enum):
+    """
+    How a job adapter treats the solvation model of its level.
+
+    ``models``: applies the models in ``solvation_models`` and refuses any other.
+    ``pass_through``: hands the model name to the engine as written, and the engine validates it.
+    ``exempt``: computes no energy of the level, so a solvation model does not apply.
+    ``warn``: drops the model with a warning; used by TS-guess adapters whose guess is refined later.
+    """
+    models = 'models'
+    pass_through = 'pass_through'
+    exempt = 'exempt'
+    warn = 'warn'
+
+
 class JobAdapter(ABC):
     """
     An abstract class for job adapters.
@@ -170,6 +186,8 @@ class JobAdapter(ABC):
 
     check_file_name = 'check.chk'
     guess_file_name = 'check.chk'
+    solvation_support: SolvationSupport | None = None
+    solvation_models: tuple[str, ...] = ()
 
     @abstractmethod
     def write_input_file(self) -> None:
@@ -464,9 +482,67 @@ class JobAdapter(ABC):
             return None
         return checkfile
 
+    @classmethod
+    def get_solvation_refusal(cls,
+                              level: Level | None,
+                              job_type: str | None = None,
+                              is_ts: bool = False,
+                              ) -> str | None:
+        """
+        Get the reason this adapter refuses the solvation model of a level, by the adapter's declaration.
+        The input check, the pipe planner and each job ask this method.
+
+        Every adapter declares ``solvation_support``, see :class:`SolvationSupport`. An adapter that
+        declares nothing refuses any solvated level. An adapter whose answer depends on the job overrides this method.
+
+        Args:
+            level (Level): The level of theory.
+            job_type (str, optional): The job's type.
+            is_ts (bool, optional): Whether the job is of a TS.
+
+        Returns:
+            str | None: The error message, or ``None`` if the adapter does not refuse the level.
+        """
+        method = getattr(level, 'solvation_method', None)
+        if method is None:
+            return None
+        support = cls.solvation_support
+        if support in (SolvationSupport.pass_through, SolvationSupport.exempt, SolvationSupport.warn):
+            return None
+        if support == SolvationSupport.models and method.lower() in cls.solvation_models:
+            return None
+        supported = ', '.join(cls.solvation_models) if support == SolvationSupport.models else ''
+        reason = f'it supports only: {supported}' if supported \
+            else 'it supports no solvation model' if support == SolvationSupport.models \
+            else 'it declares no solvation support'
+        return f'The {cls.__name__} job adapter cannot apply the solvation method "{method}" ' \
+               f'(solvent "{level.solvent}"): {reason}. Choose a supported solvation method, ' \
+               f'or a level for an adapter that supports "{method}".'
+
+    def check_solvation_support(self) -> None:
+        """
+        Refuse a solvation model this adapter cannot apply, before any input file is written,
+        see :meth:`get_solvation_refusal`. A job with no species, such as a TS search, is no job of a TS.
+
+        Raises:
+            InputError: If the level has a solvation model the adapter cannot apply.
+        """
+        level, species = getattr(self, 'level', None), getattr(self, 'species', None)
+        refusal = self.get_solvation_refusal(level, job_type=getattr(self, 'job_type', None),
+                                             is_ts=bool(species) and species[0].is_ts)
+        if refusal is not None:
+            raise InputError(refusal)
+        method = getattr(level, 'solvation_method', None)
+        if method is not None and self.solvation_support == SolvationSupport.warn:
+            logger.warning(f'The {type(self).__name__} job adapter cannot apply the solvation method "{method}" '
+                           f'(solvent "{level.solvent}"); this TS guess is computed in the gas phase.')
+
     def set_file_paths(self) -> None:
         """
         Set local and remote job file paths.
+
+        Checks the solvation model first (see :meth:`check_solvation_support`): every adapter calls this
+        method from its constructor before it writes any file.
 
         The remote path is rooted at the server's ``path`` setting, joined with the user name,
         and is used verbatim: a path is a path on the server, and the case it is written in is
@@ -474,6 +550,7 @@ class JobAdapter(ABC):
         directory, which is where both the remote shell and SFTP resolve it, and which
         :meth:`_warn_about_a_relative_remote_path` reports once per server.
         """
+        self.check_solvation_support()
         folder_name = 'TS_guesses' if self.reactions is not None else 'TSs' if self.species[0].is_ts else 'Species'
         if self.run_multi_species == False:
             self.local_path = os.path.join(self.project_directory, 'calcs', folder_name, self.species_label, self.job_name)

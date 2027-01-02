@@ -10,8 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from arc.exceptions import InputError
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner, rotor_scan_resolution
+from arc.job.pipe.pipe_run import PipeRun
 from arc.level import Level
 from arc.species import ARCSpecies
 
@@ -20,7 +22,7 @@ _pipe_patches = []
 
 
 def setUpModule():
-    """Enable pipe mode for all tests in this module."""
+    """Enable pipe mode for all tests in this module, and replace the submission of a pipe run."""
     global _pipe_patches
     pipe_vals = {'enabled': True, 'min_tasks': 10, 'max_workers': 100,
                  'max_attempts': 3, 'lease_duration_hrs': 24}
@@ -29,6 +31,9 @@ def setUpModule():
         p = patch.dict(target, pipe_vals)
         p.start()
         _pipe_patches.append(p)
+    p = patch('arc.job.pipe.pipe_run.PipeRun.submit_to_scheduler', return_value=('errored', None))
+    p.start()
+    _pipe_patches.append(p)
 
 
 def tearDownModule():
@@ -65,6 +70,7 @@ def _make_mock_sched(project_directory):
     sched.species_dict = {'H2O': spc}
     sched.output = {'H2O': {'paths': {}, 'job_types': {}}}
     sched.deduce_job_adapter = MagicMock(return_value='gaussian')
+    sched.get_job_level.side_effect = lambda label, level_of_theory, job_type: level_of_theory
     # A real Scheduler defaults this to None (the rotor_scan_resolution input key was not given);
     # spell it out, since a bare MagicMock attribute is truthy and would pose as a run-level value.
     sched.rotor_scan_resolution = None
@@ -117,6 +123,45 @@ class TestTryPipeConformers(unittest.TestCase):
         self.assertIn('conformer_index', spec.ingestion_metadata)
         self.assertIsNotNone(spec.level)
         self.assertIn('species_dicts', spec.input_payload)
+
+    def test_piping_does_not_reach_the_submit_command(self):
+        """The module replaces the submission, also on a machine that has the command."""
+        with patch('arc.job.local.submit_job', return_value=(None, None)) as submit_job, \
+                patch('shutil.which', return_value='/bin/true'):
+            self.assertEqual(self.planner.try_pipe_conformers('H2O'), set(range(12)))
+        submit_job.assert_not_called()
+
+    def _pipe_conformers(self, adapter: str, **solvation) -> set[int]:
+        """
+        Pipe the conformers at a level of a method that no ESS is deduced for.
+
+        Args:
+            adapter (str): The job adapter.
+
+        Returns:
+            set[int]: The conformer indices that were piped.
+        """
+        self.sched.deduce_job_adapter.return_value = adapter
+        self.sched.ess_settings = {adapter: ['local']}
+        self.sched.conformer_opt_level = Level(method='newdft', basis='def2tzvp', **solvation)
+        return self.planner.try_pipe_conformers('H2O')
+
+    def test_a_solvation_model_the_adapter_cannot_apply_is_refused(self):
+        """The pipe run is refused before it is submitted."""
+        with patch.object(PipeRun, 'submit_to_scheduler', return_value=('errored', None)) as submit:
+            with self.assertRaises(InputError) as raised:
+                self._pipe_conformers('qchem', solvation_method='smd', solvent='water')
+        self.assertIn('QChemAdapter', str(raised.exception))
+        self.assertEqual(self.coord.active_pipes, dict())
+        submit.assert_not_called()
+
+    def test_a_level_the_adapter_can_apply_is_piped(self):
+        """A gas-phase level, and a solvation model that the adapter hands on."""
+        for adapter, solvation in [('qchem', dict()),
+                                   ('gaussian', {'solvation_method': 'smd', 'solvent': 'water'})]:
+            with self.subTest(adapter=adapter), \
+                    patch.object(PipeRun, 'submit_to_scheduler', return_value=('errored', None)):
+                self.assertEqual(self._pipe_conformers(adapter, **solvation), set(range(12)))
 
 
 class TestTryPipeConfSp(unittest.TestCase):
@@ -177,6 +222,30 @@ class TestTryPipeTsOpt(unittest.TestCase):
         level = Level(method='wb97xd', basis='def2-tzvp')
         handled = self.planner.try_pipe_ts_opt('H2O', xyzs, level)
         self.assertEqual(handled, set())
+
+    def _use_solvated_xtb(self) -> Level:
+        """Let a queued xTB be the program of every job, and get a level of it with a solvation model."""
+        incore = patch('arc.job.pipe.pipe_planner.default_incore_adapters', [])
+        incore.start()
+        self.addCleanup(incore.stop)
+        self.sched.deduce_job_adapter.return_value = 'xtb'
+        self.sched.ess_settings = {'xtb': ['local']}
+        return Level(method='gfn2', solvation_method='alpb', solvent='water')
+
+    def test_solvated_xtb_is_refused_for_the_guesses_of_a_ts(self):
+        """xTB optimizes a TS in the gas phase, so the batch is refused."""
+        level = self._use_solvated_xtb()
+        xyzs = self.sched.species_dict['H2O'].conformers
+        self.sched.species_dict['TS0'] = ARCSpecies(label='TS0', is_ts=True, xyz=xyzs[0])
+        with self.assertRaisesRegex(InputError, 'xTBAdapter'):
+            self.planner.try_pipe_ts_opt('TS0', xyzs, level)
+        self.assertEqual(self.coord.active_pipes, dict())
+
+    def test_solvated_xtb_is_piped_for_the_conformers_of_a_species(self):
+        """xTB applies the solvation model to the optimization of a species that is no TS."""
+        self.sched.conformer_opt_level = self._use_solvated_xtb()
+        self.assertEqual(self.planner.try_pipe_conformers('H2O'), set(range(12)))
+        self.assertEqual([len(pipe.tasks) for pipe in self.coord.active_pipes.values()], [12])
 
 
 class TestTryPipeSpeciesSp(unittest.TestCase):
