@@ -12,7 +12,7 @@ from typing import Annotated
 from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, StrictFloat, StrictInt,
                       ValidationInfo, field_serializer, field_validator, model_validator)
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, get_logger, get_temperature_tuple
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.factory import get_registered_job_adapters
@@ -555,17 +555,11 @@ class ARCInput(BaseModel):
         Returns:
             The value unchanged if it is None or a number, otherwise a (value, 'K') tuple.
         """
-        if value is None:
-            return value
-        number, unit = (value[0], value[1]) if isinstance(value, (list, tuple)) and len(value) == 2 else (value, 'K')
-        if isinstance(number, bool) or not isinstance(number, (int, float)) or not isinstance(unit, str):
-            raise ValueError(f"{info.field_name} must be a positive temperature in Kelvin, e.g., 300 or [300, 'K']. "
-                             f"Got: {value}")
-        if number <= 0:
-            raise ValueError(f'{info.field_name} must be positive. Got: {number}')
-        if unit.upper() != 'K':
-            raise ValueError(f"{info.field_name} must be given in Kelvin ('K'). Got unit: '{unit}'")
-        return value if value is number else (number, 'K')
+        try:
+            temperature = get_temperature_tuple(value, name=info.field_name)
+        except InputError as e:
+            raise ValueError(str(e)) from e
+        return temperature if isinstance(value, (list, tuple)) else value
 
     @field_validator('specific_job_type')
     @classmethod

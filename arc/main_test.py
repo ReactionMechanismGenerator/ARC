@@ -15,7 +15,15 @@ import tempfile
 import unittest.mock
 from types import SimpleNamespace
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger, read_yaml_file, save_yaml_file
+import numpy as np
+
+from arc.common import (ARC_INPUT_SCHEMA_VERSION,
+                        ARC_TESTING_PATH,
+                        VERSION,
+                        get_logger,
+                        read_yaml_file,
+                        save_yaml_file,
+                        )
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import ts_adapters_by_rmg_family
@@ -27,6 +35,7 @@ from arc.parser.parser import parse_geometry
 from arc.plotter import save_thermo_lib
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
+from arc.schema import validate_input_dict
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies, TSGuess
@@ -158,6 +167,39 @@ class TestARC(unittest.TestCase):
         # import pprint  # left intentionally for debugging
         # print(pprint.pprint(restart_dict))
         self.assertEqual(restart_dict, expected_dict)
+
+    def test_the_temperature_range_survives_a_restart_as_plain_yaml(self):
+        """Test that T_min and T_max of any accepted form are written to restart.yml without python tags"""
+        for i, (T_min, T_max, expected) in enumerate([((600, 'K'), (2500, 'K'), ([600, 'K'], [2500, 'K'])),
+                                                      ([600, 'K'], [2500, 'K'], ([600, 'K'], [2500, 'K'])),
+                                                      (600, 2500, (600, 2500)),
+                                                      (np.int64(600), (np.float64(2500), 'K'), (600, [2500, 'K']))]):
+            project_directory = os.path.join(self.scratch_dir, f'arc_test_T_range_{i}')
+            arc_object = ARC(project='arc_test', project_directory=project_directory, T_min=T_min, T_max=T_max)
+            restart_path = os.path.join(project_directory, 'restart.yml')
+            save_yaml_file(path=restart_path, content=arc_object.as_dict())
+            with open(restart_path, 'r') as f:
+                self.assertNotIn('!!python', f.read())
+            restart_dict = read_yaml_file(restart_path)
+            self.assertEqual((restart_dict['T_min'], restart_dict['T_max']), expected)
+            restart_dict['project_directory'] = project_directory
+            restarted = ARC(**validate_input_dict(restart_dict)).as_dict()
+            self.assertEqual((restarted['T_min'], restarted['T_max']), expected)
+
+    def test_a_temperature_range_that_is_not_in_kelvin_is_refused(self):
+        """Test that ARC refuses at the start a temperature that is not a positive number in Kelvin"""
+        for bad in ([600, 'C'], -5, 'hot', [600], float('nan'), float('inf')):
+            with self.assertRaises(InputError) as cm:
+                ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'arc_test_bad_T'), T_max=bad)
+            self.assertIn('T_max', str(cm.exception))
+
+    def test_a_t_min_that_is_not_below_t_max_is_refused(self):
+        """Test that ARC refuses at the start a T_min that is not lower than T_max or its default"""
+        for T_min, T_max in ((2500, [600, 'K']), (600, 600), (4000, None), (None, 200)):
+            with self.assertRaises(InputError) as cm:
+                ARC(project='arc_test', project_directory=os.path.join(self.scratch_dir, 'arc_test_bad_range'),
+                    T_min=T_min, T_max=T_max)
+            self.assertIn('T_min must be lower than T_max', str(cm.exception))
 
     def test_from_dict(self):
         """Test the from_dict() method of ARC"""

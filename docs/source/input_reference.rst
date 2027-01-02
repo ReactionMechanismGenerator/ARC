@@ -99,8 +99,10 @@ Software and statmech:
 
 Kinetics conditions and TS search:
 
-* ``T_min`` - minimum temperature tuple, e.g. ``[500, K]``.
-* ``T_max`` - maximum temperature tuple, e.g. ``[3000, K]``.
+* ``T_min`` - minimum temperature of the rate coefficient fit, in Kelvin, e.g. ``500`` or ``[500, K]``. Default: ``300``.
+* ``T_max`` - maximum temperature of the rate coefficient fit, in Kelvin, e.g. ``3000`` or ``[3000, K]``. Default: ``3000``.
+  ARC warns when the Arrhenius fit is more than a factor of 2 off a rate coefficient it was fitted to, and
+  suggests a higher ``T_min`` if that gives a good fit.
 * ``T_count`` - number of temperature points. Default: ``50``.
 * ``ts_adapters`` - TS search adapters to try, such as ``heuristics``, ``AutoTST``, ``GCN``, ``xtb_gsm``, and ``orca_neb``.
 
