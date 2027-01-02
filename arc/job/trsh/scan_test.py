@@ -106,6 +106,15 @@ class TestTrsh(unittest.TestCase):
         self.assertTrue(invalidate)
         self.assertEqual(actions, {})
 
+    def test_scan_quality_check_after_a_conformer_change(self):
+        """Test that a rough scan is troubleshot if the rotor's earlier methods include a conformer change"""
+        energies = [0.0, 1.0, 2.0, 9.0, 2.0, 1.0, 0.5, 1.0, 0.0]
+        invalidate, _, _, actions = trsh.scan_quality_check(
+            label='spc', pivots=[1, 2], energies=energies,
+            used_methods=[{'change conformer': {'symbols': ('H',)}}, {'scan_trsh': '', 'scan_res': 4.0}])
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, {'inc_res': None, 'freeze': 'all'})
+
     def test_trsh_scan_job(self):
         """Test troubleshooting problematic 1D rotor scan"""
         case = {
