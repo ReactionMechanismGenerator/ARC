@@ -629,6 +629,22 @@ N       2.28178508   -0.42455356    0.14404399
 H       1.32677989   -0.80557411    0.33156013"""
         self.assertEqual(xyz9_str, expected_xyz_9)
 
+    def test_parse_xyz_from_an_input_file_reads_every_atom(self):
+        """Test a Molpro input whose brace closes on the last atom, an Orca input, and a negative charge"""
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        atoms = 'O 0.0 0.0 0.1\nH 0.0 0.0 1.1'
+        for name, content in [('molpro.in', f'***,OH\ngeometry={{angstrom;\n{atoms}}}\n\nbasis=vdz\n{{hf; a b c d}}\n'),
+                              ('orca.in', f'! Opt\n%maxcore 100\n\n* xyz -1 1\n{atoms}\n*\n%scf\n a b c d\nend\n'),
+                              ('input.gjf', f'#P opt hf/sto-3g\n\nOH\n\n-1 1\n{atoms}\n\n\n')]:
+            with self.subTest(name=name):
+                path = os.path.join(scratch_dir, name)
+                with open(path, 'w') as f:
+                    f.write(content)
+                xyz = parser.parse_xyz_from_file(path)
+                self.assertEqual(xyz['symbols'], ('O', 'H'))
+                self.assertEqual(xyz['coords'], ((0.0, 0.0, 0.1), (0.0, 0.0, 1.1)))
+
     def test_parse_geometry_from_a_gaussian_log_cut_inside_an_orientation_table(self):
         """Test that a Gaussian log cut inside its last orientation table gives the last complete table"""
         scratch_dir = tempfile.mkdtemp()

@@ -47,6 +47,7 @@ from arc.parser.parser import (
     parse_opt_steps,
     parse_s_squared,
     parse_wavefunction_stability,
+    parse_xyz_from_file,
     parse_zpe_correction,
     s_squared_expected_from_multiplicity,
     parse_1d_scan_full_result,
@@ -930,6 +931,50 @@ def _derive_input_path(
     return _make_rel_path(candidate, project_directory)
 
 
+def _get_job_input_xyz(log_path: str | None,
+                       symbols: tuple[str, ...] | None,
+                       project_directory: str,
+                       ) -> str | None:
+    """
+    Return the geometry in the input file a job ran with, read from the folder of its log.
+
+    Read for Gaussian, Molpro, Orca, Q-Chem, TeraChem (its ``coords.xyz``), and the YAML inputs of ASE, PySCF, TorchANI,
+    Open Babel and Mockter. ``None`` for CFOUR (a Z-matrix), xTB (``mol.sdf``, or coordinates without symbols for a TS)
+    and Psi4 (no input file is written), for an input file that holds several jobs (``multi_species``), when the folder
+    holds no input file or several, and when the geometry cannot be read or its elements are not ``symbols`` in order.
+
+    Args:
+        log_path (str | None): The path of the job's log, absolute or relative to ``project_directory``.
+        symbols (tuple[str, ...] | None): The elements of the species in order, not compared when ``None``.
+        project_directory (str): The project directory.
+
+    Returns: str | None
+        The geometry as ``xyz_to_str`` writes it.
+    """
+    if not log_path:
+        return None
+    folder = os.path.dirname(os.path.join(project_directory, log_path))
+    decks = [path for name in sorted(set(settings['input_filenames'].values()))
+             if os.path.isfile(path := os.path.join(folder, name))]
+    if len(decks) != 1:
+        return None
+    path = decks[0]
+    try:
+        with open(path, 'r') as f:
+            text = f.read().lower()
+        if '--link1--' in text:
+            return None
+        if 'coordinates coords.xyz' in text:
+            path = os.path.join(folder, 'coords.xyz')
+        xyz = parse_xyz_from_file(path)
+        if not xyz or symbols is not None and tuple(xyz['symbols']) != symbols:
+            return None
+        return xyz_to_str(xyz)
+    except Exception:
+        logger.debug(f'Could not read the input geometry of {log_path} from {path}', exc_info=True)
+        return None
+
+
 def _gaussian_route_text(path: str) -> str | None:
     """Return the Gaussian route section of an input deck or log as a single line.
 
@@ -1771,10 +1816,6 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         raw_energies = getattr(spc, 'conformer_energies', None) or []
         d['conformer_energies'] = list(raw_energies)
 
-    # ``opt_input_xyz`` and the coarse-opt xyz fields are populated below,
-    # AFTER coarse-opt parsing (we need ``coarse_final_xyz`` to set the
-    # fine opt's input correctly when coarse ran).
-
     # ── is monoatomic? (drives null-vs-value for freq/statmech) ─────────────
     is_mono = spc.is_monoatomic() is True
 
@@ -1790,9 +1831,6 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     d['opt_converged'] = entry.get('job_types', {}).get('opt') if converged else None
 
     # ── coarse opt (null if fine grid wasn't used or job didn't run) ────────
-    # When coarse ran, its parsed final geometry becomes both the coarse
-    # opt's output and (semantically) the fine opt's input — see the
-    # ``opt_input_xyz`` resolution below.
     coarse_path = paths.get('geo_coarse') or None
     coarse_final_xyz: str | None = None
     if converged and coarse_path:
@@ -1816,29 +1854,19 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['opt_n_steps'], d['opt_final_energy_hartree'] = None, None
 
     # ── opt input/output geometry semantics ────────────────────────────────
-    # When coarse ran (a real two-stage opt), the geometry chain is:
-    #   spc.initial_xyz  →  coarse_opt  →  coarse_final_xyz  →  opt  →  xyz
-    # When coarse didn't run (single-stage opt), there's no intermediate
-    # and the chain is just:
-    #   spc.initial_xyz  →  opt  →  xyz
-    #
-    # ``opt_input_xyz`` always means "what was submitted to the FINE opt"
-    # — the coarse output if coarse ran, else the species' initial xyz.
-    # ``coarse_opt_input_xyz`` and ``coarse_opt_output_xyz`` are non-null
-    # only when a coarse opt actually ran AND its log was parseable.
-    initial_xyz_str = xyz_to_str(spc.initial_xyz) if spc.initial_xyz is not None else None
+    symbols = tuple(xyz['symbols']) if xyz is not None else None
+    d['opt_input_xyz'] = _get_job_input_xyz(paths.get('geo') or paths.get('composite') or None, symbols,
+                                            project_directory) if not is_mono else None
     if coarse_final_xyz is not None:
         # Real two-stage opt with parseable coarse output.
-        d['coarse_opt_input_xyz'] = initial_xyz_str
+        d['coarse_opt_input_xyz'] = _get_job_input_xyz(coarse_path, symbols, project_directory)
         d['coarse_opt_output_xyz'] = coarse_final_xyz
-        d['opt_input_xyz'] = coarse_final_xyz
     else:
         # Either no coarse stage, or coarse ran but its geometry wasn't
         # parseable. Consumers cannot reconstruct the standalone coarse stage
         # without its output geometry. Honest-empty beats fake provenance.
         d['coarse_opt_input_xyz'] = None
         d['coarse_opt_output_xyz'] = None
-        d['opt_input_xyz'] = initial_xyz_str
 
     # ── freq results ────────────────────────────────────────────────────────
     if is_mono or not converged:
