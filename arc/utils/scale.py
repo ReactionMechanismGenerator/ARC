@@ -19,6 +19,7 @@ from arc.common import (ARC_PATH,
                         time_lapse,
                         )
 from arc.imports import settings
+from arc.job.adapters.common import get_available_ess
 from arc.level import Level, get_freq_scale_factor_key
 from arc.parser.parser import parse_zpe_correction
 from arc.scheduler import Scheduler
@@ -71,7 +72,10 @@ def determine_scaling_factors(levels: list[Level | dict | str],
 
     if not isinstance(levels, (list, tuple)):
         levels = [levels]
-    levels = [Level(repr=level) if not isinstance(level, Level) else level for level in levels]
+    ess_settings = check_ess_settings(ess_settings or global_ess_settings)
+    available_ess = get_available_ess(ess_settings)
+    levels = [Level(repr=level, available_ess=available_ess) if not isinstance(level, Level) else level
+              for level in levels]
 
     t0 = time.time()
 
@@ -104,8 +108,6 @@ def determine_scaling_factors(levels: list[Level | dict | str],
         else:
             freq_level = level
             composite_method = None
-
-        ess_settings = check_ess_settings(ess_settings or global_ess_settings)
 
         Scheduler(project=project, project_directory=project_directory, species_list=species_list,
                   composite_method=composite_method, opt_level=freq_level, freq_level=freq_level, sp_level=freq_level,

@@ -1260,6 +1260,17 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         self.assertFalse(result)
         self.assertTrue(any('AEC' in msg for msg in cm.output))
 
+    def test_the_error_on_missing_corrections_names_what_can_be_done(self):
+        """Both checks raise an error that names the input arguments that resolve it."""
+        path = self._make_data_file()
+        level = Level(method='fake-method', basis='fake-basis')
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+            for check in (check_arkane_aec, check_arkane_bacs):
+                with self.assertRaises(ValueError) as cm:
+                    check(sp_level=level, raise_error=True)
+                for argument in ('sp_level', 'arkane_level_of_theory', 'compute_thermo'):
+                    self.assertIn(argument, str(cm.exception))
+
     def test_check_bacs_different_aec_and_bac_keys(self):
         """AEC and BAC can have different LevelOfTheory keys and both should match independently."""
         aec_key = "LevelOfTheory(method='dlpnoccsd(t)2023',basis='def2tzvp',software='orca')"
