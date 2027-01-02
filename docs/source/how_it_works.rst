@@ -90,6 +90,8 @@ Most ESS jobs move through the same lifecycle:
    or other output as appropriate.
 7. If the job failed and troubleshooting is enabled, ARC classifies the failure,
    modifies settings or input, and resubmits when a recovery path exists.
+   See :ref:`troubleshooting` for how the failure is classified and how the
+   remedies are chosen.
 8. ARC updates output state and ``restart.yml`` so the project can continue
    after interruption.
 
