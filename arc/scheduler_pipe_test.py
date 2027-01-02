@@ -13,8 +13,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 import arc.parser.parser as parser
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_angle_in_180_range
 from arc.imports import settings
 from arc.job.pipe.pipe_state import (
     PipeRunState,
@@ -1017,6 +1019,77 @@ class TestRotorScan1dIngestion(unittest.TestCase):
         for index in siblings:
             self.assertIsNone(self.species.rotors_dict[index]['success'])
             self.assertEqual(self.species.rotors_dict[index]['scan_path'], '')
+
+    def _check_the_conformer_change(self, piped):
+        """
+        Judge the COCCOO scan that finds a lower conformer, then check where the re-optimization starts and that
+        every rotor, the scanned one included, is scanned again at the re-optimized geometry.
+
+        Args:
+            piped (bool): Whether the scans, before and after the conformer change, run in pipe mode.
+        """
+        old_xyz = self.species.initial_xyz = self.species.final_xyz
+        torsion = self.rotor['torsion']
+        rotor_indices = sorted(self.species.rotors_dict)
+        frames = parser.parse_1d_scan_coords(self.log)
+        energies, _ = parser.parse_1d_scan_energies(self.log)
+        lowest = frames[int(np.argmin(energies))]
+        for index in rotor_indices:
+            if index != self.index:
+                self.species.rotors_dict[index].update({'success': True, 'scan_path': self.log, 'symmetry': 1})
+        if piped:
+            self._complete(self.index)
+            self.coordinator.ingest_pipe_results(self.pipe)
+        else:
+            self.sched.run_scan_jobs('spc')
+            scan_job = next(iter(self.sched.job_dict['spc']['scan'].values()))
+            self.assertEqual(scan_job.rotor_index, self.index)
+            scan_job.job_status[1]['status'] = 'done'
+            scan_job.local_path_to_output_file = self.log
+            self.sched.check_scan_job(label='spc', job=scan_job)
+        opt_job = next(iter(self.sched.job_dict['spc']['opt'].values()))
+        self.assertTrue(almost_equal_coords(opt_job.xyz, lowest))
+        self.assertFalse(almost_equal_coords(opt_job.xyz, old_xyz))
+        self.assertGreater(abs(get_angle_in_180_range(calculate_dihedral_angle(opt_job.xyz, torsion)
+                                                      - calculate_dihedral_angle(old_xyz, torsion))), 30)
+        for index in rotor_indices:
+            self.assertEqual(self.species.rotors_dict[index]['scan_path'], '')
+            self.assertIsNone(self.species.rotors_dict[index]['success'])
+        record = self.rotor['trsh_methods'][0]
+        self.assertAlmostEqual(record['energy_gap'], 4.60, 2)
+        self.assertIsNone(record['verified'])
+        opt_job.job_status[1]['status'] = 'done'
+        self.sched.running_jobs['spc'] = list()
+        with patch('arc.scheduler.parser.parse_geometry', return_value=lowest), \
+                patch('arc.scheduler.parse_job_e_elect', return_value=-1000.0), \
+                patch('arc.scheduler.plotter.draw_structure'):
+            self.assertTrue(self.sched.parse_opt_geo(label='spc', job=opt_job))
+        self.assertEqual(record['reopt_e_elect'], -1000.0)
+        old_pipes = set(self.sched.active_pipes)
+        with patch.dict('arc.job.pipe.pipe_coordinator.pipe_settings', {'min_tasks': 1 if piped else 10}), \
+                patch.object(self.sched, 'run_job', wraps=self.sched.run_job) as run_job:
+            self.sched.run_scan_jobs('spc')
+        if piped:
+            new_pipes = [pipe for key, pipe in self.sched.active_pipes.items() if key not in old_pipes]
+            self.assertEqual(len(new_pipes), 1)
+            scans = [(task.ingestion_metadata['rotor_index'], task.input_payload['xyz']) for task in new_pipes[0].tasks]
+        else:
+            self.assertEqual({call.kwargs['job_type'] for call in run_job.call_args_list}, {'scan'})
+            scans = [(call.kwargs['rotor_index'], call.kwargs['xyz']) for call in run_job.call_args_list]
+        self.assertEqual(sorted(index for index, _ in scans), rotor_indices)
+        for _, xyz in scans:
+            self.assertTrue(almost_equal_coords(xyz, lowest))
+
+    def test_a_piped_conformer_change_reoptimizes_and_rescans_every_rotor(self):
+        """A piped scan that finds a lower conformer re-optimizes from it, then every rotor is scanned again."""
+        self._set_up_scans('COCCOO', 'COCCOO.out')
+        self._check_the_conformer_change(piped=True)
+
+    def test_a_standalone_conformer_change_reoptimizes_and_rescans_every_rotor(self):
+        """A standalone scan that finds a lower conformer re-optimizes from it, then every rotor is scanned again."""
+        self._set_up_scans('COCCOO', 'COCCOO.out')
+        self.sched.active_pipes.clear()
+        self._check_the_conformer_change(piped=False)
 
     def test_deleting_the_species_jobs_abandons_a_running_scan_pipe(self):
         """A scan still held by a worker when the species' jobs are deleted does not block a new scan of the rotor."""

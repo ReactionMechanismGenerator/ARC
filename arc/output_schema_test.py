@@ -541,7 +541,8 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
                 'sBuOH': {'convergence': True,
                           'paths': {'geo': opt_log, 'freq': FREQ_LOG, 'sp': OPT_LOG},
                           'input_options': {'opt': GAUSSIAN_ROUTE_OPTIONS, 'freq': ORCA_INPUT_OPTIONS},
-                          'job_types': {'opt': True}},
+                          'job_types': {'opt': True},
+                          'conformer_change_pending': 1},
                 'TS0': {'convergence': True,
                         'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG,
                                   'irc': [OPT_LOG, OPT_LOG],
@@ -611,6 +612,7 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         """Guard the guard: a document missing these would validate vacuously."""
         species = self.document['species'][0]
         self.assertEqual(species['label'], 'sBuOH')
+        self.assertEqual(species['conformer_change_pending'], 1)
         self.assertIn('conformers', species)
         self.assertIn('conformer_energies', species)
         self.assertTrue(species['rotor_scans'])
@@ -1270,8 +1272,9 @@ class TestIonsValidate(SchemaAssertionMixin, unittest.TestCase):
 class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
     """A fixed run's 1.4 document is the document the writer wrote for it before ``is_cyclic``, ``internal_rotors``,
     ``delocalised``, ``sp_energy_method_taken``, ``ess_native_logs`` and ``conformer_ess_native_log`` existed, plus
-    ``is_cyclic`` on species records, ``internal_rotors``, ``sp_energy_method_taken`` and ``ess_native_logs`` on
-    species and TS records, ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
+    ``is_cyclic`` on species records, ``internal_rotors``, ``sp_energy_method_taken``, ``ess_native_logs`` and a null
+    ``conformer_verified``, ``conformer_verified_cause`` and ``conformer_change_pending`` on species and TS records,
+    ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
     rotor, the new ``schema_version``, ``skipped_ts_methods`` on TS records, and ``optical_isomers_cause``,
     ``ring_check_dropped_bonds``, ``harmonic_fallback_torsions``, ``n_harmonic_fallback_torsions`` and
     ``n_ring_torsions`` on each statmech.
@@ -1325,6 +1328,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             if 'conformers' in record:
                 keys += ('conformer_ess_native_log',)
             stripped = {key: record.pop(key) for key in keys}
+            for key in ('conformer_verified', 'conformer_verified_cause', 'conformer_change_pending'):
+                self.assertIsNone(record.pop(key))
             if record['is_ts']:
                 stripped['skipped_ts_methods'] = record.pop('skipped_ts_methods')
             statmech = record.get('statmech') or dict()
