@@ -152,6 +152,10 @@ energy = Log('${sp_path}')
 geometry = Log('${freq_path}')
 frequencies = Log('${freq_path}')
 
+% if bonds:
+bonds = ${bonds}
+
+% endif
 % for line in fallback_lines:
 # Harmonic fallback: ${line}
 % endfor
@@ -511,7 +515,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
 
         The species' multiplicity is written under both ``spinMultiplicity`` and ``spin_multiplicity``,
         and is omitted when it is ``None``. ``externalSymmetry`` and ``opticalIsomers`` are written only
-        for values the user gave.
+        for values the user gave. ``bonds`` is written from the species' ``bond_corrections``, and is omitted
+        for a TS and when there are none.
 
         Args:
             species (ARCSpecies): The species object to generate the file for.
@@ -541,6 +546,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             rotors=rotors,
             fallback_lines=[describe_harmonic_fallback_torsion(entry, with_scan=True) for entry in fallback],
             external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
+            bonds=dict(species.bond_corrections or dict()) if not species.is_ts else dict(),
         )
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)

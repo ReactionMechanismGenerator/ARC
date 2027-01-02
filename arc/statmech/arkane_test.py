@@ -900,7 +900,7 @@ conformer(
         expected = ("#!/usr/bin/env python\n# -*- coding: utf-8 -*-\n\nlinear = False\nspinMultiplicity = 1\n"
                     "spin_multiplicity = 1\n# opticalIsomers not set by ARC (not determined: no optimised geometry); "
                     "Arkane estimates it from the point group\n\nenergy = Log('/path/sp.out')\n"
-                    "geometry = Log('/path/freq.out')\nfrequencies = Log('/path/freq.out')\n\n\n")
+                    "geometry = Log('/path/freq.out')\nfrequencies = Log('/path/freq.out')\n\nbonds = {'H-N': 3}\n\n\n")
         self.assertEqual(self.render(spc), expected)
 
     def test_ts_species_file(self):
@@ -1052,6 +1052,114 @@ conformer(
         self.assertEqual(spc.external_symmetry, 2)
         self.assertEqual(spc.optical_isomers, 1)
         self.assertEqual(spc.statmech_derived, {'optical_isomers'})
+
+
+class TestArkaneSpeciesFileBonds(unittest.TestCase):
+    """Tests for the bond counts written to the Arkane species file."""
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_bonds_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    def render(self, species: ARCSpecies) -> str:
+        """
+        Generate the Arkane species (or TS) file for a species and return its content.
+
+        Args:
+            species (ARCSpecies): The species to render.
+
+        Returns:
+            str: The content of the generated file.
+        """
+        output_dict = {species.label: {'paths': {'freq': '/path/freq.out', 'sp': '/path/sp.out', 'composite': ''}}}
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                output_dict=output_dict, species=[species])
+        adapter.generate_species_file(species, self.tmpdir, skip_rotors=True)
+        with open(species.arkane_file, 'r', encoding='utf-8') as f:
+            return f.read()
+
+    @staticmethod
+    def declared_bonds(content: str) -> dict | None:
+        """
+        Get the bond counts a species file declares.
+
+        Args:
+            content (str): The content of the species file.
+
+        Returns:
+            dict | None: The declared bond counts, ``None`` if the file declares none.
+        """
+        local_context = dict()
+        exec(content, {'Log': lambda path: path}, local_context)
+        return local_context.get('bonds')
+
+    def test_aromatic_ring_is_declared_with_kekule_bonds(self):
+        """A benzene ring perceived from coordinates next to N is declared with single and double bonds."""
+        nitrobenzene_xyz = """O    2.969977    0.952768   -0.124641
+                            N    2.341901   -0.097100    0.074921
+                            O    2.866988   -1.194785    0.311360
+                            C    0.875970   -0.036318    0.028033
+                            C    0.239810    1.184279   -0.236138
+                            C   -1.154519    1.235849   -0.279433
+                            C   -1.905002    0.078987   -0.060932
+                            C   -1.268234   -1.135395    0.201947
+                            C    0.125496   -1.199425    0.247838
+                            H    0.810129    2.094596   -0.408608
+                            H   -1.657694    2.178454   -0.483682
+                            H   -2.991596    0.124031   -0.095703
+                            H   -1.859655   -2.032614    0.371141
+                            H    0.606429   -2.153328    0.453897"""
+        anilino_xyz = """N    2.426914   -0.607294   -0.153085
+                            C    1.119341   -0.303891   -0.073332
+                            C    0.162011   -1.319663   -0.156706
+                            C   -1.206508   -1.041462   -0.077739
+                            C   -1.642844    0.269953    0.087464
+                            C   -0.706495    1.296623    0.172808
+                            C    0.660336    1.008408    0.092753
+                            H    2.959920    0.264876   -0.071548
+                            H    0.496979   -2.345971   -0.285770
+                            H   -1.919531   -1.854896   -0.146350
+                            H   -2.702138    0.489512    0.149069
+                            H   -1.027733    2.323874    0.301508
+                            H    1.379748    1.819931    0.160927"""
+        for label, smiles, xyz, expected in (
+                ('nitrobenzene', 'O=[N+]([O-])c1ccccc1', nitrobenzene_xyz,
+                 {'C-C': 3, 'C=C': 3, 'C-H': 5, 'C-N': 1, 'N-O': 1, 'N=O': 1}),
+                ('anilino', '[NH]c1ccccc1', anilino_xyz,
+                 {'C-C': 3, 'C=C': 3, 'C-H': 5, 'C-N': 1, 'H-N': 1})):
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles, xyz=xyz)
+                self.assertIn('C:C', spc.mol.enumerate_bonds())
+                content = self.render(spc)
+                self.assertEqual(self.declared_bonds(content), expected)
+                self.assertIn(f'\nbonds = {spc.bond_corrections}\n', content)
+                self.assertNotIn('C:C', content)
+
+    def test_plain_species(self):
+        """The bonds of a species without an aromatic ring are declared."""
+        self.assertIn("\nbonds = {'C-H': 4}\n", self.render(ARCSpecies(label='CH4', smiles='C')))
+
+    def test_user_bond_corrections_are_declared(self):
+        """Bond counts given by the user are declared as they are."""
+        spc = ARCSpecies(label='CH4', smiles='C', bond_corrections={'C-H': 3})
+        self.assertIn("\nbonds = {'C-H': 3}\n", self.render(spc))
+
+    def test_ts_declares_no_bonds(self):
+        """A TS file declares no bonds, also when the TS carries bond counts."""
+        for bond_corrections in (None, {'C-H': 4}):
+            with self.subTest(bond_corrections=bond_corrections):
+                ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, bond_corrections=bond_corrections)
+                self.assertIsNone(self.declared_bonds(self.render(ts)))
+
+    def test_species_without_bond_counts_declares_no_bonds(self):
+        """A monoatomic species, and a species whose counts are missing, leave the bonds to Arkane."""
+        self.assertIsNone(self.declared_bonds(self.render(ARCSpecies(label='H', smiles='[H]'))))
+        spc = ARCSpecies(label='CH4', smiles='C')
+        for bond_corrections in (None, dict()):
+            with self.subTest(bond_corrections=bond_corrections):
+                spc.bond_corrections = bond_corrections
+                self.assertIsNone(self.declared_bonds(self.render(spc)))
 
 
 class TestCheckArkaneCorrections(unittest.TestCase):
