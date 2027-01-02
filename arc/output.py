@@ -43,7 +43,7 @@ from arc.job.adapters.orca import ORCA_METHOD_ALIASES, _format_orca_method
 from arc.job.input_options import gaussian_route_sections, orca_input_sections
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
-from arc.level import (Level, RECORDED_LEVEL_STRIPPED_KEYS, adaptive_levels_as_list, get_freq_scale_factor_key,
+from arc.level import (Level, RECORDED_LEVEL_STRIPPED_KEYS, adaptive_levels_as_list, find_freq_scale_factor_key,
                        level_as_plain_dict)
 from arc.parser.adapters.gaussian import parse_gaussian_constraints
 from arc.parser.adapters.molpro import MolproParser
@@ -1236,7 +1236,7 @@ def _resolve_freq_scale_factor_entry(freq_level) -> tuple[str | None, str | None
     factors = data.get('freq_scale_factors')
     if not isinstance(factors, dict):
         return None, None
-    level_key = get_freq_scale_factor_key(freq_level)
+    level_key = find_freq_scale_factor_key(freq_level, factors)
     entry = factors.get(level_key)
     if not isinstance(entry, dict):
         return None, None
