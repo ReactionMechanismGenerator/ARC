@@ -271,6 +271,7 @@ cp $SubmitDir/guess.gbw . 2>/dev/null
 $orcadir/orca input.in > input.log
 cp input.log  $SubmitDir/
 cp input.gbw  $SubmitDir/ 2>/dev/null
+cp input_IRC_*_trj.xyz  $SubmitDir/ 2>/dev/null
 rm -rf  $WorkDir
 
 touch final_time
@@ -530,6 +531,7 @@ cd $SubmitDir
 cp "$WorkDir/input.log" .
 cp "$WorkDir/input_property.txt" .
 cp "$WorkDir/input.gbw" . 2>/dev/null
+cp "$WorkDir"/input_IRC_*_trj.xyz . 2>/dev/null
 
 rm -rf $WorkDir
 
@@ -973,6 +975,7 @@ cp $SubmitDir/guess.gbw . 2>/dev/null
 $orcadir/orca input.in > input.log
 cp input.log  $SubmitDir/
 cp input.gbw  $SubmitDir/ 2>/dev/null
+cp input_IRC_*_trj.xyz  $SubmitDir/ 2>/dev/null
 rm -rf  $WorkDir
 
 touch final_time
@@ -1088,6 +1091,7 @@ cp $SubmitDir/guess.gbw . 2>/dev/null
 $orcadir/orca input.in > input.log
 cp input.log  $SubmitDir/
 cp input.gbw  $SubmitDir/ 2>/dev/null
+cp input_IRC_*_trj.xyz  $SubmitDir/ 2>/dev/null
 rm -rf  $WorkDir
 
 touch final_time

@@ -7,7 +7,7 @@ This module contains unit tests for the arc.lot module
 
 import os
 import unittest
-from unittest import mock
+import unittest.mock
 
 from arc.common import ARC_PATH, read_yaml_file
 from arc.level import (Level,
@@ -50,6 +50,14 @@ class TestLevel(unittest.TestCase):
         level_3 = Level(method='B3LYP', basis='6-311g+(d,f)')
         level_3.deduce_software(job_type='irc')
         self.assertEqual(level_3.software, 'gaussian')
+        for method, software, expected in [('wb97x-d3', 'orca', 'orca'),
+                                           ('b3lyp', 'gaussian', 'gaussian'),
+                                           ('b3lyp', None, 'gaussian'),
+                                           ('wb97xd', None, 'gaussian'),
+                                           ('cbs-qb3', 'orca', 'gaussian')]:
+            level = Level(method=method, basis=None if method == 'cbs-qb3' else 'def2-tzvp', software=software)
+            level.deduce_software(job_type='irc')
+            self.assertEqual(level.software, expected, msg=f'{method} with software {software}')
         self.assertEqual(Level(method='DLPNO-CCSD(T)', basis='def2-tzvp').software, 'orca')
         self.assertEqual(Level(method='PM6').software, 'gaussian')
         self.assertEqual(Level(method='HF').software, 'gaussian')
@@ -446,7 +454,7 @@ class TestLevel(unittest.TestCase):
 
     def test_get_freq_level_for_composite_method(self):
         """Test that each composite method resolves to the frequency level it prescribes."""
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
             # G4 prescribes B3LYP/6-31G(2df,p); its scale factor (0.9854 * 1.014) is defined against it.
             self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/6-31G(2df,p)')
             # CBS-QB3 prescribes B3LYP/CBSB7, unchanged by this mapping.
@@ -468,7 +476,7 @@ class TestLevel(unittest.TestCase):
         self.assertIsInstance(shipped, dict)
         self.assertEqual(shipped['g4'], 'B3LYP/6-31G(2df,p)')
         self.assertEqual(shipped['cbs-qb3'], 'B3LYP/CBSB7')
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': shipped}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': shipped}):
             self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/6-31G(2df,p)')
         # The factor is keyed on the composite itself; the prescribed level carries none of its own.
         self.assertEqual(assign_frequency_scale_factor('g4'), 0.9992)
@@ -480,14 +488,14 @@ class TestLevel(unittest.TestCase):
         Falling back would pair the composite's own ZPE-derived scale factor with another
         protocol's frequencies -- wrong, and silent, since such a job converges normally.
         """
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
             for method in ['g3', 'cbs-4m', 'w1bd']:
                 with self.assertRaises(ValueError):
                     get_freq_level_for_composite_method(method)
 
     def test_get_freq_level_for_composite_method_legacy_str(self):
         """Test that a pre-mapping local settings override is honored, with a warning, not a crash."""
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': 'B3LYP/CBSB7'}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': 'B3LYP/CBSB7'}):
             with self.assertLogs('arc', level='WARNING') as cm:
                 self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/CBSB7')
             self.assertIn('predates per-composite frequency levels', ' '.join(cm.output))

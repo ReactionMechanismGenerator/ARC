@@ -24,6 +24,7 @@ from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
                                    _format_orca_basis,
                                    _format_orca_basis_token,
                                    _format_orca_method,
+                                   orca_can_follow_irc,
                                    )
 from arc.level import Level
 from arc.parser.parser import parse_active_space
@@ -760,7 +761,7 @@ end
 
     def test_job_types_that_read_no_guess(self):
         """Test that a job type ORCA is handed no calculation for reads no guess"""
-        for job_type in ['composite', 'directed_scan', 'irc', 'orbitals']:
+        for job_type in ['composite', 'directed_scan', 'orbitals']:
             self.assertNotIn(job_type, ORBITALS_GUESS_JOB_TYPES)
             content = self._input_file(self._torsional_job(job_type=job_type, checkfile=self._checkfile()))
             self.assertNotIn('MORead', content, msg=f'a {job_type} job emitted MORead')
@@ -826,7 +827,7 @@ end
 
     def test_job_types_that_upload_no_guess(self):
         """Test that a job type ORCA is handed no calculation for uploads no orbitals"""
-        for job_type in ['composite', 'directed_scan', 'irc', 'orbitals']:
+        for job_type in ['composite', 'directed_scan', 'orbitals']:
             job = self._torsional_job(job_type=job_type, checkfile=self._checkfile())
             self.assertNotIn('guess.gbw', [up_file['file_name'] for up_file in job.files_to_upload],
                              msg=f'a {job_type} job uploaded a guess')
@@ -1399,6 +1400,186 @@ end
         self.assertEqual(points, gaussian_steps + 1)
         self.assertAlmostEqual(end - start, gaussian_steps * gaussian_step, places=6)
         self.assertAlmostEqual((end - start) / (points - 1), gaussian_step, places=6)
+
+
+class TestOrcaIRCInput(unittest.TestCase):
+    """
+    Contains unit tests for the IRC jobs of the OrcaAdapter class.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """A method that is run before all unit tests in this class."""
+        cls.maxDiff = None
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_orca_irc_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
+        cls.xyz = """C       0.01267712997299      0.00530120644468      0.00000000000000
+                     N       1.18975101856661     -0.01455769160331      0.00000000000000
+                     H       0.35557185146040      1.13025648515864      0.00000000000000"""
+
+    def _job(self, direction='forward', level=None, args=None, multiplicity=1, job_type='irc', **kwargs):
+        """Build a testing ORCA job."""
+        return OrcaAdapter(execution_type='queue',
+                           job_type=job_type,
+                           irc_direction=direction,
+                           level=level if level is not None
+                           else Level(method='wb97x-d3', basis='def2-tzvp', software='orca'),
+                           args=args,
+                           project='test',
+                           project_directory=tempfile.mkdtemp(dir=self.scratch_dir),
+                           species=[ARCSpecies(label='TS0', is_ts=True, xyz=self.xyz, multiplicity=multiplicity)],
+                           testing=True,
+                           **kwargs,
+                           )
+
+    @staticmethod
+    def _input_file(job):
+        """Write a job's input file and return its content."""
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return f.read()
+
+    def test_irc_input_file(self):
+        """Test the ORCA IRC input of both directions"""
+        for direction, orca_direction in [('forward', 'forward'), ('reverse', 'backward')]:
+            with self.subTest(direction=direction):
+                content = self._input_file(self._job(direction=direction))
+                self.assertTrue(content.startswith('!rKS wb97x-d3 def2-tzvp '))
+                self.assertIn('defgrid3', content)
+                self.assertIn('\n!Freq IRC \n', content)
+                self.assertEqual(content.count('%irc'), 1)
+                self.assertIn(f'%irc\nMaxIter 100\nDirection {orca_direction}\nInitHess read\n'
+                              f'Hess_Filename "input.hess"\nend\n', content)
+                self.assertNotIn('calc_anfreq', content)
+
+    def test_irc_input_uses_numerical_frequencies_without_an_analytic_hessian(self):
+        """Test NumFreq for double hybrids, MP2, VV10 functionals and on request"""
+        levels = [Level(method=method, basis='def2-svp', software='orca')
+                  for method in ['b2plyp', 'revdsd-pbep86-d4/2021', 'ri-mp2', 'mp2', 'wb97m-v']]
+        for level in levels:
+            with self.subTest(level=level.method):
+                content = self._input_file(self._job(level=level, args=level.args))
+                self.assertIn('\n!NumFreq IRC \n', content)
+                self.assertNotIn('!Freq', content)
+
+    def test_use_num_freq_is_read_as_a_boolean(self):
+        """Test that use_num_freq selects NumFreq without being written as a keyword"""
+        for value, job_line in [(True, 'NumFreq'), ('true', 'NumFreq'), ('Yes', 'NumFreq'), (1, 'NumFreq'),
+                                ('1', 'NumFreq'), (False, 'Freq'), ('false', 'Freq'), ('no', 'Freq'), (0, 'Freq'),
+                                ('0', 'Freq')]:
+            with self.subTest(value=value):
+                level = Level(method='b3lyp', basis='def2-svp', software='orca',
+                              args={'keyword': {'use_num_freq': value}})
+                lines = self._input_file(self._job(level=level, args=level.get_args())).splitlines()
+                self.assertEqual(lines[0], '!rKS b3lyp def2-svp  tightscf defgrid3')
+                self.assertEqual(lines[1], f'!{job_line} IRC ')
+        level = Level(method='b3lyp', basis='def2-svp', software='orca', args={'keyword': {'use_num_freq': 'true'}})
+        content = self._input_file(self._job(job_type='freq', level=level, args=level.get_args()))
+        self.assertEqual(content.splitlines()[0], '!rKS b3lyp def2-svp  tightscf defgrid3 NumFreq')
+        for job_type in ['freq', 'irc']:
+            with self.subTest(job_type=job_type), self.assertRaises(InputError) as context:
+                self._job(job_type=job_type, args={'keyword': {'use_num_freq': 'on please'}, 'block': dict()})
+            self.assertIn('use_num_freq', str(context.exception))
+
+    def test_double_hybrid_spellings_use_numerical_frequencies(self):
+        """Test that double hybrids are recognized with prefixes and in the ORCA 6 families"""
+        for method in ['dlpno-b2plyp', 'scs-b2gp-plyp21', 'sos-b2gp-plyp21', 'rsx-qidh', 'rsx-0dh', 'wb88pp86',
+                       'wpbepp86', 'pr2scan50', 'wpr2scan50', 'scs-pbe-qidh', 'b2nc-plyp', 'wb97m(2)',
+                       'sos1-pbe-qidh', 'revdod-pbep86', 'r2scan0-2', 'ri-b2plyp', 'scs-b2plyp21', 'sos-b2plyp21']:
+            with self.subTest(method=method):
+                content = self._input_file(self._job(level=Level(method=method, basis='def2-svp', software='orca')))
+                self.assertIn('\n!NumFreq IRC \n', content)
+        for method in ['r2scan0', 'pbe0', 'wb97x-d3', 'wb97x-3c', 'r2scan-3c']:
+            with self.subTest(method=method):
+                content = self._input_file(self._job(level=Level(method=method, basis='def2-svp', software='orca')))
+                self.assertIn('\n!Freq IRC \n', content)
+
+    def test_user_irc_blocks_with_comments_and_sub_blocks(self):
+        """Test that comments are not settings and a sub-block does not end the %irc block"""
+        commented = '%irc\n  # Direction, InitHess and the end of the path\n  MaxIter 250\nend'
+        nested = '%irc\n  Monitor_Internals\n    {B 0 1}\n  end\n  MaxIter 250\nend'
+        nested_after_comment = '%irc\n  # end\n  maxiter 250\nend'
+        closed_comment = '%irc\n  # tight # MaxIter 250\nend'
+        punctuated = '%irc MaxIter=250; end'
+        for block in [commented, nested, nested_after_comment, closed_comment, punctuated]:
+            with self.subTest(block=block):
+                content = self._input_file(self._job(args={'keyword': dict(), 'block': {'irc': block}}))
+                self.assertEqual(content.lower().split('%irc')[1].count('maxiter'), 1)
+                self.assertNotIn('MaxIter 100', content)
+                self.assertIn('\nDirection forward\n', content)
+                self.assertIn('\nInitHess read\n', content)
+
+    def test_user_irc_reserved_settings_are_refused(self):
+        """Test that a user cannot set the direction or the Hessian file of an IRC"""
+        for setting, name in [('Direction forward', 'direction'), ('direction both', 'direction'),
+                              ('Direction=backward', 'direction'), ('Direction = both;', 'direction'),
+                              ('# path # Direction both', 'direction'), ('MaxIter=250;Direction=both', 'direction'),
+                              ('Hess_Filename "other.hess"', 'hess_filename'),
+                              ('Hess_Filename="other.hess";', 'hess_filename')]:
+            with self.subTest(setting=setting), self.assertRaises(InputError) as context:
+                self._job(args={'keyword': dict(), 'block': {'irc': f'%irc\n  {setting}\nend'}})
+            self.assertIn(name, str(context.exception).lower())
+
+    def test_user_irc_block_ends_at_a_punctuated_end(self):
+        """Test that an end followed by a semicolon closes the %irc block"""
+        args = {'keyword': dict(), 'block': {'irc': '%irc\n  MaxIter 250\nend;\n%scf\n  Direction 1\nend'}}
+        content = self._input_file(self._job(args=args))
+        self.assertIn('\nDirection forward\n', content)
+
+    def test_user_irc_settings_take_precedence(self):
+        """Test that a user's %irc settings replace ARC's and stay in one block"""
+        args = {'keyword': dict(), 'block': {'irc': '%irc\n  MaxIter 250\nend'}}
+        content = self._input_file(self._job(args=args))
+        self.assertEqual(content.count('%irc'), 1)
+        self.assertIn('MaxIter 250', content)
+        self.assertNotIn('MaxIter 100', content)
+        self.assertIn('Direction forward', content)
+        self.assertIn('InitHess read', content)
+
+    def test_irc_environment_matches_the_optimization(self):
+        """Test solvation, the unrestricted reference and the orbital guess of an IRC input"""
+        level = Level(method='wb97x-d3', basis='def2-tzvp', software='orca', solvation_method='smd', solvent='water')
+        content = self._input_file(self._job(level=level))
+        self.assertIn('%cpcm SMD true', content)
+        self.assertIn('SMDsolvent "water"', content)
+        self.assertTrue(self._input_file(self._job(multiplicity=3)).startswith('!uKS '))
+        checkfile = os.path.join(self.scratch_dir, 'input.gbw')
+        with open(checkfile, 'w') as f:
+            f.write('orbitals')
+        job = self._job(checkfile=checkfile)
+        self.assertIn('\n!MORead\n%moinp "guess.gbw"\n', self._input_file(job))
+        self.assertIn('irc', ORBITALS_GUESS_JOB_TYPES)
+        self.assertIn('irc', SYMMETRY_BREAKING_JOB_TYPES)
+
+    def test_irc_refuses_methods_orca_cannot_follow(self):
+        """Test that methods without an ORCA gradient are refused"""
+        for method in ['ccsd(t)', 'dlpno-ccsd(t)', 'ccsd(t)-f12', 'casscf', 'casscf_mp2_mrci', 'nevpt2', 'cisd',
+                       'mp3', 'mp4', 'ri-mp3', 'mp4(sdq)', 'mp2.5']:
+            with self.subTest(method=method):
+                self.assertFalse(orca_can_follow_irc(Level(method=method, basis='cc-pvdz-f12', cabs='cc-pvdz-f12-cabs',
+                                                           software='orca')))
+        for method in ['hf', 'b3lyp', 'b2plyp', 'ri-mp2', 'dlpno-mp2', 'wb97x-d3', 'ripwpb95']:
+            with self.subTest(method=method):
+                self.assertTrue(orca_can_follow_irc(Level(method=method, basis='def2-svp', software='orca')))
+        with self.assertRaises(InputError):
+            self._job(level=Level(method='dlpno-ccsd(t)', basis='def2-svp', auxiliary_basis='def2-svp/c',
+                                  software='orca'))
+        for method in ['dlpno-mp2', 'dlpno-b2plyp']:
+            with self.subTest(method=method), self.assertRaises(InputError):
+                self._job(level=Level(method=method, basis='def2-svp', software='orca'), multiplicity=2)
+
+    def test_irc_needs_a_known_direction(self):
+        """Test that a missing or unknown IRC direction raises"""
+        for direction in [None, 'both']:
+            with self.subTest(direction=direction), self.assertRaises(InputError):
+                self._job(direction=direction)
+
+    def test_irc_files_to_download(self):
+        """Test that only the trajectory of the job's direction is downloaded"""
+        for direction, letter in [('forward', 'F'), ('reverse', 'B')]:
+            job = self._job(direction=direction)
+            names = [file_['file_name'] for file_ in job.files_to_download]
+            self.assertEqual(names, [output_filenames['orca'], f'input_IRC_{letter}_trj.xyz'])
 
 
 if __name__ == '__main__':
