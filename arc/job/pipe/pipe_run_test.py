@@ -961,6 +961,11 @@ class TestBuildRotorScan1dTasks(unittest.TestCase):
         self.assertTrue(all(t.task_family == 'rotor_scan_1d' and t.engine == 'ase' for t in tasks))
         self.assertEqual([t.input_payload['rotor_index'] for t in tasks], [0, 1])
 
+    def test_starting_geometry_carried_into_payload(self):
+        self.spc.final_xyz = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.1234567891),)}
+        tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0], self.level_dict, 'ase', 4096)
+        self.assertEqual(tasks[0].input_payload['xyz'], self.spc.final_xyz)
+
     def test_scan_res_carried_into_payload_when_given(self):
         tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0, 1], self.level_dict, 'ase', 4096,
                                           scan_res=8.0)
