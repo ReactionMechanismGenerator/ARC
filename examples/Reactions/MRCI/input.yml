@@ -1,6 +1,13 @@
 project: MRCI_reaction_example
 
-level_of_theory: MP2_CASSCF_MRCI/aug-cc-pVTZ//B2PLYPD3/aug-cc-pVTZ
+sp_level:
+  method: MP2_CASSCF_MRCI
+  basis: aug-cc-pVTZ
+  software: molpro
+opt_level: B2PLYPD3/aug-cc-pVTZ
+freq_level: B2PLYPD3/aug-cc-pVTZ
+scan_level: B2PLYPD3/aug-cc-pVTZ
+irc_level: B2PLYPD3/aug-cc-pVTZ
 
 ts_adapters: []
 
@@ -9,16 +16,25 @@ job_memory: 50
 compute_thermo: false
 
 species:
-  - label: HNO
-    smiles: 'N=O'
-  - label: O2
-    smiles: '[O][O]'
-  - label: 'NO'
-    smiles: '[N]=O'
-  - label: HO2
-    smiles: 'O[O]'
+  - label: OH
+    smiles: '[OH]'
+    active: {e_o: [7, 5], occ: [4, 1, 1, 0], closed: [1, 0, 0, 0]}
+  - label: H2
+    smiles: '[H][H]'
+    active: {e_o: [2, 2], occ: [1, 0, 0, 0, 1, 0, 0, 0], closed: [0, 0, 0, 0, 0, 0, 0, 0]}
+  - label: H2O
+    smiles: 'O'
+    active: {e_o: [8, 6], occ: [4, 1, 2, 0], closed: [1, 0, 0, 0]}
+  - label: H
+    smiles: '[H]'
+    active: {e_o: [1, 1], occ: [1, 0, 0, 0, 0, 0, 0, 0], closed: [0, 0, 0, 0, 0, 0, 0, 0]}
+  - label: TS0
+    is_ts: true
+    multiplicity: 2
+    active: {e_o: [9, 7], occ: [7, 1], closed: [1, 0]}
 
 reactions:
-  - label: HNO + O2 <=> NO + HO2
-    multiplicity: 3
+  - label: OH + H2 <=> H2O + H
+    ts_label: TS0
+    multiplicity: 2
     xyz: ['TS0.xyz']

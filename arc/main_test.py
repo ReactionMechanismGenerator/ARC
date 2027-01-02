@@ -1621,15 +1621,41 @@ class TestSpOnlyProject(unittest.TestCase):
                       for call in run_job.call_args_list]
 
     def test_an_sp_only_project_asks_for_the_sp_job(self):
-        """Test that the sp is asked for, after a CCSD job for MRCI, and that the energy of the old log is not stored"""
+        """Test that the sp is asked for, with no CCSD job before MRCI, and that the old log's energy is not stored"""
         for level, active, method in (('ccsd(t)/cc-pvtz', None, 'ccsd(t)'),
-                                      ('mrci/cc-pvtz', {'e_o': (7, 4), 'occ': [13], 'closed': [9]}, 'ccsd')):
+                                      ('mrci/cc-pvtz', {'e_o': (7, 4), 'occ': [13], 'closed': [9]}, 'mrci')):
             with self.subTest(level=level):
                 arc0, jobs = self.execute_sp_only_project(level=level, active=active)
                 self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
                 self.assertEqual(jobs, [(self.label, 'sp', method)])
                 self.assertEqual(arc0.output[self.label]['paths']['sp'], '')
                 self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_a_species_needs_the_active_space_of_its_own_adaptive_level(self):
+        """Test that a run starts if octane runs at DLPNO-CCSD(T), or in ORCA with no occ and closed, beside MRCI"""
+        mrci = {'method': 'mrci', 'basis': 'cc-pvtz', 'software': 'molpro'}
+        octane_xyz = ARCSpecies(label='octane', smiles='CCCCCCCC').get_xyz()
+        for level, active in (({'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'def2-tzvp/c',
+                                'software': 'orca'}, None),
+                              ({'method': 'casscf_mrci', 'basis': 'cc-pvtz', 'software': 'orca'}, {'e_o': [4, 4]})):
+            with self.subTest(method=level['method']):
+                arc0 = ARC(project='sp_only',
+                           project_directory=tempfile.mkdtemp(dir=self.folder),
+                           species=[ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log),
+                                               active={'e_o': [7, 4], 'occ': [13], 'closed': [9]}),
+                                    ARCSpecies(label='octane', smiles='CCCCCCCC', xyz=octane_xyz, active=active)],
+                           ess_settings={'gaussian': ['local'], 'molpro': ['local'], 'orca': ['local']},
+                           opt_level='b3lyp/6-31g(d)',
+                           sp_level=mrci,
+                           adaptive_levels=[{'atom_range': [1, 3], 'levels': {'sp': mrci}},
+                                            {'atom_range': [4, 'inf'], 'levels': {'sp': level}}],
+                           specific_job_type='sp',
+                           compute_thermo=False,
+                           compute_rates=False)
+                with patch.object(Scheduler, 'run_job') as run_job:
+                    arc0.execute()
+                self.assertEqual([(call.kwargs['label'], call.kwargs['job_type']) for call in run_job.call_args_list],
+                                 [(self.label, 'sp'), ('octane', 'sp')])
 
     def test_output_yml_names_the_level_at_which_the_optimization_ran(self):
         """Test that the opt level given to output.yml is the configured one only if the optimizations are at it"""

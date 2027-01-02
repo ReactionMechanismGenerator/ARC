@@ -1496,6 +1496,25 @@ H      -1.69381305    0.40788834    0.90078104"""
         e_elect = parser.parse_e_elect(path)
         self.assertAlmostEqual(e_elect, 50)
 
+    def test_parse_e_elect_orca_sc_nevpt2(self):
+        """Test parsing the SC-NEVPT2 energy, and not that of the CASSCF step before it, from an ORCA 6 output"""
+        e_elect = parser.parse_e_elect(os.path.join(ARC_TESTING_PATH, 'sp', 'O2_SC-NEVPT2_orca6.out'))
+        self.assertIsNotNone(e_elect)
+        self.assertAlmostEqual(e_elect, -150.088882655624 * E_h_kJmol)
+        self.assertNotAlmostEqual(e_elect, -149.751937026 * E_h_kJmol, places=0)
+
+    def test_parse_e_elect_molpro_coupled_cluster(self):
+        """Test parsing the electronic energy (given here in Hartree) from Molpro coupled cluster outputs"""
+        for path, e_elect in [(('sp', 'H_CCSD.out'), -0.499278403420),
+                              (('sp', 'N_CCSD.out'), -54.477748721781),
+                              (('sp', 'mehylamine_CCSD(T).out'), -95.744622041865),
+                              (('sp', 'TS_x118_sp_CCSD(T).out'), -280.532074216284),
+                              (('sp', 'ONHO(T)_sp_CCSD(T).out'), -205.400551635345),
+                              (('freq', 'CH2O_freq_molpro.out'), -114.342933637879)]:
+            with self.subTest(path=path):
+                self.assertAlmostEqual(parser.parse_e_elect(os.path.join(ARC_TESTING_PATH, *path)),
+                                       e_elect * E_h_kJmol)
+
     def test_parse_e_elect_molpro_ccsd_t_f12(self):
         """Test that the CCSD(T)-F12a energy is parsed for a vdz/vtz basis and the CCSD(T)-F12b energy for vqz"""
         path = os.path.join(ARC_TESTING_PATH, 'sp', 'CH3_UCCSD(T)-F12_molpro_2026.out')
@@ -2107,39 +2126,6 @@ H      -1.69381305    0.40788834    0.90078104"""
         expected_values = [1.4535, 0.9674, 0.9674, 100.563, 100.563, 118.8736]
         self.assertEqual(expected_labels, ic_values.index.to_list())
         self.assertEqual(expected_values, ic_values.value.to_list())
-
-    def test_parse_active_space(self):
-        """Test parsing active space information"""
-        path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
-        active = parser.parse_active_space(sp_path=path,
-                                           species=ARCSpecies(label='mehylamine', smiles='CN'))
-        self.assertEqual(active, {'e_o': (14, 7), 'occ': [7, 2], 'closed': [5, 2]})
-
-        path = os.path.join(ARC_TESTING_PATH, 'sp', 'H_CCSD.out')
-        active = parser.parse_active_space(sp_path=path,
-                                           species=ARCSpecies(label='H', smiles='[H]'))
-        self.assertEqual(active, {'e_o': (1, 1)})
-
-        path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
-        active = parser.parse_active_space(sp_path=path,
-                                           species=ARCSpecies(label='ONHO', smiles='[O]N[O]'))
-        self.assertEqual(active, {'e_o': (18, 10), 'occ': [13], 'closed': [8]})
-
-        path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
-        active = parser.parse_active_space(sp_path=path,
-                                           species=ARCSpecies(label='x118', is_ts=True,
-                                                              xyz="""N      -0.0   -1.36720300    0.15499300
-                                                                           O      -0.0   -1.10333100   -0.98685800
-                                                                           H      -0.0   -0.28110100    0.76732400
-                                                                           O       0.0    0.97476200    0.91364300
-                                                                           O       0.0    1.44007500   -0.27062400"""))
-        self.assertEqual(active, {'e_o': (24, 13), 'occ': [14, 3], 'closed': [9, 2]})
-
-        path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')
-        active = parser.parse_active_space(sp_path=path,
-                                           species=ARCSpecies(label='N', is_ts=False,
-                                                              xyz="""N      0.0   0.0    0.0"""))
-        self.assertEqual(active, {'e_o': (5, 4), 'occ': [3, 1, 1, 0, 1, 0, 0, 0], 'closed': [1, 0, 0, 0, 0, 0, 0, 0]})
 
     # ----- xTB-specific improvements -----
 
