@@ -34,11 +34,13 @@ from arc.common import (ARC_PATH, almost_equal_coords, get_angle_in_180_range, g
 from arc.family import get_reaction_family_products
 from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, ts_adapters_by_rmg_family
+from arc.job.adapters.ts.linear_utils.addition import _multi_atom_idx_to_species
 from arc.job.adapters.ts.xy_addition import xy_addition
 from arc.job.factory import register_job_adapter
 from arc.plotter import save_geo
 from arc.species.converter import (compare_zmats, relocate_zmat_dummy_atoms_to_the_end, zmat_from_xyz, zmat_to_xyz,
-                                   add_atom_to_xyz_using_internal_coords, sorted_distances_of_atom)
+                                   add_atom_to_xyz_using_internal_coords, order_xyz_by_atom_map,
+                                   sorted_distances_of_atom)
 from arc.mapping.engine import map_two_species
 from arc.molecule.molecule import Molecule
 from arc.species.species import ARCSpecies, TSGuess, SpeciesError, colliding_atoms
@@ -1085,9 +1087,10 @@ def get_heuristics_seeds(reaction: 'ARCReaction',
              } for entry in entries]
 
 
-def hydrolysis(reaction: ARCReaction) -> tuple[list[dict], list[dict], list[int]]:
+def hydrolysis(reaction: ARCReaction) -> tuple[list[dict], list[str], list[list[int | None]]]:
     """
     Generate TS guesses for reactions of the ARC "hydrolysis" families.
+    The atoms of each guess are listed in the order of the reaction's concatenated reactants.
 
     Args:
         reaction (ARCReaction): The reaction to process.
@@ -1095,8 +1098,8 @@ def hydrolysis(reaction: ARCReaction) -> tuple[list[dict], list[dict], list[int]
     Returns:
         Tuple containing:
             - list[dict]: Cartesian coordinates of TS guesses.
-            - list[dict]: Reaction families of the TS guesses.
-            - list[int]: Indices of the generated TS guesses.
+            - list[str]: Reaction families of the TS guesses.
+            - list[list[int | None]]: The ``[a, b, e, o, h1, d]`` atom indices of each TS guess (``d`` may be ``None``).
     """
     xyz_guesses_total, zmats_total, reaction_families, guesses_indices = [], [], [], []
     product_dicts, carbonyl_based_and_ether_families = get_products_and_check_families(reaction)
@@ -1190,6 +1193,8 @@ def hydrolysis(reaction: ARCReaction) -> tuple[list[dict], list[dict], list[int]
                     guesses_indices.extend([list(chosen_xyz_indices.values()) for _ in range(len(xyz_guesses))])
                     break
 
+    xyz_guesses_total, guesses_indices = order_hydrolysis_guesses_by_reactants(reaction, xyz_guesses_total,
+                                                                               guesses_indices)
     return xyz_guesses_total, reaction_families, guesses_indices
 
 
@@ -1284,8 +1289,8 @@ def extract_reactant_and_indices(reaction: ARCReaction,
             - xyz_indices(dict): Dictionary mapping a, b, e, d , o, h1 atoms to their indices in the xyz dictionary
     """
     main_reactant, water = get_main_reactant_and_water_from_hydrolysis_reaction(reaction)
-    a_xyz_index = product_dict["r_label_map"]["*1"]
-    b_xyz_index = product_dict["r_label_map"]["*2"]
+    a_xyz_index = get_main_reactant_atom_index(reaction, product_dict["r_label_map"]["*1"])
+    b_xyz_index = get_main_reactant_atom_index(reaction, product_dict["r_label_map"]["*2"])
     two_neighbors = is_set_1
     try:
         e_xyz_index, d_xyz_indices = get_neighbors_by_electronegativity(
@@ -1437,6 +1442,64 @@ def get_main_reactant_and_water_from_hydrolysis_reaction(reaction: ARCReaction) 
         raise ValueError("Reactants must include a non-water molecule and water.")
 
     return arc_reactant, water
+
+
+def get_main_reactant_atom_index(reaction: ARCReaction,
+                                 reactants_index: int,
+                                 ) -> int:
+    """
+    Convert an atom index over the concatenated reactants of a hydrolysis reaction, as used by the
+    ``r_label_map`` of a reaction family product dict, into the atom index within the non-water reactant.
+
+    Args:
+        reaction (ARCReaction): The hydrolysis reaction.
+        reactants_index (int): The atom index over all reactants, in the order of
+                               ``reaction.get_reactants_and_products()``.
+
+    Returns:
+        int: The atom index within the non-water reactant.
+
+    Raises:
+        ValueError: If the atom does not belong to the non-water reactant.
+    """
+    reactants = reaction.get_reactants_and_products(return_copies=False)[0]
+    cum_sizes = [0]
+    for spc in reactants:
+        cum_sizes.append(cum_sizes[-1] + len(spc.mol.atoms))
+    species_index = _multi_atom_idx_to_species(reactants_index, cum_sizes)
+    if species_index is None or reactants[species_index].is_water():
+        raise ValueError(f"Atom {reactants_index} over the reactants of {reaction} "
+                         f"is not in the non-water reactant.")
+    return reactants_index - cum_sizes[species_index]
+
+
+def order_hydrolysis_guesses_by_reactants(reaction: ARCReaction,
+                                          xyz_guesses: list[dict],
+                                          guesses_indices: list[list[int | None]],
+                                          ) -> tuple[list[dict], list[list[int | None]]]:
+    """
+    Reorder hydrolysis TS guesses, which list the non-water reactant's atoms followed by water's atoms,
+    to the atom order of the reaction's concatenated reactants, and convert their atom indices accordingly.
+    The guesses and indices are returned as given if water is the last reactant.
+
+    Args:
+        reaction (ARCReaction): The hydrolysis reaction.
+        xyz_guesses (list[dict]): The TS guesses, with water's atoms last.
+        guesses_indices (list[list[int | None]]): The atom indices of each guess. ``None`` entries are kept.
+
+    Returns:
+        tuple[list[dict], list[list[int | None]]]: The TS guesses and their atom indices in reactant atom order.
+    """
+    reactants = reaction.get_reactants_and_products(return_copies=False)[0]
+    if reactants[-1].is_water():
+        return xyz_guesses, guesses_indices
+    n_main = len(reactants[-1].mol.atoms)
+    n_water = len(reactants[0].mol.atoms)
+    atom_map = list(range(n_main, n_main + n_water)) + list(range(n_main))
+    ordered_xyzs = [order_xyz_by_atom_map(xyz=xyz, atom_map=atom_map) for xyz in xyz_guesses]
+    ordered_indices = [[atom_map.index(index) if index is not None else None for index in indices]
+                       for indices in guesses_indices]
+    return ordered_xyzs, ordered_indices
 
 
 def get_neighbors_by_electronegativity(spc: ARCSpecies,

@@ -14,6 +14,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
+from arc.checks.nmd import analyze_ts_normal_mode_displacement
 from arc.common import almost_equal_coords, get_single_bond_length
 from arc.family import get_reaction_family_products
 from arc.job.adapters.ts.heuristics import (BREAKING_BOND_LENGTHS,
@@ -31,6 +34,7 @@ from arc.job.adapters.ts.heuristics import (BREAKING_BOND_LENGTHS,
                                             set_zmat_bond,
                                             stretch_zmat_bond,
                                             get_main_reactant_and_water_from_hydrolysis_reaction,
+                                            get_main_reactant_atom_index,
                                             setup_zmat_indices,
                                             get_neighbors_by_electronegativity,
                                             get_matching_dihedrals,
@@ -2414,6 +2418,136 @@ H      -0.00000000   -0.75477000   -0.47632400""")
                           p_species=[ARCSpecies(label='CCCC([O])=O', smiles='CCCC([O])=O'),
                                      ARCSpecies(label='H2O', smiles='O')])
         self._check_h_abs_wells_reversed(rxn, expected_r_reversed=False, expected_p_reversed=False)
+
+    def _assert_hydrolysis_core_atoms(self, main_reactant: ARCSpecies, family: str, a: int, b: int):
+        """Assert that ``a`` and ``b`` are the electrophilic centre and the leaving atom ``family`` labels."""
+        atom_a, atom_b = main_reactant.mol.atoms[a], main_reactant.mol.atoms[b]
+        self.assertEqual(atom_a.element.symbol, 'C')
+        self.assertIn(atom_b, atom_a.edges)
+        order_ab = atom_a.edges[atom_b].order
+        if family == 'carbonyl_based_hydrolysis':
+            self.assertIn(atom_b.element.symbol, ('O', 'N'))
+            self.assertEqual(order_ab, 1)
+            carbonyl_oxygens = [n for n, bond in atom_a.edges.items()
+                                if n is not atom_b and n.is_oxygen() and bond.order == 2]
+            self.assertEqual(len(carbonyl_oxygens), 1)
+        elif family == 'ether_hydrolysis':
+            self.assertEqual(atom_b.element.symbol, 'O')
+            self.assertEqual(order_ab, 1)
+            self.assertEqual(sorted(n.element.symbol for n in atom_b.edges), ['C', 'C'])
+        elif family == 'nitrile_hydrolysis':
+            self.assertEqual(atom_b.element.symbol, 'N')
+            self.assertEqual(order_ab, 3)
+        else:
+            self.fail(f'Unexpected hydrolysis family {family}')
+
+    def test_get_main_reactant_atom_index(self):
+        """Test the get_main_reactant_atom_index() function."""
+        n_ester, n_water = len(self.methylformate.mol.atoms), len(self.water.mol.atoms)
+        rxn_water_second = ARCReaction(r_species=[self.methylformate, self.water],
+                                       p_species=[self.formicacid, self.methanol])
+        rxn_water_first = ARCReaction(r_species=[self.water, self.methylformate],
+                                      p_species=[self.formicacid, self.methanol])
+        for local_index in range(n_ester):
+            with self.subTest(local_index=local_index):
+                self.assertEqual(get_main_reactant_atom_index(rxn_water_second, local_index), local_index)
+                self.assertEqual(get_main_reactant_atom_index(rxn_water_first, local_index + n_water), local_index)
+        for reactants_index in range(n_water):
+            with self.subTest(water_atom=reactants_index):
+                with self.assertRaises(ValueError):
+                    get_main_reactant_atom_index(rxn_water_first, reactants_index)
+                with self.assertRaises(ValueError):
+                    get_main_reactant_atom_index(rxn_water_second, reactants_index + n_ester)
+        with self.assertRaises(ValueError):
+            get_main_reactant_atom_index(rxn_water_second, n_ester + n_water)
+
+    def test_hydrolysis_guesses_follow_the_reactant_order(self):
+        """
+        Test that hydrolysis() builds the same TS guesses whether water is the first or the second reactant,
+        with the atoms and the atom indices of each guess following the order of the reactants.
+        """
+        all_families = set()
+        cases = [('methyl_acetate', ARCSpecies(label='methyl_acetate', smiles='COC(C)=O'),
+                  [self.acetic_acid, self.methanol]),
+                 ('methyl_formate', self.methylformate, [self.formicacid, self.methanol]),
+                 ('acetamide', self.acetamide, [self.acetic_acid, self.ammonia]),
+                 ('allyl_methyl_ether', self.allylmethylether, [self.allylalcohol, self.methanol]),
+                 ('malononitrile', self.malononitrile, [self.iminopropanoic_acid]),
+                 ('acetonitrile', self.acetonitrile, [self.imidic_acid]),
+                 ]
+        for name, main_reactant, products in cases:
+            n_main, n_water = len(main_reactant.mol.atoms), len(self.water.mol.atoms)
+            results = dict()
+            for order, r_species in (('water_second', [main_reactant, self.water]),
+                                     ('water_first', [self.water, main_reactant])):
+                with self.subTest(reaction=name, order=order):
+                    rxn = ARCReaction(r_species=r_species, p_species=products)
+                    xyzs, families, indices = hydrolysis(reaction=rxn)
+                    self.assertGreater(len(xyzs), 0)
+                    self.assertEqual(len(xyzs), len(families))
+                    self.assertEqual(len(xyzs), len(indices))
+                    main_start, water_start = (n_water, 0) if order == 'water_first' else (0, n_main)
+                    r_symbols = rxn.get_reactants_xyz(return_format='dict')['symbols']
+                    for xyz, family, (a, b, _, o, h1, _) in zip(xyzs, families, indices):
+                        self.assertEqual(xyz['symbols'], r_symbols)
+                        self._assert_hydrolysis_core_atoms(main_reactant, family, a - main_start, b - main_start)
+                        self.assertEqual((o, h1), (water_start, water_start + 1))
+                    seed = {'xyz': xyzs[0], 'family': families[0], 'metadata': {'indices': indices[0]}}
+                    constraints = get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed)
+                    a, b, _, o, h1, _ = indices[0]
+                    self.assertEqual(constraints['atoms'], (a, b, o, h1))
+                    all_families.update(families)
+                    results[order] = (xyzs, families, indices)
+            if len(results) != 2:
+                continue
+            with self.subTest(reaction=name, comparison='water_first vs water_second'):
+                xyzs_2, families_2, indices_2 = results['water_second']
+                xyzs_1, families_1, indices_1 = results['water_first']
+                self.assertEqual(families_1, families_2)
+                self.assertEqual(len(xyzs_1), len(xyzs_2))
+                for xyz_1, xyz_2 in zip(xyzs_1, xyzs_2):
+                    for key in ('symbols', 'isotopes'):
+                        self.assertEqual(xyz_1[key][n_water:] + xyz_1[key][:n_water], xyz_2[key])
+                    restored = {**xyz_2, 'coords': xyz_1['coords'][n_water:] + xyz_1['coords'][:n_water]}
+                    self.assertTrue(almost_equal_coords(restored, xyz_2))
+                expected_indices = [[None if i is None else i + n_water if i < n_main else i - n_main
+                                     for i in guess_indices] for guess_indices in indices_2]
+                self.assertEqual(indices_1, expected_indices)
+        self.assertEqual(all_families, {'carbonyl_based_hydrolysis', 'ether_hydrolysis', 'nitrile_hydrolysis'})
+
+    def test_hydrolysis_guess_reaches_the_nmd_bond_analysis(self):
+        """
+        Test that the normal mode displacement check analyzes a hydrolysis TS guess for both reactant orders:
+        a mode transferring h1 from o to b while o attacks a is accepted, and one moving a spectator H is rejected.
+        """
+        cases = [('methyl_acetate', ARCSpecies(label='methyl_acetate', smiles='COC(C)=O'),
+                  [self.acetic_acid, self.methanol]),
+                 ('acetonitrile', self.acetonitrile, [self.imidic_acid]),
+                 ]
+        for name, main_reactant, products in cases:
+            for order, r_species in (('water_second', [main_reactant, self.water]),
+                                     ('water_first', [self.water, main_reactant])):
+                rxn = ARCReaction(r_species=r_species, p_species=products)
+                seed = get_ts_seeds(reaction=rxn)[0]
+                xyz, atoms = seed['xyz'], seed['metadata']['reactive_atoms']
+                rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=xyz, charge=0, multiplicity=1)
+                coords = np.array(xyz['coords'])
+                reactive_mode = np.zeros_like(coords)
+                reactive_mode[atoms['h1']] = coords[atoms['b']] - coords[atoms['o']]
+                reactive_mode[atoms['o']] = 0.5 * (coords[atoms['a']] - coords[atoms['o']])
+                reactive_mode[atoms['b']] = 0.5 * (coords[atoms['b']] - coords[atoms['a']])
+                spectator_mode = np.zeros_like(coords)
+                spectator = next(i for i, symbol in enumerate(xyz['symbols'])
+                                 if symbol == 'H' and i not in (atoms['h1'], atoms['h1'] + 1))
+                spectator_mode[spectator] = (1.0, 0.0, 0.0)
+                for mode, expected in ((reactive_mode, True), (spectator_mode, False)):
+                    with self.subTest(reaction=name, order=order, expected=expected), \
+                            patch('arc.checks.nmd.parser.parse_geometry_in_normal_mode_frame', return_value=xyz), \
+                            patch('arc.checks.nmd.parser.get_normal_mode_displacement',
+                                  return_value=(np.array([-1000.0]), np.array([mode]))):
+                        result = analyze_ts_normal_mode_displacement(
+                            reaction=rxn, job=SimpleNamespace(local_path_to_output_file='freq.log'), amplitude=0.25)
+                        self.assertIs(result, expected)
 
     def test_process_hydrolysis_reaction(self):
         """Test the process_hydrolysis_reaction() function."""
