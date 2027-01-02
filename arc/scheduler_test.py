@@ -10822,27 +10822,43 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
 
     def test_a_restart_runs_the_sp_of_a_molpro_opt(self):
         """Test that an energy that an older ARC read from a Molpro opt output is dropped, and that one sp job runs"""
-        molpro, molpro_name = self.cc_level, 'ccsd(t)/cc-pvtz'
-        for row, level, edit, own_sp, runs in (
-                ('levels known', molpro, {'opt_level': molpro_name, 'sp_level': molpro_name}, False, True),
-                ('levels not known', molpro, {'opt_level': None, 'sp_level': None}, False, True),
-                ('an sp output of its own', molpro, {'opt_level': molpro_name, 'sp_level': molpro_name}, True, False),
-                ('another program', self.pople_level, dict(), False, False)):
+        molpro, name, other_name = self.cc_level, 'ccsd(t)/cc-pvtz', 'ccsd(t)/cc-pvdz'
+        f12, f12_name = {'method': 'ccsd(t)-f12', 'basis': 'cc-pvtz-f12', 'auxiliary_basis': 'aug-cc-pvtz/mp2fit',
+                         'cabs': 'cc-pvtz-f12-cabs', 'software': 'molpro'}, 'ccsd(t)-f12/cc-pvtz-f12'
+        gaussian, known, known_f12 = dict(molpro, software='gaussian'), (name, name), (f12_name, get_level_name(f12))
+        molpro_log = os.path.join(ARC_TESTING_PATH, 'sp', 'ethylene_CCSD(T)-F12b_molpro.out')
+        unknown_log, gone = os.path.join(self.folder, 'unknown.out'), os.path.join(self.folder, 'gone.out')
+        with open(unknown_log, 'w') as f:
+            f.write('no program is named here\n')
+        for row, level, (opt_level, sp_level), geo, sp, runs in (
+                ('levels known', molpro, known, molpro_log, None, True),
+                ('levels not known', molpro, (None, None), molpro_log, None, True),
+                ('a CABS that the opt level does not hold', f12, known_f12, molpro_log, None, True),
+                ('the same, sp level not known', f12, (f12_name, None), molpro_log, None, True),
+                ('Gaussian is asked now', gaussian, known, molpro_log, None, True),
+                ('Gaussian wrote it, Molpro is asked now', molpro, known, self.opt_log, None, False),
+                ('the output is gone', molpro, known, gone, None, True),
+                ('the program is not known', molpro, known, unknown_log, None, True),
+                ('the program is not known, Gaussian is asked', gaussian, known, unknown_log, None, False),
+                ('an opt at another level', molpro, (other_name, name), molpro_log, None, False),
+                ('an sp output of its own', molpro, known, molpro_log, self.opt_log, False),
+                ('another program', self.pople_level, ('b3lyp/6-31g(d,p)',) * 2, self.opt_log, None, False)):
             with self.subTest(row=row), patch.object(Scheduler, 'schedule_jobs'):
                 restart_dict = self.finish_run()
-                restart_dict['species'][0].update(edit)
+                restart_dict['species'][0].update(opt_level=opt_level, sp_level=sp_level)
                 paths = restart_dict['output'][self.label]['paths']
                 self.assertEqual(paths['sp'], paths['geo'])
-                if own_sp:
-                    paths['sp'] = self.opt_log
-                sched, warnings = self.restart(restart_dict, level, testing=False)
-                self.assertEqual({job_type: [job.level.simple() for job in jobs.values()]
+                paths.update(geo=geo, sp=sp or geo)
+                with patch('arc.scheduler.parser.parse_e_elect', return_value=self.opt_log_energy):
+                    sched, warnings = self.restart(restart_dict, level, testing=False)
+                self.assertEqual({job_type: [(job.level.simple(), job.job_adapter) for job in jobs.values()]
                                   for job_type, jobs in sched.job_dict[self.label].items()},
-                                 {'sp': [molpro_name]} if runs else dict())
+                                 {'sp': [(Level(repr=level).simple(), level['software'])]} if runs else dict())
                 self.assertEqual(len(warnings), 1 if runs else 0, warnings)
                 if runs:
                     self.assert_sp_is_dropped(sched)
-                    for text in (self.label, '-307146.96', 'Molpro optimization output', 'one sp job', molpro_name):
+                    for text in (self.label, '-307146.96', 'Molpro optimization output', 'one sp job',
+                                 get_level_name(level)):
                         self.assertIn(text, warnings[0])
                 else:
                     self.assertAlmostEqual(sched.species_dict[self.label].e_elect, self.opt_log_energy, places=4)

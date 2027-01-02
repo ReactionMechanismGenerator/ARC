@@ -2602,6 +2602,18 @@ class Scheduler(object):
         sp_level.deduce_software(job_type='sp')
         return sp_level.software
 
+    def get_stored_sp_software(self, label: str) -> str | None:
+        """
+        Get the software that wrote the stored sp output of a species, or the one its sp job runs in now if the output
+        is gone or does not tell.
+        """
+        path = self.output[label]['paths']['sp']
+        try:
+            return parser.determine_ess(path)
+        except Exception as e:
+            logger.debug(f'The software that wrote {path} is not known: {exception_summary_line(e)}')
+            return self.get_sp_software(label)
+
     def get_opt_job_for_sp(self, label: str, level: Level | None = None) -> JobAdapter | None:
         """
         Get the optimization job of this session whose output holds the sp energy of a species.
@@ -2767,13 +2779,16 @@ class Scheduler(object):
         Drop the stored sp results of a species if an older ARC read them from its Molpro optimization output, and
         return whether it did so. That output holds the full energy output of the starting geometry only, so a new
         project runs an sp job, see ``get_opt_job_for_sp``. The sp output of an atom is also its geometry output.
+        A stored ``opt_level`` does not hold all of a level, e.g., the CABS, so its simple form counts as equal too.
         """
         species, paths = self.species_dict[label], self.output[label].get('paths', dict())
         if not self.job_types['sp'] or self.composite_method or self.sp_level is None or species.is_monoatomic() \
-                or not paths.get('sp') or paths['sp'] != paths.get('geo') or self.get_sp_software(label) != 'molpro':
+                or not paths.get('sp') or paths['sp'] != paths.get('geo') \
+                or self.get_stored_sp_software(label) != 'molpro':
             return False
-        asked = get_level_name(self.get_asked_sp_level(label))
-        if species.opt_level and get_level_name(species.opt_level) != asked:
+        asked_level = self.get_asked_sp_level(label)
+        asked = get_level_name(asked_level)
+        if species.opt_level and get_level_name(species.opt_level) not in (asked, get_level_name(asked_level.simple())):
             return False
         energy = 'is not known' if species.e_elect is None else f'is {species.e_elect:.2f} kJ/mol'
         logger.warning(f'The stored sp energy of {label} {energy}. An older ARC read it from the Molpro optimization '
