@@ -504,13 +504,20 @@ class xTBGSMAdapter(JobAdapter):
                       t0=self.initial_time,
                       )
         if os.path.isfile(self.stringfile_path):
-            traj = parse_trajectory(self.stringfile_path)
-            tsg.initial_xyz = traj[int((len(traj) - 1) / 2) + 1]
+            try:
+                traj = parse_trajectory(self.stringfile_path) or list()
+            except Exception as e:
+                logger.warning(f'Could not read the string in {self.stringfile_path}: {type(e).__name__}: {e}')
+                traj = list()
             tsg.execution_time = self.final_time - self.initial_time
-            tsg.success = not colliding_atoms(tsg.initial_xyz)
             tsg.log_path = self.stringfile_path
-            if not tsg.success:
-                logger.info(f'Discarding the xTB-GSM TS guess of {self.reactions[0].label}: atoms collide.')
+            if len(traj) < 3:
+                logger.info(f'No xTB-GSM TS guess for {self.reactions[0].label}: no frame between the string ends.')
+            else:
+                tsg.initial_xyz = traj[(len(traj) - 1) // 2]
+                tsg.success = not colliding_atoms(tsg.initial_xyz)
+                if not tsg.success:
+                    logger.info(f'Discarding the xTB-GSM TS guess of {self.reactions[0].label}: atoms collide.')
         self.reactions[0].ts_species.append_ts_guess(tsg)
 
     def cleanup_files(self):
