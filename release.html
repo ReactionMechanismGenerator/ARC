@@ -67,7 +67,6 @@
 <ul class="current">
 <li class="toctree-l1"><a class="reference internal" href="media.html">Media</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Release notes</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="#arc-2-0-0">ARC 2.0.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#arc-1-1-0">ARC 1.1.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#arc-1-0-0">ARC 1.0.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#version-style">Version style</a></li>
@@ -105,23 +104,6 @@
              
   <section id="release-notes">
 <span id="release"></span><h1>Release notes<a class="headerlink" href="#release-notes" title="Link to this heading"></a></h1>
-<section id="arc-2-0-0">
-<h2>ARC 2.0.0<a class="headerlink" href="#arc-2-0-0" title="Link to this heading"></a></h2>
-<ul class="simple">
-<li><p>Changes to reported energies, compared with development versions since August 2025:</p>
-<ul>
-<li><p>For Molpro CCSD(T)-F12 with a double or triple zeta basis set, ARC now always reports the F12a
-energy, as Arkane does, and not the F12b energy. F12a is lower, by 8 to 51 kJ/mol in the outputs we
-compared.
-See <a class="reference internal" href="advanced.html#molpro-energies"><span class="std std-ref">Which energy ARC reads from a Molpro output</span></a>. #1181</p></li>
-<li><p>For Molpro MRCI, ARC now reports the Davidson-corrected energy wherever the output has one, as
-Arkane does. It is lower than the MRCI energy, by 66.93 kJ/mol for hydrazine. #1181</p></li>
-<li><p>If the single-point and optimization levels are the same Molpro level, ARC now runs a separate
-single-point job for each species. #1181</p></li>
-</ul>
-</li>
-</ul>
-</section>
 <section id="arc-1-1-0">
 <h2>ARC 1.1.0<a class="headerlink" href="#arc-1-1-0" title="Link to this heading"></a></h2>
 <ul class="simple">

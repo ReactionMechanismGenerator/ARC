@@ -1780,26 +1780,6 @@
 
 
 
-<div class="viewcode-block" id="get_finite_float">
-<a class="viewcode-back" href="../../api/common.html#arc.common.get_finite_float">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">get_finite_float</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Convert a string to a finite floating number.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        value (str): The string to convert.</span>
-
-<span class="sd">    Returns: float | None</span>
-<span class="sd">        The number, or ``None`` if the string cannot be converted to a floating number or the number</span>
-<span class="sd">        is NaN or infinite.</span>
-<span class="sd">    """</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="n">is_str_float</span><span class="p">(</span><span class="n">value</span><span class="p">):</span>
-        <span class="k">return</span> <span class="kc">None</span>
-    <span class="n">number</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">number</span> <span class="k">if</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">number</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span></div>
-
-
-
 <div class="viewcode-block" id="is_str_int">
 <a class="viewcode-back" href="../../api/common.html#arc.common.is_str_int">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">is_str_int</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
