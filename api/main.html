@@ -122,6 +122,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.check_arkane_level_of_theory"><code class="docutils literal notranslate"><span class="pre">ARC.check_arkane_level_of_theory()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.check_freq_scaling_factor"><code class="docutils literal notranslate"><span class="pre">ARC.check_freq_scaling_factor()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.check_project_name"><code class="docutils literal notranslate"><span class="pre">ARC.check_project_name()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.check_solvation_of_levels"><code class="docutils literal notranslate"><span class="pre">ARC.check_solvation_of_levels()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.clean_check_files"><code class="docutils literal notranslate"><span class="pre">ARC.clean_check_files()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.delete_leftovers"><code class="docutils literal notranslate"><span class="pre">ARC.delete_leftovers()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.determine_ess_settings"><code class="docutils literal notranslate"><span class="pre">ARC.determine_ess_settings()</span></code></a></li>
@@ -133,6 +134,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.set_levels_of_theory"><code class="docutils literal notranslate"><span class="pre">ARC.set_levels_of_theory()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.standardize_output_paths"><code class="docutils literal notranslate"><span class="pre">ARC.standardize_output_paths()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.summary"><code class="docutils literal notranslate"><span class="pre">ARC.summary()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.warn_on_gas_phase_ts_searches"><code class="docutils literal notranslate"><span class="pre">ARC.warn_on_gas_phase_ts_searches()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.write_input_file"><code class="docutils literal notranslate"><span class="pre">ARC.write_input_file()</span></code></a></li>
 </ul>
 </li>
@@ -936,6 +938,23 @@ otherwise, and if <code class="docutils literal notranslate"><span class="pre">c
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.main.ARC.check_solvation_of_levels">
+<span class="sig-name descname"><span class="pre">check_solvation_of_levels</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.check_solvation_of_levels"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.check_solvation_of_levels" title="Link to this definition"></a></dt>
+<dd><p>Refuse a level with a solvation model that its job adapter cannot apply, before any job is made.</p>
+<p>Each requested role is checked with its job type and, if its jobs may be of a TS, as a TS job. Conformer jobs
+at <code class="docutils literal notranslate"><span class="pre">conformer_opt_level</span></code> are never of a TS. With adaptive levels, the level that each atom range gives the
+job type is checked, or the configured level if the range gives none.
+The <code class="docutils literal notranslate"><span class="pre">solvation_scheme_level</span></code> is checked with the solvation model of the <code class="docutils literal notranslate"><span class="pre">sp_level</span></code>, as it is run.</p>
+<p>Every job is also checked when it is made, see <code class="xref py py-meth docutils literal notranslate"><span class="pre">JobAdapter.check_solvation_support()</span></code>. A level with no
+known software is left to that check.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>InputError</strong> – If the job adapter of a level cannot apply the solvation model of the level.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.main.ARC.clean_check_files">
 <span class="sig-name descname"><span class="pre">clean_check_files</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">remote_project_paths</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keep_local</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.clean_check_files"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.clean_check_files" title="Link to this definition"></a></dt>
 <dd><p>Delete ESS checkfiles, both locally and on the servers this project ran jobs on.
@@ -1042,6 +1061,12 @@ spin-contaminated wavefunction are all raised on a species that converges.</p>
 <dt>Returns: dict</dt><dd><p>Status dictionary indicating which species converged successfully.</p>
 </dd>
 </dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.main.ARC.warn_on_gas_phase_ts_searches">
+<span class="sig-name descname"><span class="pre">warn_on_gas_phase_ts_searches</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.warn_on_gas_phase_ts_searches"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.warn_on_gas_phase_ts_searches" title="Link to this definition"></a></dt>
+<dd><p>Warn if TS guesses of a reaction are searched in the gas phase although a level of the project is solvated.</p>
 </dd></dl>
 
 <dl class="py method">

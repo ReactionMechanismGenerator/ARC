@@ -1427,22 +1427,34 @@
             <span class="bp">self</span><span class="o">.</span><span class="n">run_sp_job</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_flush_pending_pipe_freq</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Flush pending species freq jobs through planner or fallback."""</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Flush pending species freq jobs through planner or fallback.</span>
+
+<span class="sd">        A batch runs at ``self.freq_level``, so a species with another adaptive freq level is submitted individually.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_freq</span><span class="p">:</span>
             <span class="k">return</span>
         <span class="n">pending</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_freq</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_freq</span><span class="o">.</span><span class="n">clear</span><span class="p">()</span>
-        <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_species_freq</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span><span class="p">))</span>
+        <span class="n">batch</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">label</span> <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="n">pending</span>
+                       <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">,</span> <span class="s1">'freq'</span><span class="p">)</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">)</span>
+        <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_species_freq</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span> <span class="k">if</span> <span class="n">batch</span> <span class="k">else</span> <span class="nb">set</span><span class="p">()</span>
         <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span> <span class="o">-</span> <span class="n">piped</span><span class="p">):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">run_freq_job</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_flush_pending_pipe_irc</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Flush pending IRC jobs through planner or fallback."""</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Flush pending IRC jobs through planner or fallback.</span>
+
+<span class="sd">        A batch runs at ``self.irc_level``, so a TS with another adaptive irc level is submitted individually.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_irc</span><span class="p">:</span>
             <span class="k">return</span>
         <span class="n">pending</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_irc</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_irc</span><span class="o">.</span><span class="n">clear</span><span class="p">()</span>
-        <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_irc</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span><span class="p">))</span>
+        <span class="n">batch</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">((</span><span class="n">label</span><span class="p">,</span> <span class="n">direction</span><span class="p">)</span> <span class="k">for</span> <span class="n">label</span><span class="p">,</span> <span class="n">direction</span> <span class="ow">in</span> <span class="n">pending</span>
+                       <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">,</span> <span class="s1">'irc'</span><span class="p">)</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">irc_level</span><span class="p">)</span>
+        <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_irc</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span> <span class="k">if</span> <span class="n">batch</span> <span class="k">else</span> <span class="nb">set</span><span class="p">()</span>
         <span class="k">for</span> <span class="n">label</span><span class="p">,</span> <span class="n">direction</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span> <span class="o">-</span> <span class="n">piped</span><span class="p">):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">run_irc_job</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">irc_direction</span><span class="o">=</span><span class="n">direction</span><span class="p">)</span>
 

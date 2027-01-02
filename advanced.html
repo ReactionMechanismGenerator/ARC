@@ -575,9 +575,14 @@ optimization output holds the full energy output of the starting geometry only.<
 <span class="w">  </span><span class="nt">solvent</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">diethylether</span>
 </pre></div>
 </div>
-<p>Support is adapter-dependent. Gaussian, ORCA, and xTB currently have solvation
-handling in their job adapters; always choose method and solvent names in the
-format expected by the selected ESS.</p>
+<p>Support depends on the program. Gaussian gets the model name as you write it.
+ORCA applies <code class="docutils literal notranslate"><span class="pre">smd</span></code> and <code class="docutils literal notranslate"><span class="pre">cpcm</span></code>, and xTB applies <code class="docutils literal notranslate"><span class="pre">alpb</span></code> and <code class="docutils literal notranslate"><span class="pre">gbsa</span></code>. ARC
+refuses another model on ORCA or xTB when it reads the input, also <code class="docutils literal notranslate"><span class="pre">pcm</span></code> on
+ORCA, which has its own conductor-like model <code class="docutils literal notranslate"><span class="pre">cpcm</span></code>. It refuses any solvated
+level on every other program, UMA, fairchem and TorchANI included. A TS
+optimization by xTB runs in the gas phase, so a solvated level is refused for it
+too. The TS guesses of CREST, xTB-GSM and ORCA NEB are searched in the gas phase;
+ARC says so in a warning.</p>
 </section>
 <section id="adaptive-levels">
 <h2>Adaptive Levels<a class="headerlink" href="#adaptive-levels" title="Link to this heading"></a></h2>
