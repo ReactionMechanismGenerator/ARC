@@ -33,6 +33,7 @@ from arc.constants import E_h_kJmol
 from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.reaction.reaction import ARCReaction
+from arc.species.converter import xyz_to_str
 from arc.species.species import ARCSpecies, ThermoData, TSGuess
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
 
@@ -796,9 +797,12 @@ class TestDirectedRotorAndTwoStageOptValidate(SchemaAssertionMixin, unittest.Tes
         freq_log = os.path.join(calcs, 'freq.out')
         shutil.copy(OPT_LOG, opt_log)
         shutil.copy(FREQ_LOG, freq_log)
+        species = make_directed_rotor_species()
+        with open(os.path.join(calcs, 'input.gjf'), 'w') as f:
+            f.write(f'#P opt wb97xd/def2tzvp\n\nnBuOH\n\n0 1\n{xyz_to_str(species.final_xyz)}\n\n')
         cls.document = build_output_document(
             project_directory=cls.tmp_dir,
-            species_dict={'nBuOH': make_directed_rotor_species()},
+            species_dict={'nBuOH': species},
             output_dict={
                 'nBuOH': {'convergence': True,
                           'paths': {'geo': opt_log, 'geo_coarse': opt_log,

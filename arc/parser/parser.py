@@ -10,7 +10,7 @@ from collections.abc import Callable
 import numpy as np
 import pandas as pd
 
-from arc.common import get_angle_in_180_range, get_logger
+from arc.common import get_angle_in_180_range, get_logger, is_str_int
 from arc.exceptions import ConverterError, InputError, ParserError
 from arc.parser.factory import ess_factory
 from arc.species.converter import str_to_xyz
@@ -80,7 +80,7 @@ def parse_xyz_from_file(log_file_path: str) -> dict[str, tuple] | None:
     - .gjf: Gaussian input file
     - .out or .log: ESS output file (Gaussian, Molpro, Orca, QChem, TeraChem) - calls parse_geometry()
     - .yml or .yaml files
-    - other: Molpro or QChem input file
+    - other: Molpro, QChem or Orca input file
 
     Args:
         log_file_path (str): The file path.
@@ -114,7 +114,7 @@ def parse_xyz_from_file(log_file_path: str) -> dict[str, tuple] | None:
                 break
             else:
                 splits = line.split()
-                if len(splits) == 2 and all([s.isdigit() for s in splits]):
+                if len(splits) == 2 and all(is_str_int(s) for s in splits):
                     start_parsing = True
     elif file_extension in ['.yml', '.yaml']:
         ess_adapter = ess_factory(log_file_path=log_file_path, ess_adapter='yaml')
@@ -122,13 +122,12 @@ def parse_xyz_from_file(log_file_path: str) -> dict[str, tuple] | None:
     else:
         record = False
         for line in lines:
-            if '$end' in line or '}' in line:
+            atom_line = line.split('}')[0]
+            if record and len(atom_line.split()) == 4:
+                relevant_lines.append(f'{atom_line.rstrip()}\n')
+            if '$end' in line or '}' in line or record and line.strip() == '*':
                 break
-            if record and len(line.split()) == 4:
-                relevant_lines.append(line)
-            elif '$molecule' in line:
-                record = True
-            elif 'geometry={' in line:
+            if '$molecule' in line or 'geometry={' in line or line.lower().replace(' ', '').startswith('*xyz'):
                 record = True
         if not relevant_lines:
             raise ParserError(f'Could not parse xyz coordinates from file {log_file_path}')
