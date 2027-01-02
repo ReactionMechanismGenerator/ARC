@@ -22,7 +22,7 @@ from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, 
 from arc.constants import E_h_kJmol
 from arc.parser.adapters.gaussian import GaussianParser, parse_ic_info, parse_ic_values
 from arc.parser.adapters.molpro import MolproParser
-from arc.parser.adapters.qchem import QChemParser
+from arc.parser.adapters.qchem import QChemParser, read_last_opt_step
 from arc.parser.adapters.orca import OrcaParser, SPIN_SYMMETRY_BREAKING_S_SQUARED
 from arc.job.trsh.scan import scan_quality_check
 from arc.parser.factory import ess_factory
@@ -3633,6 +3633,55 @@ class TestOrcaIRCParsing(unittest.TestCase):
         log = self._log('orca_hcn_irc_f')
         self.assertIsNone(parser.parse_1d_scan_coords(log))
         self.assertEqual(len(parser.parse_trajectory(log)), 24)
+
+
+class TestReadLastQChemOptStep(unittest.TestCase):
+    """
+    Contains unit tests for reading the last optimization step of a Q-Chem output
+    """
+
+    LOG = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'ts_max_cycles_near_converged.out')
+
+    def setUp(self):
+        """Read the lines of the output and make a directory for changed copies of it."""
+        self.scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        with open(self.LOG) as f:
+            self.lines = f.readlines()
+
+    def read(self, lines):
+        """Read the last step of an output of the given lines."""
+        path = os.path.join(self.scratch, 'output.out')
+        with open(path, 'w') as f:
+            f.writelines(lines)
+        return read_last_opt_step(path)
+
+    def test_the_gradient_belongs_to_the_last_geometry(self):
+        """Test reading the last step, whose geometry is the one the general geometry parser returns"""
+        xyz, gradient, limit = read_last_opt_step(self.LOG)
+        self.assertEqual(xyz, parser.parse_geometry(self.LOG))
+        self.assertEqual(xyz['coords'][0], (-0.6801674913, -0.6939556696, -1.0374342906))
+        self.assertAlmostEqual(gradient, 2.09195591e-03)
+        self.assertAlmostEqual(limit, 3e-04)
+
+    def test_a_geometry_without_a_gradient_is_not_read(self):
+        """Test that a geometry that follows the last gradient does not replace the geometry of that gradient"""
+        starts = [i for i, line in enumerate(self.lines) if 'Standard Nuclear Orientation' in line]
+        later = self.read(self.lines + self.lines[starts[0]:starts[0] + 12])
+        self.assertEqual(later, read_last_opt_step(self.LOG))
+
+    def test_the_table_of_the_earlier_optimizer(self):
+        """Test reading the convergence table that ends with YES or NO"""
+        xyz, gradient, limit = read_last_opt_step(os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'H2_opt.out'))
+        self.assertEqual(xyz['symbols'], ('H', 'H'))
+        self.assertAlmostEqual(gradient, 0.000095)
+        self.assertAlmostEqual(limit, 0.0003)
+
+    def test_an_output_without_a_readable_step(self):
+        """Test that an output without a step, without a geometry, or with an overflown gradient has no last step"""
+        self.assertIsNone(self.read([line for line in self.lines if 'Gradient' not in line]))
+        self.assertIsNone(self.read([line for line in self.lines if 'Nuclear Orientation' not in line]))
+        self.assertIsNone(self.read([line.replace('2.09195591e-03', '**********') for line in self.lines]))
 
 
 if __name__ == '__main__':

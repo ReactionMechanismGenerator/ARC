@@ -1,0 +1,113 @@
+
+Running Job 1 of 1 input.in
+                  Welcome to Q-Chem
+     A Quantum Leap Into The Future Of Chemistry
+
+
+ Q-Chem 6.1, Q-Chem, Inc., Pleasanton, CA (2022)
+
+--------------------------------------------------------------
+User input:
+--------------------------------------------------------------
+$molecule
+0 1
+C      -0.21138296   -0.83819699   -0.54450166
+C      -0.09542912   -0.06140155    0.27950847
+O       0.23389971   -1.08202946    1.04064345
+H      -0.59201735   -0.41223788   -1.23110092
+H      -0.93291605   -1.67385948   -0.76390791
+H      -0.45535693   -0.01185179    0.97069991
+H       0.49703893   -1.21038568    0.04596192
+$end
+$rem
+JOBTYPE       ts
+METHOD        wb97x-d3
+UNRESTRICTED  False
+BASIS         def2-svp
+XC_GRID 3
+MEM_TOTAL     38707
+SYM_IGNORE    TRUE
+GEOM_OPT_MAX_CYCLES 200
+$end
+$geom_opt
+MAXITER 200
+$end
+
+
+
+--------------------------------------------------------------
+             Standard Nuclear Orientation (Angstroms)
+    I     Atom           X                Y                Z
+ ----------------------------------------------------------------
+    1      C      -0.2213796312    -0.8390030298    -0.5656374571
+    2      C      -0.0885935243    -0.0355226072     0.2723905141
+    3      O       0.2393111029    -1.0861135816     1.0673927053
+    4      H      -0.6141624520    -0.4125518078    -1.2859990618
+    5      H      -0.9318356613    -1.6809598825    -0.7794039231
+    6      H      -0.4411588154    -0.0190553612     1.0134135045
+    7      H       0.5016552113    -1.2167565601     0.0751469781
+ ----------------------------------------------------------------
+
+	Bofill mixing factors:    0.6798622  Powell        0.3201378  Murtagh-Sargent
+
+     Step 1	:
+        Energy is -153.0375957627
+                            Maximum         Tolerance       Converged?
+         Gradient           3.83853413e-01	3.00000000e-04	false
+         Displacement       2.17716204e-01	1.20000000e-03	false
+         Energy change      1.02865577e-01	1.00000000e-06	false
+
+             Standard Nuclear Orientation (Angstroms)
+    I     Atom           X                Y                Z
+ ----------------------------------------------------------------
+    1      C      -0.6818267358    -0.6977558671    -1.0387116070
+    2      C      -0.2666609178    -0.0527728839     0.0308000413
+    3      O       0.0458415109    -1.1908779976     1.3455777413
+    4      H      -0.9563098486    -0.0809729066    -1.9007786892
+    5      H      -0.7562416618    -1.7883742095    -1.0973681488
+    6      H       0.0960263586    -0.0312645408     1.2676122328
+    7      H       0.9630075244    -1.4479444245     1.1901716895
+ ----------------------------------------------------------------
+
+	Bofill mixing factors:    0.9898409  Powell        0.0101591  Murtagh-Sargent
+
+     Step 49	:
+        Energy is -153.5058972394
+                            Maximum         Tolerance       Converged?
+         Gradient           2.91765122e-03	3.00000000e-04	false
+         Displacement       1.51354954e-01	1.20000000e-03	false
+         Energy change      2.79349192e-05	1.00000000e-06	false
+
+             Standard Nuclear Orientation (Angstroms)
+    I     Atom           X                Y                Z
+ ----------------------------------------------------------------
+    1      C      -0.6801674913    -0.6939556696    -1.0374342906
+    2      C      -0.2637982654    -0.0528285801     0.0320024533
+    3      O       0.0440773602    -1.1934805606     1.3418119819
+    4      H      -0.9575485520    -0.0868599139    -1.9051414670
+    5      H      -0.7593799218    -1.7831094506    -1.0953758088
+    6      H       0.0924775501    -0.0320492345     1.2692050786
+    7      H       0.9681755502    -1.4476794206     1.1922353126
+ ----------------------------------------------------------------
+
+	Bofill mixing factors:    0.9982399  Powell        0.0017601  Murtagh-Sargent
+
+     Step 50	:
+        Energy is -153.5059479438
+                            Maximum         Tolerance       Converged?
+         Gradient           2.09195591e-03	3.00000000e-04	false
+         Displacement       3.16438727e-02	1.20000000e-03	false
+         Energy change      5.07043818e-05	1.00000000e-06	false
+
+ *****************************************************
+             End of Bofill Algorithm
+ *****************************************************
+	**WARNING**
+	Maximum number of iterations reached during minimization algorithm.
+	Try to increase the number of max iterations or lower threshold for convergence criteria.
+
+ Q-Chem error occurred in module libopt3/qchem/opt3_main.C, line 621:
+
+ Optimization reached max iterations and did not reach convergence criteria.
+	**  OPTIMIZATION DID NOT CONVERGE  **
+
