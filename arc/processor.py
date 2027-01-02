@@ -7,7 +7,7 @@ import shutil
 
 import arc.plotter as plotter
 from arc.checks.common import get_ts_validation_comment
-from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file
+from arc.common import ARC_PATH, get_logger, get_temperature_tuple, read_yaml_file, save_yaml_file
 from arc.imports import settings
 from arc.level import Level
 from arc.job.env_run import rmg_env_command
@@ -109,12 +109,8 @@ def process_arc_project(thermo_adapter: str,
                                                 kinetics library, marked as invalid. Defaults to ``False``.
                                                 It acts on the export only, and only ``True`` keeps the rate.
     """
-    T_min = T_min or (300, 'K')
-    T_max = T_max or (3000, 'K')
-    if isinstance(T_min, (int, float)):
-        T_min = (T_min, 'K')
-    if isinstance(T_max, (int, float)):
-        T_max = (T_max, 'K')
+    T_min = get_temperature_tuple(T_min, name='T_min') or (300, 'K')
+    T_max = get_temperature_tuple(T_max, name='T_max') or (3000, 'K')
     T_count = T_count or 50
 
     species_for_thermo_lib, converged_species, converged_e0_only_species, unconverged_species = list(), list(), list(), list()

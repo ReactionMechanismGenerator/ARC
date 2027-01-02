@@ -2178,6 +2178,40 @@ def convert_to_hours(time_str:str) -> float:
     return h + m / 60 + s / 3600
 
 
+def get_temperature_tuple(temperature: int | float | Sequence | None,
+                          name: str = 'The temperature',
+                          ) -> tuple[int | float, str] | None:
+    """
+    Convert a temperature in Kelvin, given as a number or as a (value, unit) list or tuple, to a (value, 'K') tuple.
+    The unit is case-insensitive. A numpy number is converted to a Python number.
+
+    Args:
+        temperature (int | float | Sequence, optional): The temperature, e.g., ``600`` or ``[600, 'K']``.
+        name (str, optional): The name of the temperature argument, used in error messages.
+
+    Raises:
+        InputError: If ``temperature`` is not a positive, finite temperature in Kelvin.
+
+    Returns:
+        tuple[int | float, str] | None: The (value, 'K') tuple, or ``None`` if ``temperature`` is ``None``.
+    """
+    if temperature is None:
+        return None
+    is_pair = isinstance(temperature, (list, tuple)) and len(temperature) == 2
+    value, unit = temperature if is_pair else (temperature, 'K')
+    if isinstance(value, np.number):
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+            or not isinstance(unit, str):
+        raise InputError(f"{name} must be a positive temperature in Kelvin, e.g., 300 or [300, 'K']. "
+                         f"Got: {temperature}")
+    if value <= 0:
+        raise InputError(f'{name} must be positive. Got: {value}')
+    if unit.upper() != 'K':
+        raise InputError(f"{name} must be given in Kelvin ('K'). Got unit: '{unit}'")
+    return value, 'K'
+
+
 def calculate_arrhenius_rate_coefficient(A: int | float | Sequence[float] | np.ndarray,
                                          n: int | float | Sequence[float] | np.ndarray,
                                          Ea: int | float | Sequence[float] | np.ndarray,

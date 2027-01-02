@@ -97,6 +97,33 @@ class TestProcessor(unittest.TestCase):
         self.assertFalse(first.mol.is_isomorphic(second.mol))
         self.assertFalse(processor._thermo_lib_has_isomorph(second, [first]))
 
+    def test_process_arc_project_accepts_a_temperature_range_in_any_form(self):
+        """Test that T_min and T_max given as lists, tuples, or numbers all reach Arkane, the library and the plots"""
+        ch3, h2 = ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2', smiles='[H][H]')
+        rxn = ARCReaction(r_species=[self.ch4, self.h], p_species=[ch3, h2],
+                          kinetics={'A': (4.79e+05, 'cm^3/(mol*s)'), 'n': 2.5, 'Ea': (40.12, 'kJ/mol')})
+        rxn.ts_label = 'TS0'
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True)
+        species_dict = {spc.label: spc for spc in [self.ch4, self.h, ch3, h2]}
+        output_dict = {label: {'convergence': True} for label in list(species_dict) + ['TS0']}
+        for T_min, T_max, expected in [([600, 'K'], [2500, 'K'], ((600, 'K'), (2500, 'K'))),
+                                       ((600, 'K'), (2500, 'K'), ((600, 'K'), (2500, 'K'))),
+                                       (600, 2500, ((600, 'K'), (2500, 'K'))),
+                                       (None, None, ((300, 'K'), (3000, 'K')))]:
+            project_directory = tempfile.mkdtemp(prefix='arc_test_temperature_range_')
+            self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+            with patch.object(processor, 'statmech_factory') as factory, \
+                    patch.object(processor.plotter, 'save_kinetics_lib') as save_lib, \
+                    patch.object(processor, 'compare_rates') as compare, patch.object(processor, 'compare_thermo'):
+                processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='T_range',
+                                              project_directory=project_directory, species_dict=species_dict,
+                                              reactions=[rxn], output_dict=output_dict, compute_thermo=False,
+                                              T_min=T_min, T_max=T_max)
+            for mock in (factory, compare):
+                self.assertEqual((mock.call_args.kwargs['T_min'], mock.call_args.kwargs['T_max']), expected)
+            self.assertEqual((save_lib.call_args.kwargs['T_min'], save_lib.call_args.kwargs['T_max']),
+                             (expected[0][0], expected[1][0]))
+
     def test_process_arc_project_removes_a_stale_kinetics_library(self):
         """A kinetics library left by a previous session is removed when no rate coefficient survives"""
         project_directory = tempfile.mkdtemp(prefix='arc_test_stale_kinetics_lib_')

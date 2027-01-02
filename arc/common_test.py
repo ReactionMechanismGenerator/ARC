@@ -1555,6 +1555,22 @@ class TestCommon(unittest.TestCase):
         time_str = '190:40:10'
         self.assertAlmostEqual(common.convert_to_hours(time_str), 190.66944444444442)
 
+    def test_get_temperature_tuple(self):
+        """Test the get_temperature_tuple() function"""
+        self.assertIsNone(common.get_temperature_tuple(None))
+        for temperature in (600, [600, 'K'], (600, 'K'), [600, 'k']):
+            self.assertEqual(common.get_temperature_tuple(temperature), (600, 'K'))
+        for number in (np.int64(600), np.float64(600)):
+            for temperature in (number, [number, 'K']):
+                value, _ = common.get_temperature_tuple(temperature)
+                self.assertEqual(value, 600)
+                self.assertIn(type(value), (int, float))
+        for bad in (0, -5, True, np.True_, float('nan'), float('inf'), [float('nan'), 'K'], 'hot',
+                    [600], [600, 'C'], [600, 700], ['600', 'K'], [0, 'K']):
+            with self.assertRaises(InputError) as cm:
+                common.get_temperature_tuple(bad, name='T_min')
+            self.assertIn('T_min', str(cm.exception))
+
     def test_calculate_arrhenius_rate_coefficient(self):
         """
         Test the calculate_arrhenius_rate() function.
