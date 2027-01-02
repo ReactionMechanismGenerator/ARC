@@ -52,6 +52,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      all_families_ts_adapters,
                                      default_incore_adapters,
                                      derived_reference_is_unrestricted,
+                                     get_available_ess,
                                      job_scf_reference_is_restricted,
                                      level_admits_a_broken_symmetry_reference,
                                      REFERENCE_CHANGE_AVAILABLE_KEY,
@@ -1741,7 +1742,9 @@ class Scheduler(object):
             level_of_theory = self.get_job_level(label=label, level_of_theory=level_of_theory, job_type=job_type,
                                                  ess_trsh_methods=ess_trsh_methods)
         job_adapter = job_adapter.lower() if job_adapter is not None else \
-            self.deduce_job_adapter(level=Level(repr=level_of_theory), job_type=job_type)
+            self.deduce_job_adapter(level=Level(repr=level_of_theory,
+                                                available_ess=get_available_ess(self.ess_settings)),
+                                    job_type=job_type)
         args = {'keyword': {}, 'block': {}}
         if trsh:
             if isinstance(trsh, (str, list)):
@@ -1766,7 +1769,8 @@ class Scheduler(object):
                           project=self.project,
                           project_directory=self.project_directory,
                           job_type=job_type,
-                          level=Level(repr=level_of_theory) if level_of_theory is not None else None,
+                          level=Level(repr=level_of_theory, available_ess=get_available_ess(self.ess_settings))
+                          if level_of_theory is not None else None,
                           args=args,
                           bath_gas=self.bath_gas,
                           checkfile=checkfile,
@@ -1904,7 +1908,7 @@ class Scheduler(object):
         Returns: str
             The deduced job adapter.
         """
-        level.deduce_software(job_type=job_type)
+        level.deduce_software(job_type=job_type, available_ess=get_available_ess(self.ess_settings))
         if level.software is not None:
             job_adapter = level.software
         else:
@@ -2129,7 +2133,9 @@ class Scheduler(object):
             ess_trsh_methods = [method for method in ess_trsh_methods if method.split(' ', 1)[1] in tracked_levels]
         else:
             level = self.get_job_level(label=label, level_of_theory=self.conformer_opt_level, job_type='conf_opt')
-            job_adapter = self.deduce_job_adapter(level=Level(repr=level), job_type='conf_opt')
+            job_adapter = self.deduce_job_adapter(level=Level(repr=level,
+                                                              available_ess=get_available_ess(self.ess_settings)),
+                                                  job_type='conf_opt')
             if not ess_trsh_methods:
                 logger.warning(f'No conf_opt job of species {label} is tracked and no conformer isomorphism '
                                f'troubleshooting level is recorded; starting from the first troubleshooting level.')
@@ -2588,7 +2594,8 @@ class Scheduler(object):
         Returns:
             str | None: The software.
         """
-        sp_level = Level(repr=self.get_job_level(label, level or self.sp_level, 'sp'))
+        sp_level = Level(repr=self.get_job_level(label, level or self.sp_level, 'sp'),
+                         available_ess=get_available_ess(self.ess_settings))
         sp_level.deduce_software(job_type='sp')
         return sp_level.software
 
@@ -3245,7 +3252,7 @@ class Scheduler(object):
         for job_type, level in job_types_and_levels:
             if level is None:
                 continue
-            level = Level(repr=level)
+            level = Level(repr=level, available_ess=get_available_ess(self.ess_settings))
             if not level_admits_a_broken_symmetry_reference(level):
                 continue
             job_adapter = self.deduce_job_adapter(level=level, job_type=job_type)
