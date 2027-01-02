@@ -19,6 +19,7 @@ from arc.imports import incore_commands, settings
 from arc.molecule.converter import to_rdkit_mol
 from arc.molecule.molecule import Molecule
 from arc.molecule.resonance import generate_resonance_structures_safely
+from arc.parser.parser import determine_ess, parse_1d_scan_energies
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.statmech.adapter import StatmechAdapter
@@ -163,7 +164,7 @@ bonds = ${bonds}
 rotors = [
 % for rotor in rotors:
     HinderedRotor(
-        scanLog=Log('${rotor['scan_path']}'),
+        scanLog=${rotor['scan_log']},
         pivots = ${rotor['pivots']},
         top = ${rotor['top']},
         symmetry = ${rotor['symmetry']},
@@ -528,7 +529,12 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         species.arkane_file = file_path
         if os.path.isfile(file_path):
             os.remove(file_path)
-        rotors = [rotor for rotor in species.rotors_dict.values() if rotor['success']] if species.rotors_dict else list()
+        rotors = [dict(rotor, scan_log=get_arkane_scan_log(species=species,
+                                                          rotor_index=rotor_index,
+                                                          rotor=rotor,
+                                                          directory=species_dir))
+                  for rotor_index, rotor in species.rotors_dict.items() if rotor['success']] \
+            if species.rotors_dict else list()
         use_rotors = not skip_rotors and bool(rotors)
         fallback = get_harmonic_fallback_torsions(species, skip_rotors=skip_rotors)
         if fallback and not skip_rotors:
@@ -679,6 +685,41 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         note = f'{DISCARDED_KINETICS_NOTE} near-zero vibrational frequencies ({detail}).'
         rxn.long_kinetic_description = f'{rxn.long_kinetic_description}\n{note}' \
             if rxn.long_kinetic_description else note
+
+
+def get_arkane_scan_log(species: 'ARCSpecies',
+                        rotor_index: int,
+                        rotor: dict,
+                        directory: str,
+                        ) -> str:
+    """
+    Get the Arkane input expression that points a hindered rotor at its scan.
+
+    Arkane does not read a scan from an ORCA log. For an ORCA scan, write the scan that ARC parses from it, in the
+    point order of the log, as a ``ScanLog`` text file in ``directory``, and return the expression for that file.
+    For any other scan log, and for an ORCA scan that cannot be parsed, return the expression for the log itself.
+
+    Args:
+        species (ARCSpecies): The species the rotor belongs to.
+        rotor_index (int): The index of the rotor in ``species.rotors_dict``.
+        rotor (dict): The rotor dictionary.
+        directory (str): The directory to write the ``ScanLog`` file in.
+
+    Returns:
+        str: ``Log('<scan log>')``, or ``ScanLog('<scan file>')`` for an ORCA scan.
+    """
+    scan_path = rotor['scan_path']
+    if scan_path and os.path.isfile(scan_path) and determine_ess(log_file_path=scan_path, raise_error=False) == 'orca':
+        try:
+            energies, angles = parse_1d_scan_energies(log_file_path=scan_path)
+        except ValueError as e:
+            logger.warning(f'Could not parse the ORCA scan {scan_path} of rotor {rotor_index} of {species.label}, '
+                           f'giving Arkane the raw log, which it cannot read a scan from: {e}')
+        else:
+            scan_file = os.path.join(directory, f'{species.label}_rotor_{rotor_index}_scan.txt')
+            plotter.save_rotor_text_file(angles=angles, energies=energies, path=scan_file)
+            return f"ScanLog('{scan_file}')"
+    return f"Log('{scan_path}')"
 
 
 def _classify_rotor_fallback(rotor: dict) -> str:
