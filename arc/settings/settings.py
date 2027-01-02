@@ -3,6 +3,12 @@ ARC's settings
 
 You may keep a short version of this file in a local ".arc" folder under your home folder.
 Any definitions made to the local file will take precedence over this file.
+
+``ts_adapters`` lists the TS search methods to try for a reaction; user guesses are always allowed. The default is
+every adapter registered in ``ts_adapters_by_rmg_family`` (arc/job/adapters/common.py) except ``opt_in_ts_adapters``.
+A listed adapter runs only if it is registered for the RMG family of the reaction. For a unimolecular reaction
+without a registered family, the ones in ``ts_adapters_for_unknown_unimolecular`` run.
+The seed builder of the XY_Addition_MultipleBond family runs only if 'crest' is listed.
 """
 
 import glob
@@ -115,14 +121,7 @@ global_ess_settings = {
 # Electronic structure software ARC may access (use lowercase):
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
-# TS methods to try when appropriate for a reaction (other than user guesses which are always allowed):
-# An adapter runs only if it is both registered for the reaction's family in
-# ts_adapters_by_rmg_family (arc/job/adapters/common.py) and listed here.
-# 'heuristics' is in this default list, and it is registered for H_Abstraction,
-# carbonyl_based_hydrolysis, ether_hydrolysis and nitrile_hydrolysis, so it runs by default for
-# those families. The XY_Addition_MultipleBond seed builder is reached only through 'crest',
-# so it never runs unless CREST is requested.
-ts_adapters = ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']
+ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow']
 
 # List here job types to execute by default
 default_job_types = {'conf_opt': True,        # defaults to True if not specified

@@ -17,7 +17,7 @@ from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.factory import get_registered_job_adapters
 from arc.main import check_rotor_scan_resolution
-from arc.species.species import lift_legacy_extension_keys
+from arc.species.species import lift_legacy_extension_keys, normalize_bdes
 from arc.statmech.adapter import StatmechEnum
 
 
@@ -161,7 +161,7 @@ class Species(BaseModel):
     conformers: list | None = None
     conformers_before_opt: list | None = None
     consider_all_diastereomers: Flag = True
-    deduced_state: list[str] | None = None
+    deduced_state: dict[str, StrictInt | None] | list[str] | None = None
     derived_stability_verdict: dict | None = None
     directed_rotors: dict | None = None
     e0: Number | None = None
@@ -202,13 +202,16 @@ class Species(BaseModel):
     rxn_label: str | None = None
     rxn_zone_atom_indices: list | None = None
     scf_references: dict | None = None
+    skipped_methods: dict[str, str] | None = None
     smiles: str | None = None
+    sp_level: str | None = None
     stability_analysis_ran: Flag = False
     stability_pending_opt_job: str | None = None
     stability_reoptimized: Flag = False
     successful_methods: list | None = None
     t1: Number | None = None
     thermo_at_own_level: Flag = False
+    ts_adapter_failures: list[dict] | None = None
     ts_checks: dict | None = None
     ts_conf_spawned: Flag | None = None
     ts_guesses: list | None = None
@@ -242,6 +245,20 @@ class Species(BaseModel):
             return lift_legacy_extension_keys(data)
         except InputError as e:
             raise ValueError(str(e)) from e
+
+    @field_validator('bdes', mode='before')
+    @classmethod
+    def normalize_bdes(cls, value):
+        """
+        Accept the bare string ``'all_h'`` for ``bdes`` and normalize it to ``['all_h']``.
+
+        Args:
+            value: The raw ``bdes`` value.
+
+        Returns:
+            The list form for ``'all_h'``, or the original value for anything else.
+        """
+        return normalize_bdes(value)
 
     @model_validator(mode='after')
     def check_label_specified(self) -> 'Species':
@@ -375,6 +392,7 @@ class ARCInput(BaseModel):
     job_memory: Annotated[int, Field(gt=0, strict=True)] | None = None
     job_types: JobTypes | None = None
     keep_checks: Flag = False
+    keep_failed_irc_rates: Flag | None = False
     kinetics_adapter: StatmechEnum = 'arkane'
     level_of_theory: str | None = ''
     max_job_time: NonNegativeNumber | None = None

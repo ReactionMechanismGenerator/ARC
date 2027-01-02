@@ -14,7 +14,7 @@ from mako.template import Template
 
 from arc.common import get_logger, read_yaml_file, save_yaml_file, torsions_to_scans
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.factory import register_job_adapter
 from arc.job.local import execute_command
@@ -117,6 +117,9 @@ class xTBAdapter(JobAdapter):
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
 
+    solvation_support = SolvationSupport.models
+    solvation_models = ('alpb', 'gbsa')
+
     def __init__(self,
                  project: str,
                  project_directory: str,
@@ -214,6 +217,7 @@ class xTBAdapter(JobAdapter):
     def write_input_file(self) -> None:
         """
         Write the input file to execute the job on the server.
+        The input of a frequency job switches off the symmetry search of xTB.
         """
         directives, block = '', ''
         uhf = self.species[0].number_of_radicals or self.multiplicity - 1
@@ -239,10 +243,13 @@ class xTBAdapter(JobAdapter):
         elif self.job_type in ['sp', 'conf_sp']:
             pass
 
+        if self.job_type in ['freq', 'optfreq']:
+            block += '$symmetry\n   maxat=1\n$end\n'
+
         directives += f' --{self.level.method}' if self.level is not None and self.level.method != 'xtb' else ' --gfn2'
 
         if self.level is not None and self.level.solvent is not None:
-            directives += f' --alpb {self.level.solvent.lower()}'
+            directives += f' --{self.level.solvation_method.lower()} {self.level.solvent.lower()}'
 
         if self.job_type in ['scan']:
             scans = list()
@@ -284,6 +291,34 @@ class xTBAdapter(JobAdapter):
             species_to_sdf_file(species=self.species[0], path=self.sdf_path)
             with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
                 f.write(self.long_command)
+
+    @classmethod
+    def get_solvation_refusal(cls,
+                              level: Level | None,
+                              job_type: str | None = None,
+                              is_ts: bool = False,
+                              ) -> str | None:
+        """
+        Get the reason xTB refuses the solvation model of a level, see :meth:`JobAdapter.get_solvation_refusal`.
+
+        A TS optimization runs through Sella with a gas-phase xTB calculator, so it refuses any solvated level.
+
+        Args:
+            level (Level): The level of theory.
+            job_type (str, optional): The job's type.
+            is_ts (bool, optional): Whether the job is of a TS.
+
+        Returns:
+            str | None: The error message, or ``None`` if xTB does not refuse the level.
+        """
+        refusal = super().get_solvation_refusal(level, job_type=job_type, is_ts=is_ts)
+        method = getattr(level, 'solvation_method', None)
+        if refusal is None and method is not None and is_ts and job_type in ['opt', 'conf_opt']:
+            refusal = f'The xTBAdapter job adapter cannot apply the solvation method ' \
+                      f'"{method}" (solvent "{level.solvent}") to a TS ' \
+                      f'optimization: it runs through Sella in the gas phase. Choose a gas-phase level for the ' \
+                      f'TS optimization, or an adapter that applies "{method}".'
+        return refusal
 
     def is_opt_ts_job(self) -> bool:
         """

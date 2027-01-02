@@ -11,10 +11,15 @@ from typing import TYPE_CHECKING
 
 from mako.template import Template
 
-from arc.common import count_electrons, get_logger, is_multiplicity_parity_valid, torsions_to_scans
+from arc.common import (count_electrons,
+                        get_angle_in_180_range,
+                        get_logger,
+                        is_multiplicity_parity_valid,
+                        torsions_to_scans,
+                        )
 from arc.exceptions import InputError
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import (_initialize_adapter,
                                      adopted_reference_is_unrestricted,
                                      derived_instability_breaks_spin_symmetry,
@@ -169,6 +174,9 @@ class OrcaAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.models
+    solvation_models = ('smd', 'cpcm')
 
     check_file_name = 'input.gbw'
     guess_file_name = 'guess.gbw'
@@ -430,9 +438,9 @@ class OrcaAdapter(JobAdapter):
         increment between them, so each line reads
         ``D <atoms> = <dihedral>, <dihedral + 360>, <360 / scan_res + 1>``: a full rotation
         starting at that torsion's current dihedral, sampled every ``scan_res`` degrees, whose
-        final point returns to the starting dihedral. The dihedral is the 0-360 value
-        ``calculate_dihedral_angle`` reports and is carried into the end value unfolded, as the
-        xtb, TeraChem and Q-Chem adapters carry theirs. Several ``D`` lines in one block are an
+        final point returns to the starting dihedral. The dihedral is written in the [-180, 180)
+        range, so the end value, which is not folded, stays below 540 degrees: ORCA does not hold
+        a scanned dihedral at targets above that. Several ``D`` lines in one block are an
         ORCA nested surface scan, so N torsions describe one N-dimensional surface of
         ``(360 / scan_res + 1) ** N`` constrained optimizations rather than N separate rotations.
         Both the ``Scan`` block and the enclosing ``%geom`` block are closed, whatever the number
@@ -579,8 +587,9 @@ end
             input_dict['scan'] = '\n%geom Scan'
             for i, torsion in enumerate(torsion_strings):
                 dihedral = calculate_dihedral_angle(coords=self.species[0].get_xyz(), torsion=self.torsions[i])
-                input_dict['scan'] += f'\nD {torsion} = {dihedral:.1f}, ' \
-                                      f'{dihedral + scan_steps * self.scan_res:.1f}, {scan_steps + 1}'
+                start = get_angle_in_180_range(round(dihedral, 1), round_to=1)
+                input_dict['scan'] += f'\nD {torsion} = {start:.1f}, ' \
+                                      f'{start + scan_steps * self.scan_res:.1f}, {scan_steps + 1}'
             input_dict['scan'] += '\nend\nend'
 
         if self.level.solvation_method:
@@ -591,7 +600,7 @@ end
 end
 """,
                                 key1='block')
-            elif self.level.solvation_method.lower() in ['pcm', 'cpcm']:
+            elif self.level.solvation_method.lower() == 'cpcm':
                 self.add_to_args(val=f"""
 !CPCM({self.level.solvent})
 """,

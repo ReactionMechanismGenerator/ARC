@@ -15,29 +15,34 @@ import shutil
 import time
 from IPython.display import display
 
+from arc.checks.common import get_ts_validation_comment
 from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         VERSION,
                         ARC_PATH,
+                        absolute_project_directory,
                         check_ess_settings,
                         delete_check_files,
                         get_logger,
-                        globalize_path,
                         initialize_job_types,
                         initialize_log,
                         log_footer,
+                        replace_left_path,
                         save_yaml_file,
                         time_lapse,
+                        warn_of_replaced_paths,
                         )
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
 from arc.level import Level, assign_frequency_scale_factor, get_freq_level_for_composite_method
+from arc.job.adapter import SolvationSupport
+from arc.job.adapters.common import ts_adapters_used_by_the_map
 from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
 from arc.output import write_output_yml
 from arc.processor import process_arc_project, resolve_neb_level
 from arc.reaction import ARCReaction
-from arc.scheduler import Scheduler
+from arc.scheduler import Scheduler, get_level_name
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -149,6 +154,9 @@ class ARC(object):
         ts_adapters (list, optional): Entries represent different TS adapters.
         report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.
         skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
+        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the kinetics
+                                                library, marked as invalid. Default is ``False``, leave it out.
+                                                It acts on the export only, and only ``True`` keeps the rate.
         schema_version (int, optional): The input schema version read from a restart file.
                                         Accepted for restart compatibility and ignored.
         arc_version (str, optional): The ARC version that wrote a restart file.
@@ -221,6 +229,8 @@ class ARC(object):
         ts_adapters (list): Entries represent different TS adapters.
         report_e_elect (bool): Whether to report electronic energy.
         skip_nmd (bool): Whether to skip normal mode displacement check.
+        keep_failed_irc_rates (bool): Whether to write a rate whose TS failed its IRC check to the kinetics library.
+                                      It acts on the export only, and only ``True`` keeps the rate.
 
     """
 
@@ -276,6 +286,7 @@ class ARC(object):
                  verbose=logging.INFO,
                  report_e_elect: bool | None = False,
                  skip_nmd: bool | None = False,
+                 keep_failed_irc_rates: bool | None = False,
                  schema_version: int | None = None,
                  arc_version: str | None = None,
                  ):
@@ -287,7 +298,7 @@ class ARC(object):
 
         self.__version__ = VERSION
         self.verbose = verbose
-        self.project_directory = project_directory if project_directory is not None \
+        self.project_directory = absolute_project_directory(project_directory, base=os.getcwd()) if project_directory \
             else os.path.join(ARC_PATH, 'Projects', self.project)
         os.makedirs(self.project_directory, exist_ok=True)
         self.output = output
@@ -336,9 +347,14 @@ class ARC(object):
         self.ts_adapters = ts_adapters
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
+        self.keep_failed_irc_rates = False if keep_failed_irc_rates is None else keep_failed_irc_rates
+        if not isinstance(self.keep_failed_irc_rates, bool):
+            raise InputError(f'keep_failed_irc_rates must be True or False, got {keep_failed_irc_rates!r} '
+                             f'of type {type(keep_failed_irc_rates).__name__}')
         registered_job_adapters = get_registered_job_adapters()
+        mapped_ts_adapters = ts_adapters_used_by_the_map(registered=None)
         for ts_adapter in self.ts_adapters or list():
-            if ts_adapter.lower() not in registered_job_adapters.keys():
+            if ts_adapter.lower() not in registered_job_adapters.keys() and ts_adapter.lower() not in mapped_ts_adapters:
                 raise InputError(f'Unknown TS adapter: "{ts_adapter}"')
 
         # attributes related to level of theory specifications
@@ -418,6 +434,8 @@ class ARC(object):
             self.job_types['opt'] = True  # Run the optimizations, self.fine_only will make sure that they are fine.
 
         self.set_levels_of_theory()  # All level of theories should be Level types after this call.
+        self.check_solvation_of_levels()
+        self.warn_on_gas_phase_ts_searches()
         self._warn_year_on_non_arkane_levels()
         if self.thermo_adapter == 'arkane':
             self.check_arkane_level_of_theory()
@@ -552,6 +570,8 @@ class ARC(object):
             restart_dict['report_e_elect'] = self.report_e_elect
         if self.skip_nmd:
             restart_dict['skip_nmd'] = self.skip_nmd
+        if self.keep_failed_irc_rates:
+            restart_dict['keep_failed_irc_rates'] = self.keep_failed_irc_rates
         return restart_dict
 
     def write_input_file(self, path=None):
@@ -672,6 +692,7 @@ class ARC(object):
                             sp_level=self.arkane_level_of_theory,
                             freq_level=self.freq_level,
                             skip_nmd=self.skip_nmd,
+                            keep_failed_irc_rates=self.keep_failed_irc_rates,
                             )
 
         # Determine whether the user supplied the scale factor explicitly, or ARC looked it up.
@@ -679,7 +700,7 @@ class ARC(object):
         _yml_scale = assign_frequency_scale_factor(level=_freq_level_for_lookup) if _freq_level_for_lookup is not None else None
         _user_provided_scale = (_yml_scale is None or _yml_scale != self.freq_scale_factor)
 
-        neb_level = resolve_neb_level(self.ts_adapters)
+        neb_level = resolve_neb_level(self.scheduler.ts_adapters)
 
         try:
             write_output_yml(
@@ -700,6 +721,8 @@ class ARC(object):
                 arkane_level_of_theory=self.arkane_level_of_theory,
                 irc_requested=self.job_types.get('irc', True),
                 t0=self.t0,
+                ts_adapters=self.scheduler.ts_adapters,
+                ts_adapters_source=self.scheduler.ts_adapters_source,
             )
         except Exception as e:
             logger.error(f'Could not write output.yml: {e}')
@@ -711,6 +734,7 @@ class ARC(object):
     def get_performed_opt_level(self) -> Level | None:
         """
         Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.
+        A warning names the levels that ran if one of them is another level.
 
         Returns:
             Level | None: The level, or ``None`` if it is not known. It is always ``None`` for a composite method.
@@ -718,7 +742,11 @@ class ARC(object):
         if self.composite_method is not None or self.opt_level is None:
             return None
         ran = {species.opt_level for species in self.scheduler.species_dict.values()} - {None}
-        return self.opt_level if ran == {self.opt_level.simple()} or not ran and self.job_types['opt'] else None
+        if {get_level_name(level) for level in ran} - {get_level_name(self.opt_level.simple())}:
+            logger.warning(f'The configured opt level is {self.opt_level.simple()}, but the optimizations ran at '
+                           f'{", ".join(sorted(ran))}. The output file names no opt level.')
+            return None
+        return self.opt_level if ran or self.job_types['opt'] else None
 
     def save_project_info_file(self):
         """
@@ -788,6 +816,9 @@ class ARC(object):
             rxn_dict = dict()
             rxn_dict['label'] = reaction.label
             rxn_dict['success'] = self.output[reaction.ts_species.label]['convergence']
+            if rxn_dict['success'] and self.keep_failed_irc_rates is not True \
+                    and get_ts_validation_comment(reaction.ts_species) is not None:
+                rxn_dict['success'] = False
             content['reactions'].append(rxn_dict)
         save_yaml_file(path=path, content=content)
 
@@ -801,15 +832,22 @@ class ARC(object):
         reference, an analytic Hessian outside the range in which it is defined and a
         spin-contaminated wavefunction are all raised on a species that converges.
 
+        A converged TS that failed its IRC check is named as such, and its status is ``False``
+        unless ``keep_failed_irc_rates`` is ``True``, as the info file reports its reaction.
+
         Returns: dict
             Status dictionary indicating which species converged successfully.
         """
         status_dict = {}
+        failed_irc_labels = {spc.label for spc in self.species + [rxn.ts_species for rxn in self.reactions]
+                             if get_ts_validation_comment(spc) is not None}
         logger.info(f'\n\n\nAll jobs terminated. Summary for project {self.project}:\n')
         for label, output in self.output.items():
             if output['convergence']:
-                status_dict[label] = True
-                logger.info(f'Species {label} converged successfully')
+                status_dict[label] = label not in failed_irc_labels or self.keep_failed_irc_rates is True
+                outcome = 'converged, but it failed its IRC check: it is not a TS of its reaction' \
+                    if label in failed_irc_labels else 'converged successfully'
+                logger.info(f'Species {label} {outcome}')
                 if output.get('wavefunction_stability'):
                     logger.info(f'  Wavefunction stability: {output["wavefunction_stability"]}')
                 if output.get('warnings'):
@@ -833,6 +871,12 @@ class ARC(object):
         if failure_lines:
             logger.error('TS search adapters raised an exception (tracebacks are logged above):\n  '
                          + '\n  '.join(failure_lines) + '\n')
+        unknown = getattr(self.scheduler, 'labels_with_unknown_sp_level', None)
+        if unknown:
+            logger.warning(f'The level of the stored sp energy of these species is not known: {", ".join(unknown)}.')
+        no_sp = getattr(self.scheduler, 'labels_with_no_sp', None)
+        if no_sp:
+            logger.warning(f'These species had converged with no sp, and this run asked for it: {", ".join(no_sp)}.')
         return status_dict
 
     def determine_ess_settings(self, diagnostics=False):
@@ -1277,6 +1321,73 @@ class ARC(object):
 
         self.level_of_theory = ''  # Reset the level_of_theory argument to avoid conflicts upon restarting ARC.
 
+    def check_solvation_of_levels(self):
+        """
+        Refuse a level with a solvation model that its job adapter cannot apply, before any job is made.
+
+        Each requested role is checked with its job type and, if its jobs may be of a TS, as a TS job. Conformer jobs
+        at ``conformer_opt_level`` are never of a TS. With adaptive levels, the level that each atom range gives the
+        job type is checked, or the configured level if the range gives none.
+        The ``solvation_scheme_level`` is checked with the solvation model of the ``sp_level``, as it is run.
+
+        Every job is also checked when it is made, see :meth:`JobAdapter.check_solvation_support`. A level with no
+        known software is left to that check.
+
+        Raises:
+            InputError: If the job adapter of a level cannot apply the solvation model of the level.
+        """
+        composite = self.composite_method is not None
+        has_ts = bool(self.reactions) or any(spc.is_ts for spc in self.species)
+        sp_requested = self.job_types['sp'] and not composite
+        scheme_level = self.sp_level.solvation_scheme_level if self.sp_level is not None else None
+        if scheme_level is not None:
+            scheme_level = scheme_level.copy()
+            scheme_level.solvation_method, scheme_level.solvent = self.sp_level.solvation_method, self.sp_level.solvent
+        for role, level, job_type, is_ts, requested in [
+                ('conformer_opt_level', self.conformer_opt_level, 'conf_opt', False, self.job_types['conf_opt']),
+                ('conformer_sp_level', self.conformer_sp_level, 'conf_sp', has_ts, self.job_types['conf_sp']),
+                ('ts_guess_level', self.ts_guess_level, 'conf_opt', has_ts, has_ts),
+                ('composite_method', self.composite_method, 'composite', has_ts, composite),
+                ('opt_level', self.opt_level, 'opt', has_ts, self.job_types['opt'] and not composite),
+                ('freq_level', self.freq_level, 'freq', has_ts, self.job_types['freq']),
+                ('sp_level', self.sp_level, 'sp', has_ts, sp_requested),
+                ('solvation_scheme_level', scheme_level, 'sp', has_ts, sp_requested),
+                ('scan_level', self.scan_level, 'scan', has_ts, self.job_types['rotors']),
+                ('irc_level', self.irc_level, 'irc', has_ts, self.job_types['irc'] and has_ts),
+                ('orbitals_level', self.orbitals_level, 'orbitals', has_ts, self.job_types['orbitals'])]:
+            if not requested or level is None:
+                continue
+            for atom_range, adaptive_levels in (self.adaptive_levels or {None: dict()}).items():
+                name, used_level = role, level
+                for job_types, adaptive_level in adaptive_levels.items():
+                    if job_type in job_types:
+                        name, used_level = f'{job_type} level of the adaptive_levels for {atom_range}', adaptive_level
+                        break
+                used_level = used_level.copy()
+                try:
+                    used_level.deduce_software(job_type=job_type)
+                except ValueError:
+                    continue
+                adapter_class = get_registered_job_adapters().get(used_level.software)
+                refusal = adapter_class.get_solvation_refusal(used_level, job_type=job_type, is_ts=is_ts) \
+                    if adapter_class is not None else None
+                if refusal is not None:
+                    raise InputError(f'Cannot use the given {name}. {refusal}')
+
+    def warn_on_gas_phase_ts_searches(self):
+        """
+        Warn if TS guesses of a reaction are searched in the gas phase although a level of the project is solvated.
+        """
+        roles = [role for role in ('ts_guess_level', 'composite_method', 'opt_level', 'sp_level')
+                 if getattr(getattr(self, role), 'solvation_method', None) is not None]
+        registered = get_registered_job_adapters()
+        ts_adapters = settings['ts_adapters'] if self.ts_adapters is None else self.ts_adapters
+        gas_phase_adapters = [ts_adapter for ts_adapter in ts_adapters if getattr(
+            registered.get(ts_adapter.lower()), 'solvation_support', None) == SolvationSupport.warn]
+        if self.reactions and roles and gas_phase_adapters:
+            logger.warning(f'The TS guesses of {", ".join(gas_phase_adapters)} are searched in the gas phase, '
+                           f'although a solvation model is given for {", ".join(roles)}.')
+
     def _warn_year_on_non_arkane_levels(self):
         """
         Warn if ``year`` was specified on any Level other than ``arkane_level_of_theory``.
@@ -1330,6 +1441,7 @@ class ARC(object):
         Standardize the paths in the output dictionary.
         """
         if self.output is not None and self.output:
+            replaced = list()
             for label, spc_output in self.output.items():
                 if 'paths' in spc_output:
                     for key, val in spc_output['paths'].items():
@@ -1340,10 +1452,10 @@ class ARC(object):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, val)
                                 elif os.path.isfile(os.path.join(ARC_PATH, 'Projects', val)):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, 'Projects', val)
-                                elif os.path.isfile(os.path.join(globalize_path(
-                                        string=val, project_directory=self.project_directory))):
-                                    self.output[label]['paths'][key] = globalize_path(
-                                        string=val, project_directory=self.project_directory)
+                                else:
+                                    self.output[label]['paths'][key] = replace_left_path(
+                                        path=val, project_directory=self.project_directory, replaced=replaced)
+            warn_of_replaced_paths(replaced=replaced, project_directory=self.project_directory)
             logger.debug(f'output dictionary successfully parsed:\n{self.output}')
         elif self.output is None:
             self.output = dict()

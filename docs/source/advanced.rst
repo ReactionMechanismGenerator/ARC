@@ -43,7 +43,11 @@ ARC recognizes these current job type keys:
 * ``conf_sp`` - conformer single-point jobs;
 * ``opt`` - geometry optimization;
 * ``fine`` - fine-grid optimization;
-* ``freq`` - frequency calculation;
+* ``freq`` - frequency calculation. With xTB the symmetry search of the program is switched off, so
+  the entropy and the free energy in xTB's own thermo table are computed with a symmetry number
+  of 1. ARC does not use them. For a linear species xTB can leave an imaginary mode out of its list
+  of frequencies: ARC compares the list with the ``hessian`` file of the job, and a job that lost
+  such a mode counts as failed, and for a TS ARC goes on to the next guess;
 * ``sp`` - single-point energy;
 * ``rotors`` - rotor scans;
 * ``irc`` - intrinsic reaction coordinate;
@@ -475,7 +479,8 @@ its coordinates stand in the reaction. With no ``multiplicity`` it takes that of
 reaction. An Orca method with ``mrci``
 takes its space from ``active``, not from a ``%casscf`` block in ``args``. The fragments of
 a ``bde`` calculation are made during the run, so ``bdes`` cannot be combined with a
-multireference level.
+multireference level that the species or a smaller fragment would run at. With adaptive
+levels, a multireference level for larger species only is no obstacle.
 
 What to know about the space:
 
@@ -506,6 +511,44 @@ in the xz plane ``occ`` is ``[4, 2, 1, 0]``. Read "Point group" and the orbital 
 output before you trust the numbers. MRCI is not size-consistent, so a barrier from separate
 reactants is not usable: compute both reactants in one job, far apart, with the same space.
 
+.. _molpro_energies:
+
+Which energy ARC reads from a Molpro output
+-------------------------------------------
+
+Some Molpro single-point outputs hold more than one energy. ARC reports one of them as the
+electronic energy of the species (``sp_energy_hartree`` in ``output.yml``):
+
+* **CCSD(T)-F12.** Molpro computes both an F12a and an F12b energy by default. ARC takes F12a for a
+  double or triple zeta basis set, and F12b for a quadruple zeta or larger one. It recognizes the
+  basis set by its name: ``VDZ`` or ``VTZ`` in the name, as in ``cc-pVTZ-F12``, gives F12a, and
+  ``VQZ``, ``V5Z`` and so on give F12b. A method that names its variant, e.g. ``CCSD(T)-F12b``, gives
+  that variant with any basis set.
+* **MRCI.** ARC takes the Davidson-corrected energy (relaxed reference) if the output has one, and
+  the MRCI energy otherwise.
+
+If the output does not hold the energy that these rules select, or if they select none, ARC does not
+take another one. It logs an error that names the species and the output, and ``sp_energy_hartree``
+is ``null``.
+
+Arkane, which reads the same output to compute E0, applies the same rules, except that it follows the
+basis set even if the method names the variant.
+
+Development versions of ARC between August 2025 and the 2.0.0 release could report the F12b energy
+with a double or triple zeta basis set, and the MRCI energy without the Davidson correction. (Earlier
+versions read these energies with Arkane.) Where they did, the energy is now lower:
+
+* For CCSD(T)-F12, by 8 to 51 kJ/mol in the five outputs we compared whose energy changed, all with a
+  triple zeta basis set.
+* For MRCI, by the size of the Davidson correction, 66.93 kJ/mol in the hydrazine output we compared.
+
+Do not combine old and new energies, e.g. in a reaction energy. A project that is restarted with a
+newer version keeps the single-point energies that it already read.
+
+If the single-point level equals the optimization level, ARC usually reads the energy from the
+optimization output. At a Molpro level it runs a separate single-point job instead, since a Molpro
+optimization output holds the full energy output of the starting geometry only.
+
 Solvation
 ---------
 
@@ -521,9 +564,14 @@ Solvation is specified on a level of theory with the top-level fields
      solvation_method: pcm
      solvent: diethylether
 
-Support is adapter-dependent. Gaussian, ORCA, and xTB currently have solvation
-handling in their job adapters; always choose method and solvent names in the
-format expected by the selected ESS.
+Support depends on the program. Gaussian gets the model name as you write it.
+ORCA applies ``smd`` and ``cpcm``, and xTB applies ``alpb`` and ``gbsa``. ARC
+refuses another model on ORCA or xTB when it reads the input, also ``pcm`` on
+ORCA, which has its own conductor-like model ``cpcm``. It refuses any solvated
+level on every other program, UMA, fairchem and TorchANI included. A TS
+optimization by xTB runs in the gas phase, so a solvated level is refused for it
+too. The TS guesses of CREST, xTB-GSM and ORCA NEB are searched in the gas phase;
+ARC says so in a warning.
 
 Adaptive Levels
 ---------------
@@ -571,6 +619,9 @@ When using ARC from Python, pass regular Python tuples:
    }
 
 Cover the full heavy-atom range without gaps.
+
+A bond dissociation energy needs one level for the species, its fragments and the H atom,
+so ARC refuses ``bdes`` if they do not all fall in one range.
 
 Memory, CPUs, and Wall Time
 ---------------------------

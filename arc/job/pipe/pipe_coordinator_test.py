@@ -32,13 +32,14 @@ _pipe_patches = []
 
 
 def setUpModule():
-    """Enable pipe mode for all tests in this module."""
+    """Enable pipe mode for all tests in this module, and replace the submission of a pipe run."""
     global _pipe_patches
     pipe_vals = {'enabled': True, 'min_tasks': 10, 'max_workers': 100,
                  'max_attempts': 3, 'lease_duration_hrs': 24}
-    p = patch.dict('arc.job.pipe.pipe_coordinator.pipe_settings', pipe_vals)
-    p.start()
-    _pipe_patches.append(p)
+    for p in (patch.dict('arc.job.pipe.pipe_coordinator.pipe_settings', pipe_vals),
+              patch('arc.job.pipe.pipe_run.PipeRun.submit_to_scheduler', return_value=('errored', None))):
+        p.start()
+        _pipe_patches.append(p)
 
 
 def tearDownModule():
@@ -219,6 +220,13 @@ class TestSubmitPipeRun(unittest.TestCase):
         tasks = [_make_spec('t_0')]
         pipe = self.coord.submit_pipe_run('run_pbs', tasks, cluster_software='pbs')
         self.assertEqual(pipe.cluster_software, 'pbs')
+
+    def test_submit_does_not_reach_the_submit_command(self):
+        """The module replaces the submission, also on a machine that has the command."""
+        with patch('arc.job.local.submit_job', return_value=(None, None)) as submit_job, \
+                patch('shutil.which', return_value='/bin/true'):
+            self.coord.submit_pipe_run('run_replaced', [_make_spec('t_0')], cluster_software='pbs')
+        submit_job.assert_not_called()
 
     def test_submit_adds_job_id_to_server_job_ids(self):
         """Submitted pipe job ID is added to server_job_ids to prevent stale-snapshot race."""
