@@ -14119,7 +14119,7 @@ class TestSpReusesOptOutput(unittest.TestCase):
             for path in (readable_path, paths[0], paths[0], paths[1]):
                 sched.post_sp_actions(label='CH3', sp_path=path, level=sched.sp_level)
                 self.assertTrue(sched.output['CH3']['job_types']['sp'])
-        errors = [record.getMessage() for record in captured.records if record.levelname == 'ERROR']
+        errors = [record.getMessage() for record in captured.records if record.levelno == logging.ERROR]
         self.assertEqual(errors, [f'No electronic energy could be read for CH3 from {path}: its CCSD(T)-F12a energy '
                                   f'is missing or is not a number.' for path in paths])
         self.assertIsNone(sched.species_dict['CH3'].e_elect)
