@@ -180,6 +180,13 @@ input file, and <code class="docutils literal notranslate"><span class="pre">~</
 <li><p><code class="docutils literal notranslate"><span class="pre">trsh_rotors</span></code> - troubleshoot failed rotor scans. Default: <code class="docutils literal notranslate"><span class="pre">true</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">skip_nmd</span></code> - skip normal-mode-displacement checks.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">report_e_elect</span></code> - report electronic energy.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">keep_failed_irc_rates</span></code> - write a rate whose TS failed its IRC check to the RMG kinetics library,
+marked as invalid. Default: <code class="docutils literal notranslate"><span class="pre">false</span></code>: such a rate is left out of the library, stays in
+<code class="docutils literal notranslate"><span class="pre">output.yml</span></code>, is named in <code class="docutils literal notranslate"><span class="pre">output/unconverged_species.log</span></code>, and its reaction is reported as failed
+in <code class="docutils literal notranslate"><span class="pre">&lt;project&gt;_info.yml</span></code>. The option acts
+on the export only: ARC computes no rate for a TS that did not converge, with or without it. It
+matters when a project of an older ARC version is restarted: that version could keep a TS that had
+failed its IRC check, and a restart does not run a converged TS again.</p></li>
 </ul>
 <p>Software and statmech:</p>
 <ul class="simple">

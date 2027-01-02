@@ -112,6 +112,7 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">IPython.display</span><span class="w"> </span><span class="kn">import</span> <span class="n">display</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.checks.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_ts_validation_comment</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.common</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">ARC_INPUT_SCHEMA_VERSION</span><span class="p">,</span>
                         <span class="n">VERSION</span><span class="p">,</span>
                         <span class="n">ARC_PATH</span><span class="p">,</span>
@@ -252,6 +253,9 @@
 <span class="sd">        ts_adapters (list, optional): Entries represent different TS adapters.</span>
 <span class="sd">        report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.</span>
 <span class="sd">        skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.</span>
+<span class="sd">        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the kinetics</span>
+<span class="sd">                                                library, marked as invalid. Default is ``False``, leave it out.</span>
+<span class="sd">                                                It acts on the export only, and only ``True`` keeps the rate.</span>
 <span class="sd">        schema_version (int, optional): The input schema version read from a restart file.</span>
 <span class="sd">                                        Accepted for restart compatibility and ignored.</span>
 <span class="sd">        arc_version (str, optional): The ARC version that wrote a restart file.</span>
@@ -324,6 +328,8 @@
 <span class="sd">        ts_adapters (list): Entries represent different TS adapters.</span>
 <span class="sd">        report_e_elect (bool): Whether to report electronic energy.</span>
 <span class="sd">        skip_nmd (bool): Whether to skip normal mode displacement check.</span>
+<span class="sd">        keep_failed_irc_rates (bool): Whether to write a rate whose TS failed its IRC check to the kinetics library.</span>
+<span class="sd">                                      It acts on the export only, and only ``True`` keeps the rate.</span>
 
 <span class="sd">    """</span>
 
@@ -379,6 +385,7 @@
                  <span class="n">verbose</span><span class="o">=</span><span class="n">logging</span><span class="o">.</span><span class="n">INFO</span><span class="p">,</span>
                  <span class="n">report_e_elect</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
                  <span class="n">skip_nmd</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+                 <span class="n">keep_failed_irc_rates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
                  <span class="n">schema_version</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="n">arc_version</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="p">):</span>
@@ -439,6 +446,10 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">ts_adapters</span> <span class="o">=</span> <span class="n">ts_adapters</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">report_e_elect</span> <span class="o">=</span> <span class="n">report_e_elect</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">skip_nmd</span> <span class="o">=</span> <span class="n">skip_nmd</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">keep_failed_irc_rates</span> <span class="o">=</span> <span class="kc">False</span> <span class="k">if</span> <span class="n">keep_failed_irc_rates</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">keep_failed_irc_rates</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">keep_failed_irc_rates</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'keep_failed_irc_rates must be True or False, got </span><span class="si">{</span><span class="n">keep_failed_irc_rates</span><span class="si">!r}</span><span class="s1"> '</span>
+                             <span class="sa">f</span><span class="s1">'of type </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">keep_failed_irc_rates</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
         <span class="n">registered_job_adapters</span> <span class="o">=</span> <span class="n">get_registered_job_adapters</span><span class="p">()</span>
         <span class="n">mapped_ts_adapters</span> <span class="o">=</span> <span class="n">ts_adapters_used_by_the_map</span><span class="p">(</span><span class="n">registered</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">ts_adapter</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">ts_adapters</span> <span class="ow">or</span> <span class="nb">list</span><span class="p">():</span>
@@ -660,6 +671,8 @@
             <span class="n">restart_dict</span><span class="p">[</span><span class="s1">'report_e_elect'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">report_e_elect</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">skip_nmd</span><span class="p">:</span>
             <span class="n">restart_dict</span><span class="p">[</span><span class="s1">'skip_nmd'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">skip_nmd</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">keep_failed_irc_rates</span><span class="p">:</span>
+            <span class="n">restart_dict</span><span class="p">[</span><span class="s1">'keep_failed_irc_rates'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">keep_failed_irc_rates</span>
         <span class="k">return</span> <span class="n">restart_dict</span></div>
 
 
@@ -787,6 +800,7 @@
                             <span class="n">sp_level</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">arkane_level_of_theory</span><span class="p">,</span>
                             <span class="n">freq_level</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">,</span>
                             <span class="n">skip_nmd</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">skip_nmd</span><span class="p">,</span>
+                            <span class="n">keep_failed_irc_rates</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">keep_failed_irc_rates</span><span class="p">,</span>
                             <span class="p">)</span>
 
         <span class="c1"># Determine whether the user supplied the scale factor explicitly, or ARC looked it up.</span>
@@ -915,6 +929,9 @@
             <span class="n">rxn_dict</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">()</span>
             <span class="n">rxn_dict</span><span class="p">[</span><span class="s1">'label'</span><span class="p">]</span> <span class="o">=</span> <span class="n">reaction</span><span class="o">.</span><span class="n">label</span>
             <span class="n">rxn_dict</span><span class="p">[</span><span class="s1">'success'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">reaction</span><span class="o">.</span><span class="n">ts_species</span><span class="o">.</span><span class="n">label</span><span class="p">][</span><span class="s1">'convergence'</span><span class="p">]</span>
+            <span class="k">if</span> <span class="n">rxn_dict</span><span class="p">[</span><span class="s1">'success'</span><span class="p">]</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">keep_failed_irc_rates</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">True</span> \
+                    <span class="ow">and</span> <span class="n">get_ts_validation_comment</span><span class="p">(</span><span class="n">reaction</span><span class="o">.</span><span class="n">ts_species</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">rxn_dict</span><span class="p">[</span><span class="s1">'success'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
             <span class="n">content</span><span class="p">[</span><span class="s1">'reactions'</span><span class="p">]</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">rxn_dict</span><span class="p">)</span>
         <span class="n">save_yaml_file</span><span class="p">(</span><span class="n">path</span><span class="o">=</span><span class="n">path</span><span class="p">,</span> <span class="n">content</span><span class="o">=</span><span class="n">content</span><span class="p">)</span></div>
 
@@ -931,15 +948,22 @@
 <span class="sd">        reference, an analytic Hessian outside the range in which it is defined and a</span>
 <span class="sd">        spin-contaminated wavefunction are all raised on a species that converges.</span>
 
+<span class="sd">        A converged TS that failed its IRC check is named as such, and its status is ``False``</span>
+<span class="sd">        unless ``keep_failed_irc_rates`` is ``True``, as the info file reports its reaction.</span>
+
 <span class="sd">        Returns: dict</span>
 <span class="sd">            Status dictionary indicating which species converged successfully.</span>
 <span class="sd">        """</span>
         <span class="n">status_dict</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="n">failed_irc_labels</span> <span class="o">=</span> <span class="p">{</span><span class="n">spc</span><span class="o">.</span><span class="n">label</span> <span class="k">for</span> <span class="n">spc</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">species</span> <span class="o">+</span> <span class="p">[</span><span class="n">rxn</span><span class="o">.</span><span class="n">ts_species</span> <span class="k">for</span> <span class="n">rxn</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">reactions</span><span class="p">]</span>
+                             <span class="k">if</span> <span class="n">get_ts_validation_comment</span><span class="p">(</span><span class="n">spc</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">}</span>
         <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="se">\n\n\n</span><span class="s1">All jobs terminated. Summary for project </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">project</span><span class="si">}</span><span class="s1">:</span><span class="se">\n</span><span class="s1">'</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">label</span><span class="p">,</span> <span class="n">output</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
             <span class="k">if</span> <span class="n">output</span><span class="p">[</span><span class="s1">'convergence'</span><span class="p">]:</span>
-                <span class="n">status_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span> <span class="o">=</span> <span class="kc">True</span>
-                <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Species </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> converged successfully'</span><span class="p">)</span>
+                <span class="n">status_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span> <span class="o">=</span> <span class="n">label</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">failed_irc_labels</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">keep_failed_irc_rates</span> <span class="ow">is</span> <span class="kc">True</span>
+                <span class="n">outcome</span> <span class="o">=</span> <span class="s1">'converged, but it failed its IRC check: it is not a TS of its reaction'</span> \
+                    <span class="k">if</span> <span class="n">label</span> <span class="ow">in</span> <span class="n">failed_irc_labels</span> <span class="k">else</span> <span class="s1">'converged successfully'</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Species </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="n">outcome</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">output</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'wavefunction_stability'</span><span class="p">):</span>
                     <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'  Wavefunction stability: </span><span class="si">{</span><span class="n">output</span><span class="p">[</span><span class="s2">"wavefunction_stability"</span><span class="p">]</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">output</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'warnings'</span><span class="p">):</span>

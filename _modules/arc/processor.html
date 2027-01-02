@@ -178,6 +178,7 @@
                         <span class="n">lib_long_desc</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">''</span><span class="p">,</span>
                         <span class="n">compare_to_rmg</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
                         <span class="n">skip_nmd</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+                        <span class="n">keep_failed_irc_rates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
                         <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Process an ARC project, generate thermo and rate coefficients using statistical mechanics (statmech).</span>
@@ -206,6 +207,9 @@
 <span class="sd">        compare_to_rmg (bool, optional): If ``True``, ARC's calculations will be compared against estimations</span>
 <span class="sd">                                         from RMG's database.</span>
 <span class="sd">        skip_nmd (bool, optional): Whether to skip the normal mode displacement check analysis. Defaults to ``False``.</span>
+<span class="sd">        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the</span>
+<span class="sd">                                                kinetics library, marked as invalid. Defaults to ``False``.</span>
+<span class="sd">                                                It acts on the export only, and only ``True`` keeps the rate.</span>
 <span class="sd">    """</span>
     <span class="n">T_min</span> <span class="o">=</span> <span class="n">T_min</span> <span class="ow">or</span> <span class="p">(</span><span class="mi">300</span><span class="p">,</span> <span class="s1">'K'</span><span class="p">)</span>
     <span class="n">T_max</span> <span class="o">=</span> <span class="n">T_max</span> <span class="ow">or</span> <span class="p">(</span><span class="mi">3000</span><span class="p">,</span> <span class="s1">'K'</span><span class="p">)</span>
@@ -216,7 +220,7 @@
     <span class="n">T_count</span> <span class="o">=</span> <span class="n">T_count</span> <span class="ow">or</span> <span class="mi">50</span>
 
     <span class="n">species_for_thermo_lib</span><span class="p">,</span> <span class="n">converged_species</span><span class="p">,</span> <span class="n">converged_e0_only_species</span><span class="p">,</span> <span class="n">unconverged_species</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">()</span>
-    <span class="n">rxns_for_kinetics_lib</span><span class="p">,</span> <span class="n">converged_rxns</span><span class="p">,</span> <span class="n">unconverged_rxns</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">()</span>
+    <span class="n">rxns_for_kinetics_lib</span><span class="p">,</span> <span class="n">converged_rxns</span><span class="p">,</span> <span class="n">unconverged_rxns</span><span class="p">,</span> <span class="n">failed_irc_rxns</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">list</span><span class="p">()</span>
     <span class="n">species_for_transport_lib</span> <span class="o">=</span> <span class="nb">list</span><span class="p">()</span>
     <span class="n">bde_report</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">()</span>
 
@@ -270,13 +274,16 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">unconverged_rxns</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">reaction</span><span class="p">)</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Could not compute a rate coefficient for </span><span class="si">{</span><span class="n">reaction</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">rxns_for_kinetics_lib</span><span class="p">:</span>
-            <span class="n">plotter</span><span class="o">.</span><span class="n">save_kinetics_lib</span><span class="p">(</span><span class="n">rxn_list</span><span class="o">=</span><span class="n">rxns_for_kinetics_lib</span><span class="p">,</span>
+        <span class="n">rxns_to_save</span> <span class="o">=</span> <span class="n">plotter</span><span class="o">.</span><span class="n">leave_out_failed_irc_rates</span><span class="p">(</span><span class="n">rxns_for_kinetics_lib</span><span class="p">,</span> <span class="n">keep_failed_irc_rates</span><span class="p">)</span>
+        <span class="n">failed_irc_rxns</span> <span class="o">=</span> <span class="p">[</span><span class="n">rxn</span> <span class="k">for</span> <span class="n">rxn</span> <span class="ow">in</span> <span class="n">rxns_for_kinetics_lib</span> <span class="k">if</span> <span class="n">rxn</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">rxns_to_save</span><span class="p">]</span>
+        <span class="k">if</span> <span class="n">rxns_to_save</span><span class="p">:</span>
+            <span class="n">plotter</span><span class="o">.</span><span class="n">save_kinetics_lib</span><span class="p">(</span><span class="n">rxn_list</span><span class="o">=</span><span class="n">rxns_to_save</span><span class="p">,</span>
                                       <span class="n">path</span><span class="o">=</span><span class="n">libraries_path</span><span class="p">,</span>
                                       <span class="n">name</span><span class="o">=</span><span class="n">project</span><span class="p">,</span>
                                       <span class="n">lib_long_desc</span><span class="o">=</span><span class="n">lib_long_desc</span><span class="p">,</span>
                                       <span class="n">T_min</span><span class="o">=</span><span class="n">T_min</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span>
                                       <span class="n">T_max</span><span class="o">=</span><span class="n">T_max</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span>
+                                      <span class="n">keep_failed_irc_rates</span><span class="o">=</span><span class="n">keep_failed_irc_rates</span><span class="p">,</span>
                                       <span class="p">)</span>
         <span class="k">elif</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isdir</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">libraries_path</span><span class="p">,</span> <span class="s1">'kinetics'</span><span class="p">)):</span>
             <span class="c1"># A previous session's library may hold rates this session discarded.</span>
@@ -375,7 +382,8 @@
 
     <span class="n">write_unconverged_log</span><span class="p">(</span><span class="n">unconverged_species</span><span class="o">=</span><span class="n">unconverged_species</span><span class="p">,</span>
                           <span class="n">unconverged_rxns</span><span class="o">=</span><span class="n">unconverged_rxns</span><span class="p">,</span>
-                          <span class="n">log_file_path</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">output_directory</span><span class="p">,</span> <span class="s1">'unconverged_species.log'</span><span class="p">))</span>
+                          <span class="n">log_file_path</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">output_directory</span><span class="p">,</span> <span class="s1">'unconverged_species.log'</span><span class="p">),</span>
+                          <span class="n">failed_irc_rxns</span><span class="o">=</span><span class="n">failed_irc_rxns</span><span class="p">)</span>
     <span class="n">clean_output_directory</span><span class="p">(</span><span class="n">project_directory</span><span class="p">)</span></div>
 
 
@@ -568,16 +576,19 @@
 <span class="k">def</span><span class="w"> </span><span class="nf">write_unconverged_log</span><span class="p">(</span><span class="n">unconverged_species</span><span class="p">:</span> <span class="nb">list</span><span class="p">,</span>
                           <span class="n">unconverged_rxns</span><span class="p">:</span> <span class="nb">list</span><span class="p">,</span>
                           <span class="n">log_file_path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+                          <span class="n">failed_irc_rxns</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                           <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Write a log file of unconverged species and reactions.</span>
+<span class="sd">    Write a log file of unconverged species and reactions, and of reactions left out of the kinetics library.</span>
+<span class="sd">    With nothing to report, a log file of an earlier session is removed.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        unconverged_species (list): List of unconverged species to report.</span>
 <span class="sd">        unconverged_rxns (list): List of unconverged reactions to report.</span>
 <span class="sd">        log_file_path (str): The path to the log file to write.</span>
+<span class="sd">        failed_irc_rxns (list, optional): List of reactions left out because their TS failed the IRC check.</span>
 <span class="sd">    """</span>
-    <span class="k">if</span> <span class="n">unconverged_species</span> <span class="ow">or</span> <span class="n">unconverged_rxns</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">unconverged_species</span> <span class="ow">or</span> <span class="n">unconverged_rxns</span> <span class="ow">or</span> <span class="n">failed_irc_rxns</span><span class="p">:</span>
         <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">log_file_path</span><span class="p">,</span> <span class="s1">'w'</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
             <span class="k">if</span> <span class="n">unconverged_species</span><span class="p">:</span>
                 <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="s1">'Species:'</span><span class="p">)</span>
@@ -591,7 +602,13 @@
             <span class="k">if</span> <span class="n">unconverged_rxns</span><span class="p">:</span>
                 <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="s1">'Reactions:'</span><span class="p">)</span>
                 <span class="k">for</span> <span class="n">reaction</span> <span class="ow">in</span> <span class="n">unconverged_rxns</span><span class="p">:</span>
-                    <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="n">reaction</span><span class="o">.</span><span class="n">label</span><span class="p">)</span></div>
+                    <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">reaction</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="se">\n</span><span class="s1">'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">failed_irc_rxns</span><span class="p">:</span>
+                <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="s1">'Reactions left out of the kinetics library, their TS failed the IRC check:</span><span class="se">\n</span><span class="s1">'</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">reaction</span> <span class="ow">in</span> <span class="n">failed_irc_rxns</span><span class="p">:</span>
+                    <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">reaction</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="se">\n</span><span class="s1">'</span><span class="p">)</span>
+    <span class="k">elif</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">log_file_path</span><span class="p">):</span>
+        <span class="n">os</span><span class="o">.</span><span class="n">remove</span><span class="p">(</span><span class="n">log_file_path</span><span class="p">)</span></div>
 
 
 
