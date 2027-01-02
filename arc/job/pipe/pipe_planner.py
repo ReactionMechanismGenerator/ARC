@@ -30,7 +30,7 @@ from collections.abc import Callable
 
 from arc.common import get_logger
 from arc.imports import settings
-from arc.job.adapters.common import default_incore_adapters
+from arc.job.adapters.common import default_incore_adapters, get_available_ess
 from arc.level import Level
 
 from arc.job.pipe.pipe_run import (
@@ -78,7 +78,8 @@ class PipePlanner:
         return int(self.sched.memory * 1024)
 
     def _level_dict(self, level) -> dict:
-        return level.as_dict() if isinstance(level, Level) else Level(repr=level).as_dict()
+        return level.as_dict() if isinstance(level, Level) \
+            else Level(repr=level, available_ess=get_available_ess(self.sched.ess_settings)).as_dict()
 
     def _runs_at_the_given_level(self, label: str, level, job_type: str) -> bool:
         """
@@ -119,7 +120,8 @@ class PipePlanner:
         Family wrappers translate this bool into the appropriate handled-subset
         return value (all-or-nothing for families routed through this helper).
         """
-        job_adapter = self.sched.deduce_job_adapter(level=Level(repr=level), job_type=job_type)
+        level = Level(repr=level, available_ess=get_available_ess(self.sched.ess_settings))
+        job_adapter = self.sched.deduce_job_adapter(level=level.copy(), job_type=job_type)
         if job_adapter in default_incore_adapters:
             return False
         tasks = build_tasks_fn(job_adapter)

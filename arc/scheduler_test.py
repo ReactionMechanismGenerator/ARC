@@ -6679,6 +6679,22 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         job_adapter_5 = self.sched1.deduce_job_adapter(level=level_5, job_type=job_type_5)
         self.assertEqual(job_adapter_5, 'terachem')
 
+    def test_deduce_job_adapter_from_the_ess_settings(self):
+        """Test that deduce_job_adapter() and the level of a submitted job follow the programs of the run,
+        and leave a stated software"""
+        level = Level(repr='wb97x-d3/def2-tzvp')
+        level.software, level.compatible_ess = None, None
+        with patch.object(self.sched1, 'ess_settings', {'gaussian': ['local'], 'orca': ['local']}):
+            self.assertEqual(self.sched1.deduce_job_adapter(level=level, job_type='opt'), 'orca')
+            self.assertEqual(self.sched1.deduce_job_adapter(level=Level(repr='wb97x-d3/def2-tzvp'), job_type='opt'),
+                             'qchem')
+            with patch('arc.scheduler.job_factory', side_effect=InterruptedError) as factory:
+                with self.assertRaises(InterruptedError):
+                    self.sched1.run_job(label='methylamine', xyz=self.spc1.get_xyz(), job_type='opt',
+                                        level_of_theory='wb97xd3/def2-tzvp')
+        self.assertEqual(factory.call_args.kwargs['job_adapter'], 'orca')
+        self.assertEqual(str(factory.call_args.kwargs['level']), 'wb97x-d3/def2-tzvp, software: orca')
+
     def test_check_scan_job(self):
         """Test the check_scan_job() method."""
         self.job4.job_status[1]['status'] = 'done'

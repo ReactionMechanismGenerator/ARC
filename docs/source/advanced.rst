@@ -439,7 +439,8 @@ names ``software: orca``, is a DLPNO method, or is assigned to ORCA by ``levels_
      basis: def2-tzvp
      software: orca
 
-The default IRC level is a Gaussian one. A run with a reaction or a TS stops at start-up if an IRC level it
+The default IRC level is a Gaussian one. An IRC level that states no ``software`` runs in a program of
+``ess_settings`` that can run an IRC at its method, if there is one. A run with a reaction or a TS stops at start-up if an IRC level it
 may use, ``irc_level`` or one of ``adaptive_levels``, needs an ESS that is not in ``ess_settings`` or cannot
 be followed by ORCA. An IRC job refused only when it is created is recorded as a failed IRC of its TS.
 
@@ -652,6 +653,28 @@ Use ``ess_settings`` to override global software routing for a project:
 
 The order matters when a list is supplied; ARC tries the listed servers in
 priority order.
+
+A level of theory that does not state its ``software`` runs in one of the
+programs in ``ess_settings``: the one ``levels_ess`` in settings assigns to its
+method or basis, or else the preferred one of those ``data/ess_methods.yml`` lists
+the method for. Names that differ only in hyphens are the same method, and ARC
+writes the method as the chosen program spells it, e.g., ``wb97xd3`` becomes
+``wb97x-d3`` in ORCA. The atom energy and bond corrections and the frequency
+scale factor are those of the chosen program. If no program in ``ess_settings``
+has the method, ARC assigns another program and logs a warning that the jobs
+cannot run. If ARC knows no program for the method, it logs a warning and tries
+one in ``ess_settings``. A stated ``software`` is never changed, also when
+restarting a project. A ``Level`` object built in Python gets its software when it
+is built, which counts as stated.
+
+No job runs at ``arkane_level_of_theory``. If it does not state its ``software``, it
+gets a program of ``ess_settings`` only if Arkane has the energy corrections for it
+there. Otherwise ARC chooses the program regardless of ``ess_settings``, and logs a
+warning that names it if its corrections are used.
+
+A run stops at start-up if it lacks the program of a level, and another of its levels
+only has a program because of ``ess_settings``: one whose program is otherwise not in
+``supported_ess``, or an IRC level whose program is otherwise missing from the run.
 
 Current supported ESS keys include ``cfour``, ``gaussian``, ``mockter``,
 ``molpro``, ``orca``, ``qchem``, ``terachem``, ``onedmin``, ``xtb``,

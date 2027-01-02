@@ -868,6 +868,16 @@ class TestAdapterTables(unittest.TestCase):
                 self.assertTrue(registered[adapter].__module__.startswith('arc.job.adapters.ts.'),
                                 f'{family} lists {adapter!r}, which is not a TS adapter')
 
+    def test_get_available_ess(self):
+        """The available ESS are those with a server and the incore adapters, and are unknown with no server."""
+        available_ess = common.get_available_ess({'ORCA': ['local'], 'xtb': 'local', 'gaussian': list()})
+        self.assertEqual(available_ess[:2], ['orca', 'xtb'])
+        self.assertNotIn('gaussian', available_ess)
+        self.assertEqual(set(common.default_incore_adapters) - set(available_ess), set())
+        self.assertEqual(len(available_ess), len(set(available_ess)))
+        for ess_settings in (None, dict(), {'gaussian': list(), 'orca': list()}):
+            self.assertIsNone(common.get_available_ess(ess_settings))
+
     def test_every_default_incore_adapter_is_registered(self):
         """Every default incore adapter is a registered adapter."""
         registered = {enum.value for enum in factory._registered_job_adapters}

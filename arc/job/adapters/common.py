@@ -137,6 +137,22 @@ default_incore_adapters = ['autotst', 'gcn', 'goflow', 'heuristics', 'kinbot', '
                            'psi4', 'rits', 'torchani', 'xtb', 'xtb_gsm']
 
 
+def get_available_ess(ess_settings: dict | None) -> list[str] | None:
+    """
+    Get the programs a run can use: those ``ess_settings`` gives a server for, and those ARC runs incore.
+
+    Args:
+        ess_settings (dict, optional): A dictionary of available ESS and a corresponding server list.
+
+    Returns:
+        list[str] | None: The programs. ``None`` if ``ess_settings`` has no server for any program.
+    """
+    ess_with_servers = [ess.lower() for ess, server_list in (ess_settings or dict()).items() if server_list]
+    if not ess_with_servers:
+        return None
+    return ess_with_servers + [adapter for adapter in default_incore_adapters if adapter not in ess_with_servers]
+
+
 def ts_adapters_used_by_the_map(registered: Iterable[str] | None,
                                 family_map: dict[str, list[str]] | None = None,
                                 ) -> list[str]:

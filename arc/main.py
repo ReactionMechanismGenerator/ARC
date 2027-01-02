@@ -14,6 +14,8 @@ import logging
 import os
 import shutil
 import time
+from collections.abc import Callable, Iterator
+
 from IPython.display import display
 
 from arc.common import (ARC_INPUT_SCHEMA_VERSION,
@@ -33,20 +35,21 @@ from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         )
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
-from arc.level import Level, adaptive_levels_as_list, assign_frequency_scale_factor, get_freq_level_for_composite_method
-from arc.job.adapters.common import default_incore_adapters, ts_adapters_used_by_the_map
+from arc.level import (IRC_ESS_BESIDES_GAUSSIAN, Level, adaptive_levels_as_list, assign_frequency_scale_factor,
+                       get_freq_level_for_composite_method)
+from arc.job.adapters.common import default_incore_adapters, get_available_ess, ts_adapters_used_by_the_map
 from arc.job.adapters.orca import get_reserved_irc_settings, orca_can_follow_irc
 from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
-from arc.output import write_output_yml
+from arc.output import _match_arkane_correction_keys, write_output_yml
 from arc.processor import process_arc_project, resolve_neb_level
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler, get_level_name
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
-from arc.statmech.arkane import (check_arkane_aec, check_arkane_bacs, normalized_method_and_basis,
+from arc.statmech.arkane import (_parse_lot_params, check_arkane_aec, check_arkane_bacs, normalized_method_and_basis,
                                record_harmonic_fallback_warnings)
 from arc.utils.scale import determine_scaling_factors
 
@@ -198,6 +201,8 @@ class ARC(object):
                                  not given by the user and could not be determined by Arkane. True to calculate, False
                                  to use user input / Arkane's value / Arkane's default.
         ess_settings (dict): A dictionary of available ESS (keys) and a corresponding server list (values).
+        available_ess (list[str] | None): The programs the run can use, from which the software of a level that does
+                                          not state one is chosen.
         t0 (float): Initial time when the project was spawned.
         n_confs (int): The number of lowest force field conformers to consider.
         e_confs (float): The energy threshold in kJ/mol above the lowest energy conformer below which
@@ -340,7 +345,6 @@ class ARC(object):
         self.rotor_scan_resolution = check_rotor_scan_resolution(rotor_scan_resolution)
         self.n_confs = n_confs
         self.e_confs = e_confs
-        self.adaptive_levels = process_adaptive_levels(adaptive_levels)
         initialize_log(log_file=os.path.join(self.project_directory, 'arc.log'), project=self.project,
                        project_directory=self.project_directory, verbose=self.verbose)
         check_servers_known_hosts()
@@ -348,8 +352,6 @@ class ARC(object):
         self.t0 = time.time()  # init time
         self.execution_time = None
         self.bac_type = bac_type
-        self.arkane_level_of_theory = Level(repr=arkane_level_of_theory, check_levels_ess=False) \
-            if arkane_level_of_theory is not None else None
         self.freq_scale_factor = freq_scale_factor
         self.ts_adapters = ts_adapters
         self.report_e_elect = report_e_elect
@@ -426,13 +428,19 @@ class ARC(object):
         for rxn_index, arc_rxn in enumerate(self.reactions):
             arc_rxn.index = rxn_index
 
-        if self.adaptive_levels is not None:
-            logger.info(f'Using the following adaptive levels of theory:\n{self.adaptive_levels}')
         self.ess_settings = check_ess_settings(ess_settings or global_ess_settings,
                                                ts_adapters=self.ts_adapters)
         if not self.ess_settings:
             # Use the "radar" feature if ess_settings are still unavailable.
             self.determine_ess_settings()
+        self.available_ess = get_available_ess(self.ess_settings)
+        self._needs_ess_settings_to_start, self._irc_levels_of_ess_settings = False, list()
+        self.adaptive_levels = process_adaptive_levels(adaptive_levels, get_level=self.get_level,
+                                                       get_irc_level=self.get_irc_level)
+        self.arkane_level_of_theory = self.get_arkane_level(arkane_level_of_theory) \
+            if arkane_level_of_theory is not None else None
+        if self.adaptive_levels is not None:
+            logger.info(f'Using the following adaptive levels of theory:\n{self.adaptive_levels}')
 
         # Determine if fine-only behavior is requested before determining chemistry for job types.
         self.fine_only = False
@@ -443,6 +451,8 @@ class ARC(object):
         self.set_levels_of_theory()  # All level of theories should be Level types after this call.
         self._warn_year_on_non_arkane_levels()
         self.check_irc_level()
+        self._check_levels_that_need_ess_settings()
+        self._warn_levels_without_an_available_ess()
         if self.thermo_adapter == 'arkane':
             self.check_arkane_level_of_theory()
             if self.compute_thermo:
@@ -1172,11 +1182,11 @@ class ARC(object):
             default_flag = ' (default)'
         else:
             default_flag = ''
-        self.conformer_opt_level = Level(repr=self.conformer_opt_level)
+        self.conformer_opt_level = self.get_level(self.conformer_opt_level)
         logger.info(f'Conformers opt:{default_flag} {self.conformer_opt_level}')
 
         if self.conformer_sp_level is not None:
-            self.conformer_sp_level = Level(repr=self.conformer_sp_level)
+            self.conformer_sp_level = self.get_level(self.conformer_sp_level)
             logger.info(f'Conformers sp: {self.conformer_sp_level}')
 
         if self.reactions or any([spc.is_ts for spc in self.species]):
@@ -1185,11 +1195,11 @@ class ARC(object):
                 default_flag = ' (default)'
             else:
                 default_flag = ''
-            self.ts_guess_level = Level(repr=self.ts_guess_level)
+            self.ts_guess_level = self.get_level(self.ts_guess_level)
             logger.info(f'TS guesses:{default_flag} {self.ts_guess_level}')
 
         if self.composite_method is not None:
-            self.composite_method = Level(repr=self.composite_method)
+            self.composite_method = self.get_level(self.composite_method)
             if self.composite_method.method_type != "composite":
                 raise InputError(f'The composite method {self.composite_method} was not recognized by ARC.')
             logger.info(f'Composite method: {self.composite_method}')
@@ -1211,7 +1221,7 @@ class ARC(object):
             else:
                 logger.warning('Not performing frequency calculation, since it was not requested by the user.')
             if self.freq_level:
-                self.freq_level = Level(repr=self.freq_level)
+                self.freq_level = self.get_level(self.freq_level)
 
             if self.job_types['rotors']:
                 if not self.scan_level:
@@ -1219,7 +1229,7 @@ class ARC(object):
                     default_flag = ' (composite default)'
                 else:
                     default_flag = ''
-                self.scan_level = Level(repr=self.scan_level)
+                self.scan_level = self.get_level(self.scan_level)
                 logger.info(f'Rotor scans:{default_flag} {self.scan_level}')
             else:
                 logger.warning("Not performing rotor scans, since it was not requested by the user. This might "
@@ -1233,7 +1243,7 @@ class ARC(object):
                     default_flag = ' (composite default)'
                 else:
                     default_flag = ''
-                self.irc_level = Level(repr=self.irc_level)
+                self.irc_level = self.get_irc_level(self.irc_level)
                 self.opt_level = self.opt_level or self.irc_level
                 logger.info(f'IRC:{default_flag} {self.irc_level}')
 
@@ -1243,7 +1253,7 @@ class ARC(object):
                     default_flag = ' (composite default)'
                 else:
                     default_flag = ''
-                self.orbitals_level = Level(repr=self.orbitals_level)
+                self.orbitals_level = self.get_level(self.orbitals_level)
                 logger.info(f'Orbitals:{default_flag} {self.orbitals_level}')
 
         else:
@@ -1258,7 +1268,7 @@ class ARC(object):
             else:
                 logger.warning("Not performing geometry optimization, since it was not requested by the user.")
             if self.opt_level:
-                self.opt_level = Level(repr=self.opt_level)
+                self.opt_level = self.get_level(self.opt_level)
 
             if self.job_types['freq']:
                 if not self.freq_level:
@@ -1274,7 +1284,7 @@ class ARC(object):
             else:
                 logger.warning("Not performing frequency calculation, since it was not requested by the user.")
             if self.freq_level:
-                self.freq_level = Level(repr=self.freq_level)
+                self.freq_level = self.get_level(self.freq_level)
 
             if self.job_types['sp']:
                 if not self.sp_level:
@@ -1286,7 +1296,7 @@ class ARC(object):
             else:
                 logger.warning("Not performing single point energy calculation, since it was not requested by the user.")
             if self.sp_level:
-                self.sp_level = Level(repr=self.sp_level)
+                self.sp_level = self.get_level(self.sp_level)
 
             if self.job_types['rotors']:
                 if not self.scan_level:
@@ -1305,7 +1315,7 @@ class ARC(object):
                                "Also, the calculated thermodynamic properties and rate coefficients "
                                "will be less accurate.")
             if self.scan_level:
-                self.scan_level = Level(repr=self.scan_level)
+                self.scan_level = self.get_level(self.scan_level)
 
             if self.job_types['irc']:
                 if not self.irc_level:
@@ -1317,7 +1327,7 @@ class ARC(object):
             else:
                 logger.warning("Not running IRC computations, since it was not requested by the user.")
             if self.irc_level:
-                self.irc_level = Level(repr=self.irc_level)
+                self.irc_level = self.get_irc_level(self.irc_level)
 
             if self.job_types['orbitals']:
                 if not self.orbitals_level:
@@ -1329,13 +1339,114 @@ class ARC(object):
             else:
                 logger.debug("Not running molecular orbitals visualization, since it was not requested by the user.")
             if self.orbitals_level:
-                self.orbitals_level = Level(repr=self.orbitals_level)
+                self.orbitals_level = self.get_level(self.orbitals_level)
 
         if not self.job_types['fine'] and (self.opt_level is not None and self.opt_level.method_type == 'dft'
                                            or self.composite_method is not None):
             logger.info('\n')
             logger.warning('Not using a fine DFT grid for geometry optimization jobs')
             logger.info('\n')
+
+    def _run_lacks(self, software: str | None) -> bool:
+        """
+        Determine whether a program neither runs in-core nor has a server in ``ess_settings``.
+
+        Args:
+            software (str | None): The program. The run lacks nothing if it is ``None``.
+
+        Returns:
+            bool: Whether the run lacks the program.
+        """
+        return software is not None and software not in default_incore_adapters and not self.ess_settings.get(software)
+
+    def get_level(self, level_of_theory: str | dict | Level) -> Level:
+        """
+        Get the ``Level`` of a level of theory, with its software chosen from the programs of the run if it states none.
+
+        Args:
+            level_of_theory (str | dict | Level): The level of theory.
+
+        Returns:
+            Level: The level of theory.
+        """
+        level = Level(repr=level_of_theory, available_ess=self.available_ess)
+        try:
+            Level(repr=level_of_theory)
+        except ValueError:
+            self._needs_ess_settings_to_start = True
+        return level
+
+    def get_irc_level(self, irc_level: str | dict | Level) -> Level:
+        """
+        Get the ``Level`` of an IRC level of theory. If it states no software, the software is chosen from the
+        programs of the run that can run an IRC at its method. If there is none, it is chosen as if the programs of
+        the run were not known.
+
+        Args:
+            irc_level (str | dict | Level): The IRC level of theory.
+
+        Returns:
+            Level: The level of theory.
+        """
+        if self.available_ess is None:
+            return Level(repr=irc_level)
+        irc_ess = [ess for ess in self.available_ess if ess in ('gaussian', *IRC_ESS_BESIDES_GAUSSIAN)]
+        level = Level(repr=irc_level, available_ess=irc_ess)
+        if level.software == 'orca' and (not orca_can_follow_irc(level, restricted=not self._has_open_shell_ts())
+                                         or get_reserved_irc_settings(level.args)):
+            level = Level(repr=irc_level, available_ess=[ess for ess in irc_ess if ess != 'orca'])
+        try:
+            level_without_ess_settings = Level(repr=irc_level)
+        except ValueError:
+            self._needs_ess_settings_to_start = True
+        else:
+            try:
+                level_without_ess_settings.deduce_software(job_type='irc')
+                lacks_program = self._run_lacks(level_without_ess_settings.software)
+            except ValueError:
+                lacks_program = True
+            if lacks_program:
+                self._irc_levels_of_ess_settings.append(level)
+        return level
+
+    def _get_used_irc_levels(self) -> list[Level]:
+        """
+        Get the levels of theory that the IRC jobs of this run may use: ``irc_level``, unless ``adaptive_levels`` sets
+        an IRC level for every atom range, and each IRC level of ``adaptive_levels``.
+
+        Returns:
+            list[Level]: The levels of theory. Empty for a run with no IRC requested, or with no reaction or TS species.
+        """
+        if not self.job_types['irc'] or not (self.reactions or any(spc.is_ts for spc in self.species)):
+            return list()
+        levels, use_irc_level = list(), self.adaptive_levels is None
+        for range_levels in (self.adaptive_levels or dict()).values():
+            range_irc_levels = [level for job_types, level in range_levels.items() if 'irc' in job_types]
+            levels.extend(range_irc_levels[:1])
+            use_irc_level = use_irc_level or not range_irc_levels
+        if use_irc_level and self.irc_level is not None:
+            levels.append(self.irc_level)
+        return levels
+
+    def _check_levels_that_need_ess_settings(self):
+        """
+        Check that the run has the program of each level of a requested job type, if a level of the run can only be
+        given a program because ``ess_settings`` is known: a level for which ARC otherwise knows no supported program,
+        or an IRC level which otherwise gets a program that the run lacks. Other runs only get a warning,
+        see ``_warn_levels_without_an_available_ess()``.
+
+        Raises:
+            InputError: If the run lacks the program of a level.
+        """
+        used_irc_levels = self._get_used_irc_levels()
+        if not self._needs_ess_settings_to_start \
+                and not any(level in used_irc_levels for level in self._irc_levels_of_ess_settings):
+            return
+        for name, level, _, _ in self._iterate_requested_levels():
+            if self._run_lacks(level.software) and level.software != 'pyscf':
+                raise InputError(f'The {name} {level.simple()} needs {level.software}, which is not in the ess_settings '
+                                 f'of this run ({", ".join(self.ess_settings)}). Add it, or give a level of an '
+                                 f'available ESS.')
 
     def check_irc_level(self):
         """
@@ -1349,21 +1460,11 @@ class ARC(object):
                         or to ORCA with a method whose gradient ORCA lacks (see ``orca_can_follow_irc()``),
                         or with ``%irc`` settings that only ARC may set.
         """
-        if not self.job_types['irc'] or not (self.reactions or any(spc.is_ts for spc in self.species)):
-            return
-        levels, use_irc_level = list(), self.adaptive_levels is None
-        for range_levels in (self.adaptive_levels or dict()).values():
-            range_irc_levels = [level for job_types, level in range_levels.items() if 'irc' in job_types]
-            levels.extend(range_irc_levels[:1])
-            use_irc_level = use_irc_level or not range_irc_levels
-        if use_irc_level and self.irc_level is not None:
-            levels.append(self.irc_level)
         example = 'irc_level: {method: wb97x-d3, basis: def2-tzvp, software: orca}'
-        for irc_level in levels:
+        for irc_level in self._get_used_irc_levels():
             level = Level(repr=irc_level)
             level.deduce_software(job_type='irc')
-            if level.software is not None and level.software not in default_incore_adapters \
-                    and not self.ess_settings.get(level.software):
+            if self._run_lacks(level.software):
                 raise InputError(f'IRC jobs at the level of theory {irc_level} need {level.software}, which is not '
                                  f'in ess_settings. Set irc_level (or the irc level in adaptive_levels) to a level '
                                  f'of an available ESS, for example\n'
@@ -1427,24 +1528,98 @@ class ARC(object):
                 raise InputError(f'level_of_theory seems wrong. It should either be a composite method (like CBS-QB3) '
                                  f'or be of the form sp//opt, e.g., CCSD(T)-F12/pvtz//wB97x-D3/6-311++g**.\n'
                                  f'Got: {self.level_of_theory}')
+            irc_level = self.level_of_theory.split('//')[-1]
             if '//' in self.level_of_theory:
                 sp, opt = self.level_of_theory.split('//')
             else:
-                self.level_of_theory = Level(repr=self.level_of_theory)
+                self.level_of_theory = self.get_level(self.level_of_theory)
                 sp = opt = self.level_of_theory
-            sp = Level(repr=sp)
-            opt = Level(repr=opt)
+            sp = self.get_level(sp)
+            opt = self.get_level(opt)
             if sp.method_type == 'composite':
                 self.composite_method = sp
             else:
                 self.sp_level = sp
                 self.opt_level = opt
                 if self.irc_level is None and self.job_types['irc']:
-                    self.irc_level = opt
+                    self.irc_level = self.get_irc_level(irc_level)
                 if self.scan_level is None and self.job_types['rotors']:
                     self.scan_level = opt
 
         self.level_of_theory = ''  # Reset the level_of_theory argument to avoid conflicts upon restarting ARC.
+
+    def _iterate_requested_levels(self) -> Iterator[tuple[str, Level, str, bool]]:
+        """
+        Iterate over the levels that the jobs of this run may use, each with the software that runs its job type.
+
+        Each requested role is given with its job type and, if its jobs may be of a TS, as a TS job. Conformer jobs
+        at ``conformer_opt_level`` are never of a TS. With adaptive levels, the level that each atom range gives the
+        job type is given, or the configured level if the range gives none.
+        The ``solvation_scheme_level`` is given with the solvation model of the ``sp_level``, as it is run.
+        A level whose job type no supported ESS can run is left out.
+
+        Yields:
+            tuple[str, Level, str, bool]: The name of the level, a copy of it, its job type, and whether it may be
+                                          used for a TS.
+        """
+        composite = self.composite_method is not None
+        has_ts = bool(self.reactions) or any(spc.is_ts for spc in self.species)
+        sp_requested = self.job_types['sp'] and not composite
+        scheme_level = self.sp_level.solvation_scheme_level if self.sp_level is not None else None
+        if scheme_level is not None:
+            scheme_level = scheme_level.copy()
+            scheme_level.solvation_method, scheme_level.solvent = self.sp_level.solvation_method, self.sp_level.solvent
+        for role, level, job_type, is_ts, requested in [
+                ('conformer_opt_level', self.conformer_opt_level, 'conf_opt', False, self.job_types['conf_opt']),
+                ('conformer_sp_level', self.conformer_sp_level, 'conf_sp', has_ts, self.job_types['conf_sp']),
+                ('ts_guess_level', self.ts_guess_level, 'conf_opt', has_ts, has_ts),
+                ('composite_method', self.composite_method, 'composite', has_ts, composite),
+                ('opt_level', self.opt_level, 'opt', has_ts, self.job_types['opt'] and not composite),
+                ('freq_level', self.freq_level, 'freq', has_ts, self.job_types['freq']),
+                ('sp_level', self.sp_level, 'sp', has_ts, sp_requested),
+                ('solvation_scheme_level', scheme_level, 'sp', has_ts, sp_requested),
+                ('scan_level', self.scan_level, 'scan', has_ts, self.job_types['rotors']),
+                ('irc_level', self.irc_level, 'irc', has_ts, self.job_types['irc'] and has_ts),
+                ('orbitals_level', self.orbitals_level, 'orbitals', has_ts, self.job_types['orbitals'])]:
+            if not requested or level is None:
+                continue
+            for atom_range, adaptive_levels in (self.adaptive_levels or {None: dict()}).items():
+                name, used_level = role, level
+                for job_types, adaptive_level in adaptive_levels.items():
+                    if job_type in job_types:
+                        name, used_level = f'{job_type} level of the adaptive_levels for {atom_range}', adaptive_level
+                        break
+                used_level = used_level.copy()
+                try:
+                    used_level.deduce_software(job_type=job_type, available_ess=self.available_ess)
+                except ValueError:
+                    continue
+                yield name, used_level, job_type, is_ts
+
+    def _warn_levels_without_an_available_ess(self):
+        """
+        Warn about each level of a requested job type whose jobs run in a program that the run does not have,
+        or for which ARC knows no program. PySCF jobs run in-core if ``ess_settings`` lacks PySCF, and are not
+        warned about.
+        """
+        if self.available_ess is None:
+            return
+        messages = list()
+        for name, level, job_type, _ in self._iterate_requested_levels():
+            if level.software in self.available_ess or level.software == 'pyscf':
+                continue
+            if level.software is None:
+                message = f'ARC does not know which program can run the {name} {level.simple()}, and will try one in ' \
+                          f'the ess_settings of this run. State the software of this level.'
+            else:
+                message = f'The {name} {level.simple()} is set to run in {level.software}, which is not in the ' \
+                          f'ess_settings of this run ({", ".join(self.ess_settings)}). Its jobs cannot run. '
+                message += f'ARC runs {job_type} jobs only in {level.software}.' \
+                    if job_type in ('composite', 'orbitals') \
+                    else 'Give a level that one of these programs can run, and state its software.'
+            if message not in messages:
+                messages.append(message)
+                logger.warning(message)
 
     def _warn_year_on_non_arkane_levels(self):
         """
@@ -1456,6 +1631,49 @@ class ARC(object):
             level = getattr(self, attr_name, None)
             if isinstance(level, Level):
                 level.warn_if_year_set(attr_name)
+
+    def get_arkane_level(self, arkane_level: str | dict | Level) -> Level:
+        """
+        Get the ``Level`` of a given Arkane level of theory. No job runs at this level. If it states no software, it
+        gets a program of the run for which Arkane has the energy corrections. If there is none, its software is
+        chosen as if the programs of the run were not known, and a warning names the program whose corrections are used.
+
+        Args:
+            arkane_level (str | dict | Level): The Arkane level of theory.
+
+        Returns:
+            Level: The level of theory.
+        """
+        programs = self.available_ess or list()
+        for available_ess in [programs] + [[ess] for ess in programs]:
+            level = Level(repr=arkane_level, check_levels_ess=False, available_ess=available_ess)
+            if level.software in programs and self._has_arkane_corrections(level):
+                return level
+        level = Level(repr=arkane_level, check_levels_ess=False)
+        is_stated = bool(arkane_level.get('software') if isinstance(arkane_level, dict)
+                         else getattr(arkane_level, 'software', None))
+        if programs and not is_stated and level.software not in programs and self._has_arkane_corrections(level):
+            aec_key = _match_arkane_correction_keys(level, None)[0]
+            program = level.software or _parse_lot_params(aec_key)['software']
+            logger.warning(f'The ess_settings of this run have no program for which Arkane has energy corrections at '
+                           f'the arkane_level_of_theory {level.simple()}. Using the corrections '
+                           f'{f"for {program}" if program else "that Arkane has for this level"}.')
+        return level
+
+    def _has_arkane_corrections(self, level: Level) -> bool:
+        """
+        Determine whether Arkane has the energy corrections that the run uses for a level of theory.
+
+        Args:
+            level (Level): The level of theory.
+
+        Returns:
+            bool: Whether Arkane has atom energy corrections and, unless ``bac_type`` is ``None``, bond additivity
+                  corrections.
+        """
+        bac_type = self.bac_type.lower() if self.bac_type is not None else None
+        aec_key, bac_key = _match_arkane_correction_keys(level, bac_type)
+        return aec_key is not None and (bac_type is None or bac_key is not None)
 
     def check_arkane_level_of_theory(self):
         """
@@ -1651,7 +1869,10 @@ def warn_if_arkane_level_differs(arkane_level: Level | None,
     return warned
 
 
-def process_adaptive_levels(adaptive_levels: list | None) -> dict | None:
+def process_adaptive_levels(adaptive_levels: list | None,
+                            get_level: Callable[[str | dict | Level], Level] | None = None,
+                            get_irc_level: Callable[[str | dict | Level], Level] | None = None,
+                            ) -> dict | None:
     """
     Process the ``adaptive_levels`` argument.
 
@@ -1670,6 +1891,10 @@ def process_adaptive_levels(adaptive_levels: list | None) -> dict | None:
 
     Args:
         adaptive_levels (list): The adaptive levels specification (a list of entries).
+        get_level (Callable, optional): Gets the ``Level`` of a level of theory. By default, ``Level`` is used.
+        get_irc_level (Callable, optional): Gets the ``Level`` of an IRC level. If it differs from the level of the
+                                            other job types of the same key, ``'irc'`` gets its own key. As for other
+                                            keys, a job type gets the level of the first key that has it.
 
     Returns: dict | None
         The processed adaptive levels keyed by ``(min_heavy_atoms, max_heavy_atoms)`` tuples,
@@ -1698,9 +1923,16 @@ def process_adaptive_levels(adaptive_levels: list | None) -> dict | None:
             raise InputError(f'The "levels" of each adaptive levels entry must be a dictionary, '
                              f'got {levels} which is a {type(levels)} in:\n{adaptive_levels}')
         processed[atom_range] = dict()
-        for job_types, level in levels.items():
-            job_type_tuple = tuple(job_types.replace(',', ' ').split())
-            processed[atom_range][job_type_tuple] = Level(repr=level)
+        levels = {tuple(job_types.replace(',', ' ').split()): level for job_types, level in levels.items()}
+        for job_type_tuple, level in levels.items():
+            processed_level = get_level(level) if get_level is not None else Level(repr=level)
+            irc_level = get_irc_level(level) if get_irc_level is not None and 'irc' in job_type_tuple \
+                else processed_level
+            if irc_level != processed_level:
+                processed[atom_range].setdefault(('irc',), irc_level)
+                job_type_tuple = tuple(job_type for job_type in job_type_tuple if job_type != 'irc')
+            if job_type_tuple:
+                processed[atom_range].setdefault(job_type_tuple, processed_level)
     atom_ranges = sorted(processed.keys(), key=lambda x: x[0])
     for i, atom_range in enumerate(atom_ranges):
         if i and atom_ranges[i-1][1] + 1 != atom_ranges[i][0]:
