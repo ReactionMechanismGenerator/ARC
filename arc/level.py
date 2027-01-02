@@ -4,9 +4,11 @@ A module for working with levels of theory.
 
 import copy
 import os
+import re
 from collections.abc import Iterable
 
-from arc.common import ARC_PATH, get_logger, get_ordered_intersection_of_two_lists, read_yaml_file
+from arc.common import (ARC_PATH, get_logger, get_ordered_intersection_of_two_lists, normalize_name,
+                        read_yaml_file)
 from arc.imports import settings
 
 
@@ -36,6 +38,13 @@ ESS_METHOD_SPELLINGS = (
     {'gaussian': 'sogga11x', 'qchem': 'sogga11-x'},
     {'gaussian': 'pbe1pbe', 'qchem': 'pbe0'},
 )
+
+IRC_ESS_BESIDES_GAUSSIAN = ('qchem', 'orca')
+
+HYPHEN_SENSITIVE_METHODS = {'b97d3': ('gaussian', 'qchem'),
+                            'wb97xd': ('terachem',),
+                            'wb97xd3': ('terachem',),
+                            }
 
 
 def get_ess_method_spellings(method: str | None) -> dict[str, str]:
@@ -103,6 +112,9 @@ class Level(object):
         check_levels_ess (bool, optional): Whether deducing the software raises when the method or basis matches a
                                            ``levels_ess`` phrase of a program not in ``supported_ess``. If ``False``,
                                            that program is assigned. Not stored on the object.
+        available_ess (Iterable[str], optional): The ESS the run has. If ``software`` is not given, it is chosen from
+                                                 these if one of them can run the method, and otherwise from all
+                                                 supported ESS. Not stored on the object.
 
     Once the software is known, ``method`` is stored in that software's spelling (see ``ESS_METHOD_SPELLINGS``).
     """
@@ -124,6 +136,7 @@ class Level(object):
                  args: dict[str, str] | Iterable | str | None = None,
                  year: int | None = None,
                  check_levels_ess: bool = True,
+                 available_ess: Iterable[str] | None = None,
                  ):
         self.repr = repr
         self.method = method
@@ -144,7 +157,7 @@ class Level(object):
         self.solvation_method = solvation_method
         self.solvent = solvent
         if isinstance(solvation_scheme_level, (dict, str)):
-            solvation_scheme_level = Level(repr=solvation_scheme_level)
+            solvation_scheme_level = Level(repr=solvation_scheme_level, available_ess=available_ess)
         if solvation_scheme_level is not None \
                 and (solvation_scheme_level.solvent is not None
                      or solvation_scheme_level.solvation_method is not None
@@ -165,7 +178,7 @@ class Level(object):
         self.args = args or {'keyword': dict(), 'block': dict()}
 
         if self.repr is not None:
-            self.build(check_levels_ess=check_levels_ess)
+            self.build(check_levels_ess=check_levels_ess, available_ess=available_ess)
 
         self.lower()
 
@@ -176,7 +189,7 @@ class Level(object):
                              f'for {self.method} which is a {self.method_type}')
         if self.software is None:
             # it wasn't set by the user, try determining it
-            self.deduce_software(check_levels_ess=check_levels_ess)
+            self.deduce_software(check_levels_ess=check_levels_ess, available_ess=available_ess)
         self.method = get_ess_method_spelling(self.method, self.software)
 
     def __eq__(self, other: Level) -> bool:
@@ -280,14 +293,21 @@ class Level(object):
                 clean_dict[key] = val
         return clean_dict
 
-    def build(self, check_levels_ess: bool = True):
+    def build(self,
+              check_levels_ess: bool = True,
+              available_ess: Iterable[str] | None = None,
+              ):
         """
         Assign object attributes from a dictionary representation of the object or a simple string ("method/basis").
         Useful for ARC restart files.
 
+        A level that no ESS was found for is saved without ``software`` and with an empty ``compatible_ess`` list.
+        The empty list is kept, so the level stays without a software whichever ESS the run has.
+
         Args:
             check_levels_ess (bool, optional): Whether deducing the software raises when the method or basis matches a
                                                ``levels_ess`` phrase of a program not in ``supported_ess``.
+            available_ess (Iterable[str], optional): The ESS the run has, see ``deduce_software()``.
         """
         level_dict = {'method': '',
                       'basis': None,
@@ -331,7 +351,7 @@ class Level(object):
             if 'method' not in self.repr.keys():
                 raise ValueError(f'The repr dictionary argument must at least have a "method" key, got:\n{self.repr}')
             for key, value in self.repr.items():
-                if key in allowed_keys and value:
+                if key in allowed_keys and (value or key == 'compatible_ess' and value is not None):
                     level_dict[key] = value
                 elif key not in allowed_keys:
                     raise ValueError(f'Got an illegal key "{key}" in level of theory dictionary representation'
@@ -345,7 +365,7 @@ class Level(object):
                              f'Got {self.repr} which is a {type(self.repr)}.')
 
         self.repr = None  # reset
-        self.__init__(**level_dict, check_levels_ess=check_levels_ess)
+        self.__init__(**level_dict, check_levels_ess=check_levels_ess, available_ess=available_ess)
 
     def lower(self):
         """
@@ -461,17 +481,22 @@ class Level(object):
     def deduce_software(self,
                         job_type: str | None = None,
                         check_levels_ess: bool = True,
+                        available_ess: Iterable[str] | None = None,
                         ):
         """
         Deduce the ESS to be used for a given level of theory.
         Populates the .software attribute, and stores ``method`` in the spelling of that software
         (see ``ESS_METHOD_SPELLINGS``).
 
+        A method or job type that only one ESS can run gets that ESS, whether or not it is in ``available_ess``.
+
         Args:
             job_type (str, optional): An ARC job type, assists in determining the software.
             check_levels_ess (bool, optional): Whether a method or basis that matches a ``levels_ess`` phrase of a
                                                program not in ``supported_ess`` raises. If ``False``, that program
                                                is assigned.
+            available_ess (Iterable[str], optional): The ESS the run has. An ESS that can run the method is chosen from
+                                                     these, and only if there is none, from all supported ESS.
 
         Raises:
             ValueError: If ``job_type`` is ``'onedmin'`` and OneDMin is not in ``supported_ess``;
@@ -480,7 +505,8 @@ class Level(object):
                         if the method or ``job_type`` is composite, ``job_type`` is ``'irc'`` and the software is
                         neither Q-Chem nor ORCA, or the args contain an IOp, and Gaussian is not in ``supported_ess``;
                         if the software is not otherwise set, ``check_levels_ess`` is ``True``, and the method or
-                        basis matches a ``levels_ess`` phrase of a program not in ``supported_ess``.
+                        basis matches a ``levels_ess`` phrase of a program not in ``supported_ess``;
+                        if only programs without a place in the preference order of the method type have the method.
         """
         if self.software is not None and job_type is None:
             return
@@ -514,7 +540,7 @@ class Level(object):
 
         # Gaussian
         if self.method_type == 'composite' or job_type == 'composite' \
-                or (job_type == 'irc' and self.software not in ('qchem', 'orca')) \
+                or (job_type == 'irc' and self.software not in IRC_ESS_BESIDES_GAUSSIAN) \
                 or any([sum(['iop' in value.lower() for value in subdict.values()]) for subdict in self.args.values()]):
             if 'gaussian' not in supported_ess:
                 raise ValueError(f'Could not find Gaussian to run the {self.method}.\n'
@@ -529,6 +555,9 @@ class Level(object):
         if 'xtb' in self.method or 'gfn' in self.method:
             self.software = 'xtb'
 
+        if self.software is None and available_ess is not None:
+            self.choose_software_of_run(available_ess)
+
         # User phrases from settings (levels_ess)
         if self.software is None:
             match = match_levels_ess(self.method, self.basis)
@@ -539,22 +568,66 @@ class Level(object):
                 self.software = ess
 
         if self.software is None:
-            preferred_ess_order = ['gaussian', 'qchem', 'orca', 'molpro', 'terachem', 'cfour']
-
-            if self.method_type in ['force_field', 'semiempirical']:
-                preferred_ess_order = ['gaussian', 'qchem', 'orca', 'molpro', 'terachem']
-            elif self.method_type in ['wavefunction']:
-                preferred_ess_order = ['molpro', 'gaussian', 'orca', 'cfour', 'qchem']
-            elif self.method_type in ['composite']:
-                preferred_ess_order = ['gaussian']
-            elif self.method_type in ['dft']:
-                preferred_ess_order = ['gaussian', 'qchem', 'terachem', 'orca']
-
             self.determine_compatible_ess()
             relevant_software = get_ordered_intersection_of_two_lists(self.compatible_ess, supported_ess)
-            self.software = get_ordered_intersection_of_two_lists(preferred_ess_order, relevant_software)[0] \
-                if relevant_software else None
+            self.software = self.get_preferred_ess(relevant_software)
+            if self.software is None and relevant_software:
+                raise ValueError(f'ARC has no preferred program for the {self.method_type} method {self.method}. '
+                                 f'State the software of this level, one of {", ".join(relevant_software)}.')
         self.method = get_ess_method_spelling(self.method, self.software)
+
+    def get_preferred_ess(self, ess_list: list[str]) -> str | None:
+        """
+        Get the preferred ESS for the method type.
+
+        Args:
+            ess_list (list[str]): The ESS to choose from.
+
+        Returns:
+            str | None: The preferred ESS, ``None`` if the preference order of the method type has none of them.
+        """
+        preferred_ess_order = ['gaussian', 'qchem', 'orca', 'molpro', 'terachem', 'cfour']
+
+        if self.method_type in ['force_field', 'semiempirical']:
+            preferred_ess_order = ['gaussian', 'qchem', 'orca', 'molpro', 'terachem']
+        elif self.method_type in ['wavefunction']:
+            preferred_ess_order = ['molpro', 'gaussian', 'orca', 'cfour', 'qchem']
+        elif self.method_type in ['composite']:
+            preferred_ess_order = ['gaussian']
+        elif self.method_type in ['dft']:
+            preferred_ess_order = ['gaussian', 'qchem', 'terachem', 'orca']
+
+        return next(iter(get_ordered_intersection_of_two_lists(preferred_ess_order, ess_list)), None)
+
+    def choose_software_of_run(self, available_ess: Iterable[str]) -> None:
+        """
+        Set the software to an ESS of the run that can run the method, and leave it as it is if there is none.
+        An ESS that ``levels_ess`` assigns is preferred, then the ESS that list the method as written in
+        ``data/ess_methods.yml``, then those that list it in their own spelling (see ``get_listed_spellings()``).
+        In the last case ``method`` is set to that spelling (e.g., ``'wb97xd3'`` becomes ``'wb97x-d3'`` for ORCA).
+        Only the ESS in ``compatible_ess`` are considered if it is given. An ESS that is not in ``supported_ess`` is
+        not chosen.
+
+        Args:
+            available_ess (Iterable[str]): The ESS the run has.
+        """
+        candidates = [ess for ess in supported_ess if ess in available_ess]
+        match = match_levels_ess(self.method, self.basis, candidates)
+        if match is not None:
+            self.software = match[1]
+            return
+        if self.compatible_ess is not None:
+            compatible_candidates = [ess for ess in candidates if ess in self.compatible_ess]
+            self.software = self.get_preferred_ess(compatible_candidates) or next(iter(compatible_candidates), None)
+            return
+        ess_methods = read_ess_methods()
+        listed = {ess: ess_methods.get(ess, list()) + ess_methods.get(f'{ess}_in_run', list()) for ess in candidates}
+        spellings = {ess: self.method for ess, methods in listed.items() if self.method in methods} \
+            or get_listed_spellings(self.method, listed)
+        self.software = self.get_preferred_ess(list(spellings)) or next(iter(spellings), None)
+        if self.software is not None:
+            self.method = spellings[self.software]
+            self.compatible_ess = list(spellings)
 
     def determine_compatible_ess(self):
         """
@@ -565,8 +638,7 @@ class Level(object):
         if self.compatible_ess is None:
             # Don't append if the user already specified a restricted list.
             self.compatible_ess = list()
-            ess_methods = read_yaml_file(path=os.path.join(ARC_PATH, 'data', 'ess_methods.yml'))
-            ess_methods = {ess: [method.lower() for method in methods] for ess, methods in ess_methods.items()}
+            ess_methods = read_ess_methods()
             for ess in supported_ess:
                 if ess in ess_methods and self.method in ess_methods[ess]:
                     self.compatible_ess.append(ess)
@@ -605,19 +677,25 @@ class Level(object):
         return message + f'. {respelling[0]!r} writes this functional {respelling[1]!r}.'
 
 
-def match_levels_ess(method: str, basis: str | None) -> tuple[str, str] | None:
+def match_levels_ess(method: str,
+                     basis: str | None,
+                     available_ess: Iterable[str] | None = None,
+                     ) -> tuple[str, str] | None:
     """
     Find the first ``levels_ess`` phrase that is part of the method or of the basis.
 
     Args:
         method (str): The method.
         basis (str, optional): The basis set.
+        available_ess (Iterable[str], optional): The only ESS to consider. ``None`` to consider all.
 
     Returns:
         tuple[str, str] | None: The phrase and the lowercase program ``levels_ess`` assigns it to,
                                 or ``None`` if no phrase matches.
     """
     for ess, phrase_list in levels_ess.items():
+        if available_ess is not None and ess.lower() not in available_ess:
+            continue
         for phrase in phrase_list:
             if phrase in method or basis is not None and phrase in basis:
                 return phrase, ess.lower()
@@ -647,6 +725,60 @@ def plain_level_dict(level: Level | None) -> dict | None:
     if isinstance(level_dict.get('solvation_scheme_level'), Level):
         level_dict['solvation_scheme_level'] = str(level_dict['solvation_scheme_level'])
     return level_dict
+
+
+def read_ess_methods() -> dict[str, list[str]]:
+    """
+    Read the methods each ESS can run from ``data/ess_methods.yml``. The methods under ``'<ess>_in_run'`` are those
+    for which the ESS is chosen only if it is one of the ESS of the run.
+
+    Returns:
+        dict[str, list[str]]: Keys are ESS, values are their methods in lowercase.
+    """
+    ess_methods = read_yaml_file(path=os.path.join(ARC_PATH, 'data', 'ess_methods.yml'))
+    return {ess: [method.lower() for method in methods] for ess, methods in ess_methods.items()}
+
+
+def normalize_method(method: str, software: str | None) -> str:
+    """
+    Normalize a method name for comparing it with another name in the same software.
+    Hyphens, spaces, and letter case are ignored. Hyphens are kept for a method that ``HYPHEN_SENSITIVE_METHODS``
+    lists for the software, where the spellings may be different functionals. Gaussian and Q-Chem use different
+    dispersion for B97-D3, and ARC runs wB97X-D and wB97X-D3 in TeraChem as wB97X with a dispersion correction.
+
+    Args:
+        method (str): The method name.
+        software (str, optional): The software.
+
+    Returns:
+        str: The normalized name.
+    """
+    normalized_method = normalize_name(method)
+    return method.lower() if software in HYPHEN_SENSITIVE_METHODS.get(normalized_method, tuple()) \
+        else normalized_method
+
+
+def get_listed_spellings(method: str, ess_methods: dict[str, list[str]]) -> dict[str, str]:
+    """
+    Get the spelling of a method in each ESS that lists it in the spelling of ``ESS_METHOD_SPELLINGS`` for that ESS,
+    or, if that table has none, in the given spelling, in both cases regardless of hyphens.
+    The names are compared by ``normalize_method()``.
+
+    Args:
+        method (str): The method name.
+        ess_methods (dict[str, list[str]]): The methods of each ESS to consider, in lowercase.
+
+    Returns:
+        dict[str, str]: Keys are ESS, values are their spellings of the method.
+    """
+    spellings = dict()
+    for ess, methods in ess_methods.items():
+        normalized_method = normalize_method(get_ess_method_spelling(method, ess), ess)
+        for ess_method in methods:
+            if normalize_method(ess_method, ess) == normalized_method:
+                spellings[ess] = ess_method
+                break
+    return spellings
 
 
 def get_freq_level_for_composite_method(composite_method: str | Level) -> str:
@@ -711,9 +843,51 @@ def get_freq_scale_factor_key(level: str | dict | Level) -> str:
     return str(level)
 
 
+def normalize_freq_scale_factor_key(level_key: str) -> str:
+    """
+    Normalize a key of ``data/freq_scale_factors.yml`` for comparing it with another key.
+    The method is normalized by ``normalize_method()`` for the software of the key, and the rest by
+    ``normalize_name()``. A key with a ``solvation_scheme_level`` is returned as it is.
+
+    Args:
+        level_key (str): The string representation of a level of theory, without ``args``.
+
+    Returns:
+        str: The normalized key.
+    """
+    if 'solvation_scheme_level' in level_key:
+        return level_key
+    method = re.split('[/,]', level_key, maxsplit=1)[0]
+    software = re.search(r'software: *([^,]+)', level_key)
+    return normalize_method(method, software.group(1).strip().lower() if software is not None else None) \
+        + normalize_name(level_key[len(method):])
+
+
+def find_freq_scale_factor_key(level: str | dict | Level, freq_scale_factors: dict) -> str | None:
+    """
+    Find the key of a level of theory in the ``freq_scale_factors`` of ``data/freq_scale_factors.yml``.
+    An exact key is preferred over one that differs only in hyphens, spaces, or letter case. Everything else in the
+    key, e.g., the software, the solvation, and the year, has to be the same. Hyphens in the method count where
+    the spellings may be different functionals in the software, see ``normalize_method()``.
+
+    Args:
+        level (str | dict | Level): The level of theory.
+        freq_scale_factors (dict): The frequency scale factors, keys are level of theory string representations.
+
+    Returns:
+        str | None: The matching key, ``None`` if there is none.
+    """
+    level_key = get_freq_scale_factor_key(level)
+    if level_key in freq_scale_factors:
+        return level_key
+    normalized_key = normalize_freq_scale_factor_key(level_key)
+    return next((key for key in freq_scale_factors if normalize_freq_scale_factor_key(key) == normalized_key), None)
+
+
 def assign_frequency_scale_factor(level: str | Level) -> float | None:
     """
-    Assign a frequency scaling factor to a level of theory.
+    Assign a frequency scaling factor to a level of theory. Hyphens in the names are ignored,
+    see ``find_freq_scale_factor_key()``.
 
     Args:
         level (str | Level): The level of theory.
@@ -723,7 +897,7 @@ def assign_frequency_scale_factor(level: str | Level) -> float | None:
     """
     freq_scale_factors = read_yaml_file(os.path.join(ARC_PATH, 'data', 'freq_scale_factors.yml'))['freq_scale_factors']
     if isinstance(level, str):
-        entry = freq_scale_factors.get(level)
+        entry = freq_scale_factors.get(find_freq_scale_factor_key(level, freq_scale_factors))
         if entry is not None:
             return entry['factor'] if isinstance(entry, dict) else entry
         try:
@@ -731,7 +905,7 @@ def assign_frequency_scale_factor(level: str | Level) -> float | None:
         except ValueError:
             # A string ARC cannot parse as a level has no scale factor on file.
             return None
-    entry = freq_scale_factors.get(get_freq_scale_factor_key(level))
+    entry = freq_scale_factors.get(find_freq_scale_factor_key(level, freq_scale_factors))
     if entry is not None:
         return entry['factor'] if isinstance(entry, dict) else entry
     return None
