@@ -24,7 +24,7 @@ import arc.parser.parser as parser
 from arc import plotter
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, get_conformer_job_name, get_i_from_job_name, is_conformer_job,
                                record_ts_check_warning, sum_time_delta)
-from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
+from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn, check_rxn_e_elect
 from arc.common import (ARC_PATH,
                         extremum_list,
                         get_angle_in_180_range,
@@ -147,6 +147,8 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
 NO_FREQ_MESSAGE = 'no usable frequencies in the output of a frequency calculation; '
+
+SP_ENERGY_TOLERANCE_KJ_MOL = 0.01
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
 CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
@@ -837,6 +839,8 @@ class Scheduler(object):
         self.unique_species_labels = list()
         self.labels_with_unknown_sp_level = list()
         self.labels_with_no_sp = list()
+        self.labels_with_a_new_sp_energy = list()
+        self.sp_outputs_not_read = list()
         self.stability_unimplemented_ess = set()
         self.unbreakable_reference_ess = set()
         self.save_restart = False
@@ -973,7 +977,9 @@ class Scheduler(object):
                 if species.label not in self.running_jobs:
                     self.running_jobs[species.label if not species.multi_species else species.multi_species] = list()
                 had_converged = bool(self.output[species.label]['convergence'])
-                only_sp_is_owed = self.drop_sp_at_another_level(species.label) and had_converged
+                only_sp_is_owed = (self.drop_sp_of_a_molpro_opt(species.label)
+                                   or self.drop_sp_at_another_level(species.label)) and had_converged
+                self.read_stored_sp_again(species.label)
                 if self.output[species.label]['convergence']:
                     # A converged species is scheduled no further, except for a rotor that was never scanned.
                     if restored_rotor_scans_owed:
@@ -1054,6 +1060,10 @@ class Scheduler(object):
                 if species.is_ts:
                     # This is a TS loaded from a YAML file
                     species.ts_conf_spawned = True
+        if self.sp_outputs_not_read:
+            logger.warning('Keeping the stored sp energies of these species, since their sp outputs could not be read '
+                           'again:\n' + '\n'.join(self.sp_outputs_not_read))
+        self.repeat_e_elect_checks()
         # Pipe mode: coordinator manages run lifecycle, planner handles family routing
         self.pipe_coordinator = PipeCoordinator(self)
         self.pipe_planner = PipePlanner(self, self.pipe_coordinator)
@@ -2751,6 +2761,59 @@ class Scheduler(object):
         logger.warning(f'The stored sp energy of {label} was computed at {stored}. Running its sp at {asked}.')
         self.drop_sp(label)
         return True
+
+    def drop_sp_of_a_molpro_opt(self, label: str) -> bool:
+        """
+        Drop the stored sp results of a species if an older ARC read them from its Molpro optimization output, and
+        return whether it did so. That output holds the full energy output of the starting geometry only, so a new
+        project runs an sp job, see ``get_opt_job_for_sp``. The sp output of an atom is also its geometry output.
+        """
+        species, paths = self.species_dict[label], self.output[label].get('paths', dict())
+        if not self.job_types['sp'] or self.composite_method or self.sp_level is None or species.is_monoatomic() \
+                or not paths.get('sp') or paths['sp'] != paths.get('geo') or self.get_sp_software(label) != 'molpro':
+            return False
+        asked = get_level_name(self.get_asked_sp_level(label))
+        if species.opt_level and get_level_name(species.opt_level) != asked:
+            return False
+        energy = 'is not known' if species.e_elect is None else f'is {species.e_elect:.2f} kJ/mol'
+        logger.warning(f'The stored sp energy of {label} {energy}. An older ARC read it from the Molpro optimization '
+                       f'output, which holds the full energy output of the starting geometry only. Running one sp job '
+                       f'for {label} at {asked}.')
+        self.drop_sp(label)
+        return True
+
+    def read_stored_sp_again(self, label: str) -> None:
+        """
+        Read the sp energy of a species from its sp output again, since an older ARC may have read another energy from
+        the same output. A difference is logged, and the electronic energy checks of its reactions are repeated later.
+        An output that cannot be read does not stop the restart, and leaves the stored energy. The constructor names
+        all such species in one warning.
+        """
+        species, paths = self.species_dict[label], self.output[label].get('paths', dict())
+        if self.composite_method or species.e_elect is None or not paths.get('sp'):
+            return
+        try:
+            energy = parser.parse_e_elect(paths['sp']) if os.path.isfile(paths['sp']) else None
+        except Exception as e:
+            logger.debug(f'Reading {paths["sp"]} gave: {exception_summary_line(e)}')
+            energy = None
+        if energy is None:
+            self.sp_outputs_not_read.append(f'{label}: {species.e_elect:.2f} kJ/mol, {paths["sp"]}')
+        elif abs(energy - species.e_elect) > SP_ENERGY_TOLERANCE_KJ_MOL:
+            logger.warning(f'The stored sp energy of {label} is {species.e_elect:.2f} kJ/mol, but its output gives '
+                           f'{energy:.2f} kJ/mol. Using the energy of the output.')
+            species.e_elect = energy
+            self.labels_with_a_new_sp_energy.append(label)
+
+    def repeat_e_elect_checks(self) -> None:
+        """
+        Repeat the electronic energy checks that were done with a stored sp energy that a restart replaced.
+        """
+        for rxn in self.rxn_list:
+            if rxn.ts_species.ts_checks.get('e_elect') is not None \
+                    and any(label in self.labels_with_a_new_sp_energy
+                            for label in rxn.reactants + rxn.products + [rxn.ts_label]):
+                check_rxn_e_elect(reaction=rxn, check_e0=False)
 
     def drop_sp(self, label: str):
         """Drop the sp results of a species, and the energy checks of the reactions in which it takes part."""

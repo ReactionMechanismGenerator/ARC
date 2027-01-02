@@ -10786,6 +10786,103 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
                 for text in tuple() if is_known else ('is not known', 'restart file'):
                     self.assertIn(text, warnings[0])
 
+    def test_a_restart_reads_the_stored_sp_energy_again(self):
+        """Test that the energy of the sp output replaces another stored one, with one warning and no job"""
+        run, gone = self.finish_run(sp_level=self.dft_level), os.path.join(self.folder, 'gone.out')
+        empty = os.path.join(self.folder, 'no_energy.out')
+        with open(empty, 'w') as f:
+            f.write('no energy\n')
+        damaged = os.path.join(self.folder, 'damaged.out')
+        with open(damaged, 'wb') as f:
+            f.write(bytes(range(256)))
+        for row, stored, sp_level, path, is_read, texts in (
+                ('another energy', 20.0, 'wb97xd/def2tzvp', None, True, ('-307126.96', '-307146.96')),
+                ('another energy, level not known', 20.0, None, None, True, ('-307126.96', '-307146.96')),
+                ('the same energy', 0.0, 'wb97xd/def2tzvp', None, True, tuple()),
+                ('below the tolerance', 0.005, 'wb97xd/def2tzvp', None, False, tuple()),
+                ('no output', 20.0, 'wb97xd/def2tzvp', gone, False, (gone, '-307126.96')),
+                ('no energy in the output', 20.0, 'wb97xd/def2tzvp', empty, False, (empty, '-307126.96')),
+                ('a damaged output', 20.0, 'wb97xd/def2tzvp', damaged, False, (damaged, '-307126.96'))):
+            with self.subTest(row=row):
+                restart_dict = copy.deepcopy(run)
+                restart_dict['species'][0].update(e_elect=self.opt_log_energy + stored, sp_level=sp_level)
+                if path is not None:
+                    restart_dict['output'][self.label]['paths']['sp'] = path
+                with patch.object(logging.getLogger('arc'), 'warning', wraps=logging.getLogger('arc').warning) as warn:
+                    sched, _ = self.restart(restart_dict, self.pople_level, sp_level=self.dft_level)
+                warnings = [call.args[0] for call in warn.call_args_list if 'Using the energy of the output'
+                            in call.args[0] or 'Keeping the stored sp energies' in call.args[0]]
+                self.assertEqual(len(warnings), 1 if texts else 0, warnings)
+                for text in texts + (self.label,) if texts else tuple():
+                    self.assertIn(text, warnings[0])
+                self.assertAlmostEqual(sched.species_dict[self.label].e_elect,
+                                       self.opt_log_energy + (0.0 if is_read else stored), places=4)
+                self.assertTrue(sched.output[self.label]['convergence'])
+                self.assertFalse(sched.job_dict[self.label].get('sp'))
+
+    def test_a_restart_runs_the_sp_of_a_molpro_opt(self):
+        """Test that an energy that an older ARC read from a Molpro opt output is dropped, and that one sp job runs"""
+        molpro, molpro_name = self.cc_level, 'ccsd(t)/cc-pvtz'
+        for row, level, edit, own_sp, runs in (
+                ('levels known', molpro, {'opt_level': molpro_name, 'sp_level': molpro_name}, False, True),
+                ('levels not known', molpro, {'opt_level': None, 'sp_level': None}, False, True),
+                ('an sp output of its own', molpro, {'opt_level': molpro_name, 'sp_level': molpro_name}, True, False),
+                ('another program', self.pople_level, dict(), False, False)):
+            with self.subTest(row=row), patch.object(Scheduler, 'schedule_jobs'):
+                restart_dict = self.finish_run()
+                restart_dict['species'][0].update(edit)
+                paths = restart_dict['output'][self.label]['paths']
+                self.assertEqual(paths['sp'], paths['geo'])
+                if own_sp:
+                    paths['sp'] = self.opt_log
+                sched, warnings = self.restart(restart_dict, level, testing=False)
+                self.assertEqual({job_type: [job.level.simple() for job in jobs.values()]
+                                  for job_type, jobs in sched.job_dict[self.label].items()},
+                                 {'sp': [molpro_name]} if runs else dict())
+                self.assertEqual(len(warnings), 1 if runs else 0, warnings)
+                if runs:
+                    self.assert_sp_is_dropped(sched)
+                    for text in (self.label, '-307146.96', 'Molpro optimization output', 'one sp job', molpro_name):
+                        self.assertIn(text, warnings[0])
+                else:
+                    self.assertAlmostEqual(sched.species_dict[self.label].e_elect, self.opt_log_energy, places=4)
+
+    def test_a_restart_keeps_the_molpro_energy_of_an_atom(self):
+        """Test that the sp output of an atom, which is also its geometry output, is not taken for an opt output"""
+        first = self.build_scheduler(self.cc_level, restart_dict=dict(), species=ARCSpecies(label='H', smiles='[H]'))
+        self.finish_sp(first, *first.job_dict['H']['sp'].values())
+        first.check_all_done('H')
+        restart_dict = read_yaml_file(first.restart_path)
+        self.assertEqual(restart_dict['output']['H']['paths']['sp'], restart_dict['output']['H']['paths']['geo'])
+        energy = restart_dict['species'][0]['e_elect']
+        with patch('arc.scheduler.parser.parse_e_elect', return_value=energy):
+            sched, warnings = self.restart(restart_dict, self.cc_level)
+        self.assertEqual((sched.job_dict['H'], warnings), (dict(), list()))
+        self.assertEqual(sched.species_dict['H'].e_elect, energy)
+
+    def test_a_new_energy_repeats_the_e_elect_check(self):
+        """Test that the verdict of a reaction follows the energy that a restart reads, if it had a verdict"""
+        run = self.finish_run(sp_level=self.dft_level)
+        run['species'][0]['e_elect'] = self.opt_log_energy + 200.0
+        with patch.object(Scheduler, 'repeat_e_elect_checks') as repeat_e_elect_checks:
+            self.restart(run, self.pople_level, sp_level=self.dft_level)
+        repeat_e_elect_checks.assert_called_once_with()
+        sched, _ = self.restart(run, self.pople_level, sp_level=self.dft_level)
+        reactant = sched.species_dict[self.label]
+        rows = (('a verdict of a wrong energy', self.label, False, True), ('no verdict', self.label, None, None),
+                ('a reaction with no new energy', 'R', False, False))
+        for _, label, stored, _ in rows:
+            ts = SimpleNamespace(label='TS0', e_elect=self.opt_log_energy + 80.0, chosen_ts=0,
+                                 ts_checks={'E0': None, 'e_elect': stored, 'warnings': ''})
+            sched.rxn_list.append(SimpleNamespace(
+                label=f'{label} <=> P', reactants=[label], products=['P'], ts_label='TS0', ts_species=ts,
+                r_species=[reactant], p_species=[SimpleNamespace(e_elect=self.opt_log_energy + 10.0)],
+                get_species_count=lambda species, well: 1))
+        sched.repeat_e_elect_checks()
+        for (row, _, _, expected), rxn in zip(rows, sched.rxn_list):
+            with self.subTest(row=row):
+                self.assertIs(rxn.ts_species.ts_checks['e_elect'], expected)
+
     def finish_run_with_no_sp(self, **edit):
         """Get the restart file of a run that finished with no sp, at ``pople_level``, with an energy of the opt."""
         sched = self.build_scheduler(self.pople_level, restart_dict=dict(), sp=False)

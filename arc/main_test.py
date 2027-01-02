@@ -1521,7 +1521,7 @@ class TestSpOnlyProject(unittest.TestCase):
 
     def test_a_finished_project_keeps_an_energy_of_the_same_or_an_unknown_level(self):
         """Test that no job runs, and that an energy of an unknown level is named again at the end of the run"""
-        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        sp_path = shutil.copyfile(self.opt_log, os.path.join(self.folder, 'sp.out'))
         for level, path, count in (('b3lyp/6-31g(d)', None, 0), ('ccsd(t)/cc-pvtz', sp_path, 1)):
             with self.subTest(level=level):
                 arc0, jobs, warnings = self.restart_finished_project(sp_path=path, level_of_theory=level,
